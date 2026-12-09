@@ -6,3 +6,4 @@
 *.db-wal
 .env
 /web/assets
+/design-ref
