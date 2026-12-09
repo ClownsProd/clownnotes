@@ -313,6 +313,8 @@ pub enum Route {
         board: Option<bool>,
     },
     Admin,
+    /// The graph of the current organization's pages.
+    Graph,
     /// A public link, opened without an account.
     Share {
         token: String,
@@ -341,6 +343,7 @@ impl Route {
         match (parts.next(), parts.next()) {
             (Some("page"), Some(id)) => Route::Page { id: id.to_owned(), board: mode(parts.next()) },
             (Some("admin"), _) => Route::Admin,
+            (Some("graph"), _) => Route::Graph,
             (Some("share"), Some(token)) => {
                 let rest: Vec<&str> = parts.collect();
                 let page = rest.first().filter(|part| mode(Some(part)).is_none()).map(|part| part.to_string());
@@ -357,6 +360,7 @@ impl Route {
             Route::Home => String::new(),
             Route::Page { id, board } => format!("#/page/{id}{}", mode_suffix(*board)),
             Route::Admin => "#/admin".to_owned(),
+            Route::Graph => "#/graph".to_owned(),
             Route::Share { token, page, board, server } => {
                 let mut out = format!("#/share/{token}");
                 if let Some(page) = page {
@@ -450,6 +454,7 @@ mod tests {
         let routes = [
             Route::Home,
             Route::Admin,
+            Route::Graph,
             Route::Page { id: "abc123".into(), board: None },
             Route::Page { id: "abc123".into(), board: Some(true) },
             Route::Page { id: "abc123".into(), board: Some(false) },

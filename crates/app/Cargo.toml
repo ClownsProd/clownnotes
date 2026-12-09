@@ -30,7 +30,7 @@ console_log = "1.0"
 gloo-net = "0.8.0"
 js-sys = "0.3"
 wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = ["Window", "Location", "Storage", "History", "EventTarget", "Document", "Element", "HtmlElement", "HtmlInputElement", "File", "FileList", "Blob", "DataTransfer", "DragEvent", "ClipboardEvent", "Event"] }
+web-sys = { version = "0.3.107", features = ["Window", "Location", "Storage", "History", "EventTarget", "Document", "Element", "HtmlElement", "HtmlInputElement", "File", "FileList", "Blob", "DataTransfer", "DragEvent", "ClipboardEvent", "CompositionEvent", "Event", "Navigator", "HtmlTextAreaElement", "MouseEvent", "PointerEvent", "FocusOptions"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 dirs = "7.0.0"

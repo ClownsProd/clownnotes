@@ -194,6 +194,7 @@ impl SharedView {
                 window.push_notification((NotificationType::Error, SharedString::from(error.to_string())), cx)
             }
             PageEvent::ModeChanged => self.record(true, cx),
+            PageEvent::ShowInGraph(_) => {}
             // A reader changes nothing, so there is nothing to send.
             PageEvent::Outgoing(_) => {}
         }

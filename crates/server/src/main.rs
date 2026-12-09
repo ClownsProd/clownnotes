@@ -48,13 +48,30 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/mcp", post(mcp::handler).get(mcp::no_stream));
     if let Some(dir) = web_dir {
         let index = ServeFile::new(dir.join("index.html"));
-        router = router.fallback_service(ServeDir::new(dir).precompressed_gzip().fallback(index));
+        let files = Router::new()
+            .fallback_service(ServeDir::new(dir).precompressed_gzip().fallback(index))
+            .layer(axum::middleware::map_response(web_cache_control));
+        router = router.fallback_service(files);
     }
     // A client served from somewhere else (a static host, a desktop webview)
     // may talk to this server. That is safe to allow from any origin because
     // nothing here is authorised by cookies: every request carries its token.
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
     router.layer(cors).layer(TraceLayer::new_for_http()).with_state(state)
+}
+
+/// The app's own files are checked with the server on every load, so a new
+/// version is picked up at once; unchanged files cost a 304 and no download.
+/// Icons never change under the same name and may be kept for a day.
+async fn web_cache_control(
+    uri: axum::http::Uri,
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    let value = if uri.path().starts_with("/assets/") { "public, max-age=86400" } else { "no-cache" };
+    if response.status().is_success() || response.status() == axum::http::StatusCode::NOT_MODIFIED {
+        response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static(value));
+    }
+    response
 }
 
 fn env(name: &str) -> Option<String> {

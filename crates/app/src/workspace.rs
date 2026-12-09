@@ -13,12 +13,13 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::admin::AdminView;
+use crate::graph::{GraphEvent, GraphView};
 use crate::net::{self, Api, NetError, Route, Socket, SocketEvent};
 use crate::page::{Mode, PageEvent, PageView};
 use crate::theme;
@@ -36,6 +37,7 @@ enum Main {
     Empty,
     Page(Entity<PageView>),
     Admin(Entity<AdminView>),
+    Graph(Entity<GraphView>),
 }
 
 /// A page being dragged in the sidebar.
@@ -81,6 +83,7 @@ pub struct Workspace {
     hits: Option<Vec<SearchHit>>,
     _page_events: Option<Subscription>,
     _admin_events: Option<Subscription>,
+    _graph_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _socket_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
@@ -139,6 +142,7 @@ impl Workspace {
             hits: None,
             _page_events: None,
             _admin_events: None,
+            _graph_events: None,
             _subscriptions,
             _socket_task: None,
             _search_task: None,
@@ -160,6 +164,7 @@ impl Workspace {
         match &self.main {
             Main::Empty => Route::Home,
             Main::Admin(_) => Route::Admin,
+            Main::Graph(_) => Route::Graph,
             Main::Page(view) => {
                 let view = view.read(cx);
                 // The page's usual mode needs no mention in the address.
@@ -194,6 +199,10 @@ impl Workspace {
             Route::Home | Route::Share { .. } => self.main_to_empty(cx),
             Route::Admin if self.me.is_admin => self.show_admin(window, cx),
             Route::Admin => self.record(false, cx),
+            Route::Graph if self.org.is_some() => {
+                self.show_graph(None, window, cx);
+            }
+            Route::Graph => self.record(false, cx),
             Route::Page { id, board } => {
                 if self.show_page(&id, board, window, cx) {
                     return;
@@ -395,6 +404,15 @@ impl Workspace {
 
     fn set_pages(&mut self, pages: Vec<PageMeta>, window: &mut Window, cx: &mut Context<Self>) {
         self.pages = pages;
+        if let Main::Graph(view) = &self.main {
+            let view = view.clone();
+            if Some(view.read(cx).org_id()) == self.org.as_ref().map(|o| o.id.as_str()) {
+                view.update(cx, |view, cx| view.reload(window, cx));
+            } else {
+                // Another organization: its own graph.
+                self.show_graph(None, window, cx);
+            }
+        }
         if let Main::Page(view) = &self.main {
             let open_id = view.read(cx).page.id.clone();
             match self.pages.iter().find(|p| p.id == open_id).cloned() {
@@ -417,6 +435,7 @@ impl Workspace {
         self.close_page(cx);
         self.main = Main::Empty;
         self._admin_events = None;
+        self._graph_events = None;
     }
 
     /// Closes the open page, if any. The administration screen stays open.
@@ -494,6 +513,7 @@ impl Workspace {
                 cx.notify();
             }
             PageEvent::ModeChanged => self.record(true, cx),
+            PageEvent::ShowInGraph(id) => self.open_graph(Some(id.clone()), window, cx),
             PageEvent::Failed(error) => self.fail(error.clone(), window, cx),
         }
     }
@@ -687,6 +707,41 @@ impl Workspace {
         cx.notify();
     }
 
+    // ---- The graph ----
+
+    /// Shows the graph of the organization's pages, around `focus` if given.
+    fn open_graph(&mut self, focus: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Main::Graph(view) = &self.main {
+            self.navigation_open = false;
+            if focus.is_some() {
+                view.update(cx, |view, cx| view.set_focus(focus, cx));
+            }
+            cx.notify();
+            return;
+        }
+        if self.show_graph(focus, window, cx) {
+            self.record(true, cx);
+        }
+    }
+
+    fn show_graph(&mut self, focus: Option<Id>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(org) = self.org.clone() else { return false };
+        self.navigation_open = false;
+        self.main_to_empty(cx);
+        let view = cx.new(|cx| GraphView::new(self.api.clone(), org.id.clone(), focus, window, cx));
+        self._graph_events = Some(cx.subscribe_in(&view, window, |this, _, event: &GraphEvent, window, cx| match event {
+            GraphEvent::Open(id) => this.open_page(id, window, cx),
+            GraphEvent::ShowNavigation => {
+                this.navigation_open = true;
+                cx.notify();
+            }
+            GraphEvent::Failed(error) => this.fail(error.clone(), window, cx),
+        }));
+        self.main = Main::Graph(view);
+        cx.notify();
+        true
+    }
+
     // ---- Rendering ----
 
     fn render_sidebar(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -777,6 +832,15 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().child(org_switcher))
                     .when(self.org.is_some(), |this| {
                         this.child(
+                            Button::new("open-graph")
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Waypoints)
+                                .selected(matches!(self.main, Main::Graph(_)))
+                                .tooltip("Graph of pages")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_graph(None, window, cx))),
+                        )
+                        .child(
                             Button::new("new-page")
                                 .ghost()
                                 .small()
@@ -1037,6 +1101,7 @@ impl Render for Workspace {
         let main = match &self.main {
             Main::Page(view) => view.clone().into_any_element(),
             Main::Admin(view) => view.clone().into_any_element(),
+            Main::Graph(view) => view.clone().into_any_element(),
             Main::Empty => v_flex()
                 .size_full()
                 .items_center()

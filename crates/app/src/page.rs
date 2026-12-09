@@ -56,6 +56,8 @@ pub enum PageEvent {
     ShowNavigation,
     /// The page was switched between note and whiteboard.
     ModeChanged,
+    /// Show the graph around this page.
+    ShowInGraph(Id),
     Failed(NetError),
 }
 
@@ -90,6 +92,10 @@ pub struct PageView {
     pub(crate) note_editor: Entity<RichEditor>,
     /// The scroll position of the note in page mode.
     note_scroll: ScrollHandle,
+    /// The part of the window that could be seen when last drawn. When it
+    /// shrinks, as it does when a phone's keyboard comes up, the caret is
+    /// brought back into view.
+    last_visible: Bounds<Pixels>,
     /// The dialog choosing a page to link to, while it is open.
     link_picker: Option<(Entity<PagePicker>, Subscription)>,
     /// Events of the history dialog, while it may be open.
@@ -205,6 +211,7 @@ impl PageView {
             link_picker: None,
             history_dialog: None,
             note_scroll: ScrollHandle::new(),
+            last_visible: Bounds::default(),
             mode,
             relations: PageRelations::default(),
             board: BoardUi::new(ui::is_compact(window), cx.focus_handle()),
@@ -761,6 +768,10 @@ impl PageView {
                                     }),
                                 ),
                             )
+                            .item(PopupMenuItem::new("Show in graph").on_click(window.listener_for(
+                                &view,
+                                move |this, _, _, cx| cx.emit(PageEvent::ShowInGraph(this.page.id.clone())),
+                            )))
                             .item(PopupMenuItem::new("Page history…").on_click(window.listener_for(
                                 &view,
                                 move |this, _, window, cx| this.open_history(window, cx),
@@ -845,6 +856,8 @@ impl PageView {
         let compact = ui::is_compact(window);
         let editable = !self.read_only() && self.loaded;
         let empty = self.doc.text().trim().is_empty();
+        // How much of the window a phone's keyboard covers.
+        let hidden_below = (window.viewport_size().height - window.fully_visible_bounds().bottom()).max(px(0.));
         let column = v_flex()
             .w_full()
             .max_w(px(COLUMN_WIDTH))
@@ -863,7 +876,8 @@ impl PageView {
             })
             .child(
                 // The space below the note: a click there writes on at its end.
-                div().id("after-blocks").flex_1().min_h(px(200.)).when(editable, |this| {
+                // It also lets the last lines scroll up above a phone's keyboard.
+                div().id("after-blocks").flex_1().min_h(px(200.) + hidden_below).when(editable, |this| {
                     this.cursor_text().on_click(cx.listener(|this, _, window, cx| {
                         this.note.update(cx, |note, cx| note.focus_new_block_at_end(window, cx));
                     }))
@@ -871,9 +885,14 @@ impl PageView {
             );
         // Keep the caret in view while writing.
         if self.note.read(cx).is_focused(window) {
-            cx.on_next_frame(window, |this, _, cx| {
+            cx.on_next_frame(window, |this, window, cx| {
                 let Some(caret) = this.note.update(cx, |note, _| note.take_reveal()) else { return };
-                let view = this.note_scroll.bounds();
+                // What lies under a phone's keyboard does not count as seen.
+                let mut view = this.note_scroll.bounds();
+                let visible = window.fully_visible_bounds();
+                if visible.bottom() < view.bottom() {
+                    view.size.height = (visible.bottom() - view.top()).max(px(80.));
+                }
                 let margin = px(48.);
                 let mut offset = this.note_scroll.offset();
                 if caret.bottom() > view.bottom() - margin {
@@ -1013,6 +1032,10 @@ impl PageView {
 
 impl Render for PageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = window.fully_visible_bounds();
+        if visible != std::mem::replace(&mut self.last_visible, visible) && self.note.read(cx).is_focused(window) {
+            self.note.update(cx, |note, _| note.request_reveal());
+        }
         let header = self.render_header(window, cx).into_any_element();
         let relations = self.relations_shown(window);
         let body = if self.mode == Mode::Board {

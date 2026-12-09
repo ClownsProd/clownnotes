@@ -3,7 +3,9 @@
 mod admin;
 mod app;
 mod board;
+mod graph;
 mod history;
+mod ime;
 mod login;
 mod media;
 mod net;
@@ -67,8 +69,8 @@ gpui_kit::assets::icon_assets!(
     [
         Bold, Check, ChevronDown, Clock, Code, Download, Eraser, ExternalLink, FileText, FileUp, Film, HardDrive,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Image, ImagePlus, Italic, Link, List, ListOrdered,
-        ListTodo, Minus, MousePointer2, Music, Paperclip, Pencil, Pilcrow, Play, RotateCcw, SquareCode, StickyNote,
-        Strikethrough, TextQuote, Trash, Underline, Unlink, Upload, Workflow
+        ListTodo, LocateFixed, Minus, MousePointer2, Music, Paperclip, Pencil, Pilcrow, Play, RotateCcw, SquareCode, StickyNote,
+        Strikethrough, TextQuote, Trash, Underline, Unlink, Upload, Waypoints, Workflow
     ]
 );
 
@@ -119,6 +121,7 @@ mod web_entry {
         console_error_panic_hook::set_once();
         let _ = console_log::init_with_level(log::Level::Info);
         gpui_kit::platform::web_init();
+        crate::ime::install();
 
         let platform = Rc::new(WebPlatform::new_with_backend_and_font_fallback(
             false,

@@ -820,6 +820,12 @@ impl RichEditor {
         cx.notify();
     }
 
+    /// Asks for the caret to be brought into view again, e.g. after the
+    /// window got shorter because an on-screen keyboard appeared.
+    pub fn request_reveal(&mut self) {
+        self.reveal = true;
+    }
+
     /// Where the caret is in the window, if it moved since this was last asked.
     pub fn take_reveal(&mut self) -> Option<Bounds<Pixels>> {
         if !std::mem::take(&mut self.reveal) {
@@ -1630,8 +1636,17 @@ impl RichEditor {
         let (at, lh) = self.caret_point(Pos { block: ix, offset: menu.slash })?;
         let matches = self.menu_matches();
         let theme = cx.theme().clone();
+        // Below the line, or above it where there is more room there. On a
+        // phone the keyboard covers the bottom of the window, so the room is
+        // measured in the part that can be seen.
+        let visible = window.fully_visible_bounds();
+        let room_below = visible.bottom() - (at.y + lh) - px(12.);
+        let room_above = at.y - visible.top() - px(12.);
+        let below = room_below >= px(340.) || room_below >= room_above;
+        let room = if below { room_below } else { room_above };
+        let list_height = (room - px(10.)).min(px(320.)).max(px(120.));
         let mut list =
-            v_flex().id("slash-menu-list").max_h(px(320.)).track_scroll(&self.menu_scroll).overflow_y_scroll().p_1();
+            v_flex().id("slash-menu-list").max_h(list_height).track_scroll(&self.menu_scroll).overflow_y_scroll().p_1();
         if matches.is_empty() {
             list = list.child(div().p_2().text_sm().text_color(theme.muted_foreground).child("No matching blocks"));
         }
@@ -1682,8 +1697,6 @@ impl RichEditor {
             .shadow_lg()
             .occlude()
             .child(list);
-        // Below the line, or above it where the window has no room below.
-        let below = at.y + lh + px(340.) <= window.viewport_size().height;
         let placed = if below {
             anchored().position(point(at.x, at.y + lh + px(4.)))
         } else {
@@ -1942,6 +1955,16 @@ impl EntityInputHandler for RichEditor {
         })
     }
 
+    fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
+        let block = self.head.block;
+        let Some(current) = self.blocks.get(block).map(|b| b.text.text.clone()) else { return };
+        let start = from_utf16(&current, range.start).min(current.len());
+        let end = from_utf16(&current, range.end).clamp(start, current.len());
+        self.anchor = Pos { block, offset: start };
+        self.head = Pos { block, offset: end };
+        cx.notify();
+    }
+
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let text = &self.blocks.get(self.head.block)?.text.text;
         self.marked.as_ref().map(|range| to_utf16(text, range.start)..to_utf16(text, range.end))
@@ -2004,7 +2027,13 @@ impl EntityInputHandler for RichEditor {
         }
         let block = self.head.block;
         let current = self.blocks[block].text.text.clone();
-        let range = range.map(|r| from_utf16(&current, r.start)..from_utf16(&current, r.end)).or(self.marked.clone());
+        let mut range =
+            range.map(|r| from_utf16(&current, r.start)..from_utf16(&current, r.end)).or(self.marked.clone());
+        // A keyboard taking up a word already written composes over it.
+        if range.is_none() && self.anchor == self.head {
+            let caret = self.head.offset;
+            range = crate::ime::composition_range(&current, caret, text);
+        }
         if let Some(range) = range {
             self.anchor = Pos { block, offset: range.start };
             self.head = Pos { block, offset: range.end };
