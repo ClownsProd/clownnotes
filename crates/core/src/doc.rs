@@ -72,6 +72,9 @@ pub struct BoardEdge {
     pub from: Id,
     pub to: Id,
     pub label: String,
+    /// `#rrggbb`, or empty for the usual connector colour.
+    #[serde(default)]
+    pub color: String,
 }
 
 /// A freehand line drawn on a whiteboard.
@@ -267,6 +270,7 @@ impl PageDoc {
                     from: string("from"),
                     to: string("to"),
                     label: string("label"),
+                    color: string("color"),
                 });
             }
         }
@@ -328,6 +332,7 @@ impl PageDoc {
         set_str(&map, "from", &edge.from)?;
         set_str(&map, "to", &edge.to)?;
         set_str(&map, "label", &edge.label)?;
+        set_str(&map, "color", &edge.color)?;
         self.doc.commit();
         Ok(())
     }
@@ -499,7 +504,7 @@ mod tests {
         let a = PageDoc::new();
         a.put_node(&node("n1", 10.0)).unwrap();
         a.put_node(&node("n2", 300.0)).unwrap();
-        a.put_edge(&BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "depends on".into() })
+        a.put_edge(&BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "depends on".into(), color: String::new() })
             .unwrap();
         let b = PageDoc::from_bytes(&a.snapshot()).unwrap();
         assert_eq!(a.board(), b.board());

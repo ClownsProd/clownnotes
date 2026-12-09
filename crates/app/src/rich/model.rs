@@ -16,6 +16,19 @@ pub const ITALIC: u8 = 2;
 pub const STRIKE: u8 = 4;
 pub const CODE: u8 = 8;
 pub const UNDERLINE: u8 = 16;
+/// A formula: the text is its LaTeX, written `$…$`.
+pub const MATH: u8 = 32;
+
+/// Colours text and its highlight can have, by the names notes store them
+/// under. A style refers to one by its place here, counting from 1.
+pub const TINTS: [&str; 8] = ["red", "orange", "yellow", "green", "teal", "blue", "purple", "grey"];
+
+/// The place of a colour in [`TINTS`], counting from 1; 0 for none.
+pub fn tint_named(name: &str) -> u8 {
+    let name = name.trim().to_ascii_lowercase();
+    let name = if name == "gray" { "grey".to_owned() } else { name };
+    TINTS.iter().position(|t| *t == name).map_or(0, |ix| ix as u8 + 1)
+}
 
 /// The style of one byte of text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,6 +36,10 @@ pub struct Style {
     pub marks: u8,
     /// Where a link goes: a URL, `page:<id>` or `wiki:<title>`.
     pub link: Option<Arc<str>>,
+    /// The text's colour, as a place in [`TINTS`]; 0 for the usual one.
+    pub color: u8,
+    /// The colour behind the text, as a place in [`TINTS`]; 0 for none.
+    pub highlight: u8,
 }
 
 impl Style {
@@ -95,6 +112,19 @@ impl Rich {
         }
     }
 
+    /// Colours `range`: each of `color` and `highlight` that is given
+    /// replaces the one there (0 takes it away).
+    pub fn set_tint(&mut self, range: Range<usize>, color: Option<u8>, highlight: Option<u8>) {
+        for style in &mut self.styles[range] {
+            if let Some(color) = color {
+                style.color = color;
+            }
+            if let Some(highlight) = highlight {
+                style.highlight = highlight;
+            }
+        }
+    }
+
     pub fn set_link(&mut self, range: Range<usize>, link: Option<&str>) {
         let link: Option<Arc<str>> = link.map(Arc::from);
         for style in &mut self.styles[range] {
@@ -149,6 +179,8 @@ pub enum Kind {
     /// Markdown the editor does not model (tables, HTML, images…). The text
     /// is its source, edited as it is and shown formatted.
     Raw,
+    /// A formula on a line of its own, `$$…$$`. The text is its LaTeX.
+    Math,
 }
 
 impl Kind {
@@ -158,7 +190,7 @@ impl Kind {
 
     /// Whether the text is plain source rather than styled text.
     pub fn is_verbatim(&self) -> bool {
-        matches!(self, Kind::Code(_) | Kind::Raw)
+        matches!(self, Kind::Code(_) | Kind::Raw | Kind::Math)
     }
 
     pub fn has_text(&self) -> bool {
@@ -342,6 +374,7 @@ fn is_image_line(line: &str) -> bool {
 /// Whether a line begins a block of its own, so that it ends a paragraph.
 fn starts_block(line: &str, next: Option<&str>) -> bool {
     fence_of(line).is_some()
+        || line.trim_start().starts_with("$$")
         || heading_of(line).is_some()
         || is_divider(line)
         || item_of(line).is_some()
@@ -392,6 +425,24 @@ pub fn parse(text: &str) -> Vec<Block> {
                 i += 1;
             }
             Block::new(Kind::Code(info), Rich::plain(&body.join("\n")))
+        } else if let Some(first) = line.trim().strip_prefix("$$") {
+            // A formula runs to the line that ends in `$$`, or to the end.
+            let mut body = Vec::new();
+            let mut rest = first;
+            loop {
+                i += 1;
+                if let Some(last) = rest.trim_end().strip_suffix("$$") {
+                    body.push(last.to_owned());
+                    break;
+                }
+                body.push(rest.to_owned());
+                match lines.get(i) {
+                    Some(line) => rest = line,
+                    None => break,
+                }
+            }
+            let source = body.join("\n");
+            Block::new(Kind::Math, Rich::plain(source.trim()))
         } else if let Some((level, title)) = heading_of(line) {
             i += 1;
             Block::new(Kind::Heading(level), parse_inline(title))
@@ -460,6 +511,33 @@ pub fn parse_inline(source: &str) -> Rich {
     out
 }
 
+/// Where the `$` closing a formula opened by the `$` at `open` is. As in
+/// pandoc: the opening `$` is followed by a non-space, the closing one
+/// follows a non-space and is not followed by a digit, and a formula stays
+/// on one line.
+fn math_close(source: &str, open: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let first = *bytes.get(open + 1)?;
+    if first.is_ascii_whitespace() || first == b'$' {
+        return None;
+    }
+    let mut j = open + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'\n' => return None,
+            b'$' if j > open + 1
+                && !bytes[j - 1].is_ascii_whitespace()
+                && !bytes.get(j + 1).is_some_and(u8::is_ascii_digit) =>
+            {
+                return Some(j);
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 fn inline_into(source: &str, style: &Style, out: &mut Rich) {
     let bytes = source.as_bytes();
     let mut plain_start = 0;
@@ -476,6 +554,15 @@ fn inline_into(source: &str, style: &Style, out: &mut Rich) {
             flush(out, plain_start, i);
             out.push(&source[i + 1..i + 2], style);
             i += 2;
+            plain_start = i;
+            continue;
+        }
+        if c == b'$'
+            && let Some(close) = math_close(source, i)
+        {
+            flush(out, plain_start, i);
+            out.push(&source[i + 1..close], &style.clone().with(MATH, true));
+            i = close + 1;
             plain_start = i;
             continue;
         }
@@ -524,6 +611,22 @@ fn inline_into(source: &str, style: &Style, out: &mut Rich) {
             plain_start = i;
             continue;
         }
+        if source[i..].starts_with("<span")
+            && let Some((inner, tint, end)) = span_after(source, i)
+        {
+            flush(out, plain_start, i);
+            let mut tinted = style.clone();
+            if let Some(color) = tint.0 {
+                tinted.color = color;
+            }
+            if let Some(highlight) = tint.1 {
+                tinted.highlight = highlight;
+            }
+            inline_into(&source[inner], &tinted, out);
+            i = end;
+            plain_start = i;
+            continue;
+        }
         if source[i..].starts_with("<u>")
             && let Some(close) = source[i + 3..].find("</u>").map(|at| at + i + 3)
         {
@@ -568,6 +671,55 @@ fn inline_into(source: &str, style: &Style, out: &mut Rich) {
         i += source[i..].chars().next().map_or(1, char::len_utf8);
     }
     flush(out, plain_start, bytes.len());
+}
+
+/// For `<span style="color: red; background: yellow">…</span>` starting at
+/// `open`: the text inside, the colours it names, and where it ends.
+#[allow(clippy::type_complexity)]
+fn span_after(source: &str, open: usize) -> Option<(Range<usize>, (Option<u8>, Option<u8>), usize)> {
+    let tag_end = open + source[open..].find('>')?;
+    let tag = &source[open + 5..tag_end];
+    if !(tag.is_empty() || tag.starts_with([' ', '\t'])) || tag.contains('<') {
+        return None;
+    }
+    // The closing tag that pairs with this one, past any spans inside.
+    let mut depth = 1;
+    let mut at = tag_end + 1;
+    let close = loop {
+        let next_open = source[at..].find("<span").map(|p| p + at);
+        let next_close = source[at..].find("</span>").map(|p| p + at)?;
+        match next_open {
+            Some(o) if o < next_close => {
+                depth += 1;
+                at = o + 5;
+            }
+            _ => {
+                depth -= 1;
+                if depth == 0 {
+                    break next_close;
+                }
+                at = next_close + 7;
+            }
+        }
+    };
+    let mut tint = (None, None);
+    let style = tag.split_once("style=").map(|(_, rest)| {
+        let quote = rest.chars().next().filter(|q| *q == '"' || *q == '\'');
+        match quote {
+            Some(q) => rest[1..].split(q).next().unwrap_or(""),
+            None => rest.split_whitespace().next().unwrap_or(""),
+        }
+    });
+    for declaration in style.unwrap_or("").split(';') {
+        let Some((property, value)) = declaration.split_once(':') else { continue };
+        let value = tint_named(value);
+        match property.trim().to_ascii_lowercase().as_str() {
+            "color" => tint.0 = Some(value),
+            "background" | "background-color" => tint.1 = Some(value),
+            _ => {}
+        }
+    }
+    Some((tag_end + 1..close, tint, close + 7))
 }
 
 fn find_backtick_run(source: &str, from: usize, run: usize) -> Option<usize> {
@@ -792,6 +944,7 @@ fn block_markdown(block: &Block, markers: &mut Vec<usize>) -> String {
             format!("![{}]({})", alt.replace('[', "\\[").replace(']', "\\]"), url.replace(' ', "%20"))
         }
         Kind::Raw => block.text.text.clone(),
+        Kind::Math => format!("$$\n{}\n$$", block.text.text.trim()),
     }
 }
 
@@ -844,6 +997,8 @@ fn escape_text(text: &str, out: &mut String) {
             '_' => !(before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)),
             '~' => after == Some('~') || before == Some('~'),
             '<' => after.is_some_and(|a| a.is_ascii_alphabetic() || a == '/' || a == '!'),
+            // A `$` before a non-space could open a formula.
+            '$' => after.is_some_and(|a| !a.is_whitespace()),
             _ => false,
         };
         if escape {
@@ -857,7 +1012,7 @@ fn escape_text(text: &str, out: &mut String) {
 /// `** bold**`.
 fn tidy_marks(text: &Rich) -> Rich {
     let mut tidy = text.clone();
-    for mark in [BOLD, ITALIC, STRIKE] {
+    for mark in [BOLD, ITALIC, STRIKE, MATH] {
         let mut i = 0;
         while i < tidy.len() {
             if !tidy.styles[i].has(mark) {
@@ -885,6 +1040,8 @@ fn tidy_marks(text: &Rich) -> Rich {
 #[derive(Clone, PartialEq)]
 enum Wrapper {
     Link(Arc<str>),
+    /// Text and highlight colours, as places in [`TINTS`].
+    Tint(u8, u8),
     Mark(u8),
 }
 
@@ -892,6 +1049,9 @@ fn wrappers(style: &Style) -> Vec<Wrapper> {
     let mut list = Vec::new();
     if let Some(link) = &style.link {
         list.push(Wrapper::Link(link.clone()));
+    }
+    if style.color != 0 || style.highlight != 0 {
+        list.push(Wrapper::Tint(style.color, style.highlight));
     }
     for mark in [BOLD, ITALIC, STRIKE, UNDERLINE] {
         if style.has(mark) {
@@ -904,6 +1064,17 @@ fn wrappers(style: &Style) -> Vec<Wrapper> {
 fn open_wrapper(wrapper: &Wrapper, out: &mut String) {
     match wrapper {
         Wrapper::Link(_) => out.push('['),
+        Wrapper::Tint(color, highlight) => {
+            let name = |ix: &u8| TINTS.get(*ix as usize - 1).copied().unwrap_or("grey");
+            let mut parts = Vec::new();
+            if *color != 0 {
+                parts.push(format!("color: {}", name(color)));
+            }
+            if *highlight != 0 {
+                parts.push(format!("background: {}", name(highlight)));
+            }
+            out.push_str(&format!("<span style=\"{}\">", parts.join("; ")));
+        }
         Wrapper::Mark(BOLD) => out.push_str("**"),
         Wrapper::Mark(ITALIC) => out.push('*'),
         Wrapper::Mark(STRIKE) => out.push_str("~~"),
@@ -918,6 +1089,7 @@ fn close_wrapper(wrapper: &Wrapper, out: &mut String) {
             out.push_str(url);
             out.push(')');
         }
+        Wrapper::Tint(..) => out.push_str("</span>"),
         Wrapper::Mark(BOLD) => out.push_str("**"),
         Wrapper::Mark(ITALIC) => out.push('*'),
         Wrapper::Mark(STRIKE) => out.push_str("~~"),
@@ -966,7 +1138,19 @@ pub fn inline_markdown(text: &Rich) -> String {
             open.push(wrapper.clone());
         }
         let segment = &text.text[range.clone()];
-        if style.has(CODE) {
+        if style.has(MATH) {
+            out.push('$');
+            let mut escaped = false;
+            for c in segment.chars() {
+                // A `$` would end the formula.
+                if c == '$' && !escaped {
+                    out.push('\\');
+                }
+                escaped = c == '\\' && !escaped;
+                out.push(c);
+            }
+            out.push('$');
+        } else if style.has(CODE) {
             let ticks = "`".repeat(longest_run(segment, '`') + 1);
             let pad = if segment.starts_with('`') || segment.ends_with('`') { " " } else { "" };
             out.push_str(&format!("{ticks}{pad}{segment}{pad}{ticks}"));
@@ -993,6 +1177,7 @@ pub fn block_shortcut(prefix: &str) -> Option<Kind> {
         "[x]" | "- [x]" => Kind::Todo(true),
         ">" => Kind::Quote,
         "```" => Kind::Code(String::new()),
+        "$$" => Kind::Math,
         _ => {
             let number = marker.strip_suffix(['.', ')'])?;
             if number.is_empty() || number.len() > 9 || !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -1014,7 +1199,7 @@ pub struct InlineShortcut {
 
 pub fn inline_shortcut(text: &Rich, caret: usize) -> Option<InlineShortcut> {
     let before = &text.text[..caret];
-    let plain = |range: Range<usize>| text.styles[range].iter().all(|style| !style.has(CODE));
+    let plain = |range: Range<usize>| text.styles[range].iter().all(|style| !style.has(CODE) && !style.has(MATH));
     // `[[Title]]` makes a link to a page.
     if before.ends_with("]]") {
         let open = before[..before.len() - 2].rfind("[[")?;
@@ -1039,7 +1224,9 @@ pub fn inline_shortcut(text: &Rich, caret: usize) -> Option<InlineShortcut> {
         }
         return Some(InlineShortcut { whole: open..caret, content: open + 1..text_end, mark: 0, link: Some(url) });
     }
-    for (delimiter, mark) in [("**", BOLD), ("__", BOLD), ("~~", STRIKE), ("`", CODE), ("*", ITALIC), ("_", ITALIC)] {
+    for (delimiter, mark) in
+        [("**", BOLD), ("__", BOLD), ("~~", STRIKE), ("`", CODE), ("$", MATH), ("*", ITALIC), ("_", ITALIC)]
+    {
         if !before.ends_with(delimiter) {
             continue;
         }
@@ -1054,7 +1241,7 @@ pub fn inline_shortcut(text: &Rich, caret: usize) -> Option<InlineShortcut> {
         // `**` must not be read as two `*`, nor `*` as half of `**`.
         let single = delimiter.len() == 1;
         let ch = delimiter.as_bytes()[0];
-        if single && mark != CODE {
+        if single && mark != CODE && mark != MATH {
             let bytes = before.as_bytes();
             if (open > 0 && bytes[open - 1] == ch) || bytes.get(open + 1) == Some(&ch) || inner.ends_with(ch as char) {
                 return None;
@@ -1231,6 +1418,64 @@ mod tests {
         assert_eq!(check("say **hi*"), None);
         assert_eq!(check("2 * 3 *"), None);
         assert_eq!(check("snake_case_"), None);
+    }
+
+    #[test]
+    fn formulas_are_read_and_written() {
+        let rich = parse_inline(r"**$a$** and $\pi r^2$ costs $5 or \$x");
+        assert_eq!(rich.text, r"a and \pi r^2 costs $5 or $x");
+        let at = |text: &str| rich.text.find(text).unwrap();
+        assert!(rich.styles[0].has(MATH) && rich.styles[0].has(BOLD));
+        assert!(rich.styles[at("pi")].has(MATH));
+        assert!(!rich.styles[at("costs")].has(MATH));
+        assert!(!rich.styles[at("5")].has(MATH) && !rich.styles[at("x")].has(MATH));
+        assert_eq!(parse_inline(&inline_markdown(&rich)), rich);
+        assert_eq!(parse_inline("$x$5").text, "$x$5");
+        assert_eq!(parse_inline("not $ x$").text, "not $ x$");
+
+        let blocks = parse("Before\n$$\n\\int_0^1 x\\,dx\n$$\nAfter\n\n$$ e^{i\\pi} = -1 $$\n\n$$a\n+ b$$");
+        let kinds: Vec<&Kind> = blocks.iter().map(|b| &b.kind).collect();
+        assert_eq!(kinds, [&Kind::Paragraph, &Kind::Math, &Kind::Paragraph, &Kind::Math, &Kind::Math]);
+        assert_eq!(blocks[1].text.text, "\\int_0^1 x\\,dx");
+        assert_eq!(blocks[3].text.text, "e^{i\\pi} = -1");
+        assert_eq!(blocks[4].text.text, "a\n+ b");
+        let written = serialize(&blocks);
+        assert!(written.contains("$$\n\\int_0^1 x\\,dx\n$$"), "{written}");
+        assert_eq!(parse(&written).iter().map(|b| b.kind.clone()).collect::<Vec<_>>(), blocks.iter().map(|b| b.kind.clone()).collect::<Vec<_>>());
+        // A paragraph that starts with `$$` stays one.
+        let literal = vec![Block::new(Kind::Paragraph, Rich::plain("$$ costs"))];
+        assert_eq!(parse(&serialize(&literal))[0].kind, Kind::Paragraph);
+    }
+
+    #[test]
+    fn dollars_typed_around_text_make_a_formula() {
+        let text = Rich::plain("so $x^2$");
+        let shortcut = inline_shortcut(&text, text.len()).expect("a formula");
+        assert_eq!((shortcut.mark, &text.text[shortcut.content]), (MATH, "x^2"));
+        assert!(inline_shortcut(&Rich::plain("$5 and $"), 8).is_none());
+        assert_eq!(block_shortcut("$$ "), Some(Kind::Math));
+    }
+
+    #[test]
+    fn coloured_text_is_read_and_written() {
+        let rich = parse_inline(r#"Some <span style="color: red">red **bold**</span> and <span style="color: blue; background: yellow">marked</span>."#);
+        assert_eq!(rich.text, "Some red bold and marked.");
+        let at = |text: &str| rich.text.find(text).unwrap();
+        assert_eq!((rich.styles[at("red")].color, rich.styles[at("red")].highlight), (1, 0));
+        assert!(rich.styles[at("bold")].has(BOLD) && rich.styles[at("bold")].color == 1);
+        assert_eq!((rich.styles[at("marked")].color, rich.styles[at("marked")].highlight), (6, 3));
+        assert_eq!(rich.styles[at("and")].color, 0);
+        let written = inline_markdown(&rich);
+        assert_eq!(parse_inline(&written), rich);
+        assert_eq!(
+            written,
+            r#"Some <span style="color: red">red **bold**</span> and <span style="color: blue; background: yellow">marked</span>."#
+        );
+        // A span naming no colour of ours keeps its text.
+        assert_eq!(parse_inline(r#"<span class="x">plain</span>"#).text, "plain");
+        // Text that only looks like a tag stays text.
+        let literal = Rich::plain("a <span> b");
+        assert_eq!(parse_inline(&inline_markdown(&literal)), literal);
     }
 
     #[test]

@@ -7,19 +7,52 @@ use std::rc::Rc;
 use gpui_kit::*;
 
 use super::editor::RichEditor;
+use super::math::{self, Formula};
+
+/// A formula drawn in place of its LaTeX: the text shows a stretch of
+/// invisible dots as wide as the picture, painted over them.
+#[derive(Clone)]
+pub struct Swap {
+    /// Where the LaTeX is in the text.
+    source: Range<usize>,
+    /// Where the dots are in the text as shown.
+    shown: Range<usize>,
+    formula: Formula,
+}
+
+/// The dot that holds a formula's place: narrow, and never a place to wrap.
+const DOT: char = '.';
 
 /// A block's text, shaped and wrapped: one entry per line of the text,
 /// each of which may wrap onto several rows.
 pub struct TextLayout {
     lines: Vec<(usize, WrappedLine)>,
     pub line_height: Pixels,
+    /// The length of the text and of the text as shown.
     len: usize,
+    shown_len: usize,
+    swaps: Vec<Swap>,
 }
 
 impl TextLayout {
     pub fn shape(
         text: &SharedString,
         runs: &[TextRun],
+        font_size: Pixels,
+        line_height: Pixels,
+        width: Option<Pixels>,
+        window: &mut Window,
+    ) -> Self {
+        Self::shape_swapped(text, runs, Vec::new(), text.len(), font_size, line_height, width, window)
+    }
+
+    /// Shapes `text`, a text of `len` bytes with `swaps` made in it.
+    #[allow(clippy::too_many_arguments)]
+    fn shape_swapped(
+        text: &SharedString,
+        runs: &[TextRun],
+        swaps: Vec<Swap>,
+        len: usize,
         font_size: Pixels,
         line_height: Pixels,
         width: Option<Pixels>,
@@ -33,7 +66,39 @@ impl TextLayout {
             lines.push((start, line));
             start += len + 1;
         }
-        Self { lines, line_height, len: text.len() }
+        Self { lines, line_height, len, shown_len: text.len(), swaps }
+    }
+
+    /// Where `offset` in the text is in the text as shown.
+    fn to_shown(&self, offset: usize) -> usize {
+        let mut shown = offset;
+        for swap in &self.swaps {
+            if offset <= swap.source.start {
+                break;
+            }
+            if offset < swap.source.end {
+                return swap.shown.start;
+            }
+            shown = offset - swap.source.end + swap.shown.end;
+        }
+        shown
+    }
+
+    /// Where `shown` in the text as shown is in the text: a place on a
+    /// formula goes to the nearer of its ends.
+    fn to_source(&self, shown: usize) -> usize {
+        let mut offset = shown;
+        for swap in &self.swaps {
+            if shown <= swap.shown.start {
+                break;
+            }
+            if shown < swap.shown.end {
+                let nearer_start = shown - swap.shown.start <= swap.shown.len() / 2;
+                return if nearer_start { swap.source.start } else { swap.source.end };
+            }
+            offset = shown - swap.shown.end + swap.source.end;
+        }
+        offset
     }
 
     fn rows(line: &WrappedLine) -> usize {
@@ -51,7 +116,11 @@ impl TextLayout {
 
     /// Where the caret for `offset` goes: the top left of its row.
     pub fn position(&self, offset: usize) -> Point<Pixels> {
-        let offset = offset.min(self.len);
+        self.shown_position(self.to_shown(offset.min(self.len)))
+    }
+
+    fn shown_position(&self, offset: usize) -> Point<Pixels> {
+        let offset = offset.min(self.shown_len);
         let mut top = px(0.);
         for (i, (start, line)) in self.lines.iter().enumerate() {
             let end = start + line.len();
@@ -77,7 +146,7 @@ impl TextLayout {
                 let index = match line.closest_index_for_position(local, self.line_height) {
                     Ok(index) | Err(index) => index,
                 };
-                return start + index.min(line.len());
+                return self.to_source(start + index.min(line.len())).min(self.len);
             }
             top += height;
         }
@@ -91,6 +160,23 @@ impl TextLayout {
             let _ = line.paint_background(at, self.line_height, TextAlign::Left, None, window, cx);
             let _ = line.paint(at, self.line_height, TextAlign::Left, None, window, cx);
             top += self.line_height * Self::rows(line) as f32;
+        }
+        for swap in &self.swaps {
+            let start = self.shown_position(swap.shown.start);
+            let end = self.shown_position(swap.shown.end);
+            let formula = &swap.formula;
+            // Centred on its dots, its baseline on the text's.
+            let x = if end.y == start.y { (start.x + end.x - formula.size.width) / 2. } else { start.x };
+            let (ascent, descent) = self
+                .lines
+                .iter()
+                .find(|(line_start, line)| swap.shown.start <= line_start + line.len())
+                .map_or((self.line_height * 0.75, self.line_height * 0.25), |(_, line)| {
+                    (line.unwrapped_layout.ascent, line.unwrapped_layout.descent)
+                });
+            let baseline = start.y + (self.line_height - ascent - descent) / 2. + ascent;
+            let bounds = Bounds::new(point(origin.x + x, origin.y + baseline - formula.baseline), formula.size);
+            let _ = window.paint_image(bounds, bounds, Corners::default(), formula.image.clone(), 0, false);
         }
     }
 
@@ -147,11 +233,90 @@ pub struct BlockText {
     line_height: Rems,
     placeholder: Option<(SharedString, TextRun)>,
     edit: Option<EditState>,
+    math: Option<InlineMath>,
+    /// The text as shown, with its formulas drawn, once laid out.
+    swapped: Option<(SharedString, Vec<TextRun>, Vec<Swap>)>,
+}
+
+/// The formulas in a block's text.
+pub struct InlineMath {
+    /// Where each formula's LaTeX is, and whether it is drawn rather than
+    /// shown as LaTeX.
+    pub formulas: Vec<(Range<usize>, bool)>,
+    pub color: Hsla,
+    /// For LaTeX that cannot be drawn.
+    pub error_color: Hsla,
+    /// The background LaTeX is shown on, which a drawn formula goes without.
+    pub source_background: Hsla,
 }
 
 impl BlockText {
     pub fn new(text: SharedString, runs: Vec<TextRun>, font_size: Rems, line_height: Rems) -> Self {
-        Self { text, runs, font_size, line_height, placeholder: None, edit: None }
+        Self { text, runs, font_size, line_height, placeholder: None, edit: None, math: None, swapped: None }
+    }
+
+    pub fn math(mut self, math: InlineMath) -> Self {
+        if !math.formulas.is_empty() {
+            self.math = Some(math);
+        }
+        self
+    }
+
+    /// Draws the formulas, and the text as it is shown with them.
+    fn swap_math(&mut self, font_size: Pixels, line_height: Pixels, window: &mut Window, cx: &mut App) {
+        let Some(math) = &self.math else { return };
+        let mut runs = self.runs.clone();
+        let mut drawn = Vec::new();
+        for (range, collapse) in &math.formulas {
+            let Some(source) = self.text.get(range.clone()) else { continue };
+            match math::formula(source, false, math.color, font_size, window, cx) {
+                Ok(formula) if *collapse => drawn.push((range.clone(), formula)),
+                Ok(_) => {}
+                Err(_) => recolor(&mut runs, range.clone(), math.error_color),
+            }
+        }
+        if drawn.is_empty() {
+            self.swapped = Some((self.text.clone(), runs, Vec::new()));
+            return;
+        }
+        let mut text = String::with_capacity(self.text.len());
+        let mut shown_runs = Vec::with_capacity(runs.len() + drawn.len());
+        let mut swaps = Vec::with_capacity(drawn.len());
+        let mut at = 0;
+        for (range, mut formula) in drawn {
+            if range.start < at {
+                continue;
+            }
+            text.push_str(&self.text[at..range.start]);
+            shown_runs.extend(slice_runs(&runs, at..range.start));
+            // A tall formula is made small enough to keep to its line.
+            let tallest = line_height * 1.2;
+            if formula.size.height > tallest {
+                let scale = tallest / formula.size.height;
+                formula.size = size(formula.size.width * scale, tallest);
+                formula.baseline *= scale;
+            }
+            let run = slice_runs(&runs, range.clone()).into_iter().next().unwrap_or_else(|| runs[0].clone());
+            let font_id = window.text_system().resolve_font(&run.font);
+            let dot = window.text_system().advance(font_id, font_size, DOT).map_or(font_size * 0.3, |s| s.width);
+            let count = ((formula.size.width + px(4.)) / dot).ceil().max(1.) as usize;
+            let start = text.len();
+            text.extend(std::iter::repeat_n(DOT, count));
+            let background = run.background_color.filter(|background| *background != math.source_background);
+            shown_runs.push(TextRun {
+                len: count * DOT.len_utf8(),
+                color: transparent_black(),
+                background_color: background,
+                underline: None,
+                strikethrough: None,
+                ..run
+            });
+            swaps.push(Swap { source: range.clone(), shown: start..text.len(), formula });
+            at = range.end;
+        }
+        text.push_str(&self.text[at..]);
+        shown_runs.extend(slice_runs(&runs, at..self.text.len()));
+        self.swapped = Some((text.into(), shown_runs, swaps));
     }
 
     pub fn placeholder(mut self, text: SharedString, run: TextRun) -> Self {
@@ -169,7 +334,10 @@ impl BlockText {
             Some((text, run)) if self.text.is_empty() => {
                 (text.clone(), vec![TextRun { len: text.len(), ..run.clone() }])
             }
-            _ => (self.text.clone(), self.runs.clone()),
+            _ => match &self.swapped {
+                Some((text, runs, _)) => (text.clone(), runs.clone()),
+                None => (self.text.clone(), self.runs.clone()),
+            },
         }
     }
 }
@@ -202,6 +370,7 @@ impl Element for BlockText {
         style.size.width = relative(1.).into();
         let font_size = self.font_size.to_pixels(window.rem_size());
         let line_height = self.line_height.to_pixels(window.rem_size());
+        self.swap_math(font_size, line_height, window, cx);
         let (text, runs) = self.shown();
         let layout = window.request_measured_layout(style, move |known, available, window, _| {
             let width = known.width.or(match available.width {
@@ -211,7 +380,6 @@ impl Element for BlockText {
             let layout = TextLayout::shape(&text, &runs, font_size, line_height, width, window);
             size(width.unwrap_or(layout.width()), layout.height())
         });
-        let _ = cx;
         (layout, ())
     }
 
@@ -227,7 +395,19 @@ impl Element for BlockText {
         let font_size = self.font_size.to_pixels(window.rem_size());
         let line_height = self.line_height.to_pixels(window.rem_size());
         let width = Some(bounds.size.width);
-        let layout = TextLayout::shape(&self.text, &self.runs, font_size, line_height, width, window);
+        let layout = match &self.swapped {
+            Some((text, runs, swaps)) => TextLayout::shape_swapped(
+                text,
+                runs,
+                swaps.clone(),
+                self.text.len(),
+                font_size,
+                line_height,
+                width,
+                window,
+            ),
+            None => TextLayout::shape(&self.text, &self.runs, font_size, line_height, width, window),
+        };
         let shown = match &self.placeholder {
             Some(_) if self.text.is_empty() => {
                 let (text, runs) = self.shown();
@@ -277,4 +457,27 @@ impl Element for BlockText {
             edit.editor.update(cx, |editor, _| editor.record_layout(id, bounds, layout));
         }
     }
+}
+
+/// The runs covering `range` of the text, cut to it.
+fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (start, end) = (at.max(range.start), (at + run.len).min(range.end));
+        if start < end {
+            out.push(TextRun { len: end - start, ..run.clone() });
+        }
+        at += run.len;
+    }
+    out
+}
+
+/// `runs` with the text in `range` in `color`.
+fn recolor(runs: &mut Vec<TextRun>, range: Range<usize>, color: Hsla) {
+    let total: usize = runs.iter().map(|run| run.len).sum();
+    let mut changed = slice_runs(runs, 0..range.start);
+    changed.extend(slice_runs(runs, range.clone()).into_iter().map(|run| TextRun { color, ..run }));
+    changed.extend(slice_runs(runs, range.end..total));
+    *runs = changed;
 }

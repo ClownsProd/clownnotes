@@ -12,8 +12,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::element::{BlockText, EditState, TextLayout};
-use super::model::{self, BOLD, Block, CODE, ITALIC, Kind, Rich, STRIKE, Style, UNDERLINE};
+use super::element::{BlockText, EditState, InlineMath, TextLayout};
+use super::math::MathBlock;
+use super::model::{self, BOLD, Block, CODE, ITALIC, Kind, MATH, Rich, STRIKE, Style, TINTS, UNDERLINE};
 use crate::media::{self, Loaded, MediaKind};
 use crate::ui;
 
@@ -217,6 +218,7 @@ fn menu_items() -> Vec<MenuItem> {
         item("To-do list", "Tasks to tick off", Lucide::ListTodo, MenuAction::Kind(Kind::Todo(false))),
         item("Code block", "Code with formatting kept", Lucide::SquareCode, MenuAction::Kind(Kind::Code(String::new()))),
         item("Quote", "A quotation", Lucide::TextQuote, MenuAction::Kind(Kind::Quote)),
+        item("Formula", "Mathematics in LaTeX", Lucide::Sigma, MenuAction::Kind(Kind::Math)),
         item("Divider", "A line across the page", Lucide::Minus, MenuAction::Kind(Kind::Divider)),
         item("Link to page", "Link to another page", Lucide::FileText, MenuAction::LinkPage),
         item("Image or video", "Upload a picture or a video", Lucide::ImagePlus, MenuAction::Upload(true)),
@@ -254,6 +256,8 @@ pub struct RichEditor {
     /// Keeps the chosen `/` menu item in view.
     menu_scroll: ScrollHandle,
     kinds_open: bool,
+    /// Whether the toolbar's colour choices are open.
+    tints_open: bool,
     read_only: bool,
     markdown: String,
     starts: Vec<usize>,
@@ -328,7 +332,7 @@ fn text_metrics(kind: &Kind) -> (f32, f32) {
         Kind::Heading(3) => (1.25, 1.75),
         Kind::Heading(4) => (1.125, 1.625),
         Kind::Heading(_) => (1.0, 1.625),
-        Kind::Code(_) | Kind::Raw => (0.875, 1.375),
+        Kind::Code(_) | Kind::Raw | Kind::Math => (0.875, 1.375),
         _ => (1.0, 1.625),
     }
 }
@@ -336,7 +340,7 @@ fn text_metrics(kind: &Kind) -> (f32, f32) {
 /// The text of a block as runs of fonts and colours.
 fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
     let theme = cx.theme();
-    let mono = matches!(block.kind, Kind::Code(_)) || (block.kind == Kind::Raw && editing_raw);
+    let mono = matches!(block.kind, Kind::Code(_) | Kind::Math) || (block.kind == Kind::Raw && editing_raw);
     let base_family = if mono { theme.mono_font_family.clone() } else { theme.font_family.clone() };
     let base_weight = match block.kind {
         Kind::Heading(1 | 2) => FontWeight::BOLD,
@@ -352,9 +356,13 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
     let mut runs = Vec::new();
     for (range, style) in block.text.runs() {
         let code = style.has(CODE) && !block.kind.is_verbatim();
-        let family = if code { theme.mono_font_family.clone() } else { base_family.clone() };
+        // A formula shown as its LaTeX, while the caret is in it.
+        let math = style.has(MATH) && !block.kind.is_verbatim();
+        let family = if code || math { theme.mono_font_family.clone() } else { base_family.clone() };
         let weight = if style.has(BOLD) { FontWeight::BOLD } else { base_weight };
         let color = if style.link.is_some() { theme.link } else { base_color };
+        let tinted = (style.color != 0).then(|| crate::theme::tint_text(style.color, cx));
+        let color = tinted.unwrap_or(color);
         let font = Font {
             weight,
             style: if style.has(ITALIC) { FontStyle::Italic } else { FontStyle::Normal },
@@ -363,8 +371,12 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
         runs.push(TextRun {
             len: range.len(),
             font,
-            color: if code { theme.red } else { color },
-            background_color: code.then(|| theme.muted),
+            color: if code && tinted.is_none() { theme.red } else { color },
+            background_color: if style.highlight != 0 {
+                Some(crate::theme::tint_back(style.highlight, cx))
+            } else {
+                (code || math).then(|| theme.muted)
+            },
             underline: (style.has(UNDERLINE) || style.link.is_some()).then(|| UnderlineStyle {
                 thickness: px(1.),
                 color: Some(color.opacity(if style.link.is_some() { 0.6 } else { 1. })),
@@ -397,6 +409,7 @@ fn placeholder_for(kind: &Kind) -> &'static str {
         Kind::Todo(_) => "To-do",
         Kind::Quote => "Quote",
         Kind::Code(_) => "Code",
+        Kind::Math => "A formula in LaTeX, like E = mc^2",
         _ => "Type '/' for commands",
     }
 }
@@ -599,13 +612,57 @@ fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_i
             Some(text) => div().w_full().px(rems(0.5)).rounded(rems(0.25)).bg(theme.muted).child(text).into_any_element(),
             None => TextView::markdown(raw_id, block.text.text.clone()).selectable(false).w_full().into_any_element(),
         }),
+        Kind::Math => match text {
+            // Its LaTeX while it is edited, drawn below.
+            Some(text) => row.py(rems(0.25)).child(
+                v_flex()
+                    .w_full()
+                    .rounded(rems(0.5))
+                    .bg(theme.muted)
+                    .child(div().px(rems(0.75)).py(rems(0.5)).child(text))
+                    .child(div().border_t_1().border_color(theme.border).child(MathBlock::new(block.text.text.clone()))),
+            ),
+            None => row.py(rems(0.25)).child(MathBlock::new(block.text.text.clone())),
+        },
         Kind::Paragraph => row.py(rems(0.1875)).children(text),
     }
 }
 
+/// The formulas in a block's text, drawn but for one the caret is at.
+fn inline_math(block: &Block, caret: Option<usize>, cx: &App) -> InlineMath {
+    let mut formulas = Vec::new();
+    if !block.kind.is_verbatim() {
+        let mut start = None;
+        let styles = &block.text.styles;
+        for i in 0..=styles.len() {
+            let inside = styles.get(i).is_some_and(|style| style.has(MATH));
+            match (inside, start) {
+                (true, None) => start = Some(i),
+                (false, Some(from)) => {
+                    // Shown as LaTeX while the caret is at it.
+                    let editing = caret.is_some_and(|caret| from <= caret && caret <= i);
+                    formulas.push((from..i, !editing));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let theme = cx.theme();
+    let base = if matches!(block.kind, Kind::Todo(true) | Kind::Heading(6)) { theme.muted_foreground } else { theme.foreground };
+    InlineMath { formulas, color: base, error_color: theme.red, source_background: theme.muted }
+}
+
+/// Whether a block is shown formatted whole, its source only while edited.
+fn shown_whole(kind: &Kind) -> bool {
+    matches!(kind, Kind::Raw | Kind::Math)
+}
+
 fn static_text(block: &Block, cx: &App) -> AnyElement {
     let (size, line) = text_metrics(&block.kind);
-    BlockText::new(block.text.text.clone().into(), text_runs(block, false, cx), rems(size), rems(line)).into_any_element()
+    BlockText::new(block.text.text.clone().into(), text_runs(block, false, cx), rems(size), rems(line))
+        .math(inline_math(block, None, cx))
+        .into_any_element()
 }
 
 /// A note shown formatted, as the editor would show it, without editing.
@@ -615,7 +672,7 @@ pub fn render_static(markdown: &str, cx: &mut App) -> AnyElement {
     let numbers = numbers(&blocks);
     let mut column = v_flex().w_full();
     for (ix, block) in blocks.iter().enumerate() {
-        let text = block.kind.has_text().then(|| static_text(block, cx)).filter(|_| block.kind != Kind::Raw);
+        let text = block.kind.has_text().then(|| static_text(block, cx)).filter(|_| !shown_whole(&block.kind));
         column = column.child(block_row(block, numbers[ix], text, ("raw", ix).into(), cx));
     }
     column.into_any_element()
@@ -628,6 +685,7 @@ impl RichEditor {
             this.selecting = false;
             this.menu = None;
             this.kinds_open = false;
+            this.tints_open = false;
             cx.emit(RichEvent::Blur);
             cx.notify();
         })];
@@ -647,6 +705,7 @@ impl RichEditor {
             menu: None,
             menu_scroll: ScrollHandle::new(),
             kinds_open: false,
+            tints_open: false,
             read_only: false,
             markdown: String::new(),
             starts: Vec::new(),
@@ -878,6 +937,7 @@ impl RichEditor {
         self.marked = None;
         self.pending = None;
         self.kinds_open = false;
+        self.tints_open = false;
     }
 
     fn move_to(&mut self, pos: Pos, select: bool, window: &Window, cx: &mut Context<Self>) {
@@ -1038,6 +1098,10 @@ impl RichEditor {
         } else {
             block.text.styles.first().cloned().unwrap_or_default()
         };
+        // Typing just after a formula does not add to it: it is drawn.
+        if style.has(MATH) && block.text.styles.get(offset).is_none_or(|next| !next.has(MATH)) {
+            style = style.with(MATH, false);
+        }
         // Typing at the end of a link does not lengthen it.
         if style.link.is_some() && block.text.link_at(offset).is_none_or(|(range, _)| range.end == offset) {
             style.link = None;
@@ -1104,7 +1168,7 @@ impl RichEditor {
         {
             let block = &mut self.blocks[pos.block];
             block.text.replace(0..pos.offset, Rich::default());
-            if let Kind::Code(_) = kind {
+            if kind.is_verbatim() {
                 block.text = Rich::plain(&block.text.text);
             }
             block.kind = kind;
@@ -1112,7 +1176,7 @@ impl RichEditor {
             self.set_caret(Pos { block: pos.block, offset: 0 }, false);
             return;
         }
-        if matches!(typed, "*" | "_" | "~" | "`" | "]" | ")")
+        if matches!(typed, "*" | "_" | "~" | "`" | "$" | "]" | ")")
             && let Some(shortcut) = model::inline_shortcut(&block.text, pos.offset)
         {
             let block = &mut self.blocks[pos.block];
@@ -1230,7 +1294,12 @@ impl RichEditor {
                 self.insert_block(pos.block + 1, Block::paragraph());
                 self.set_caret(Pos { block: pos.block + 1, offset: 0 }, false);
             }
-            Kind::Code(_) | Kind::Raw => {
+            Kind::Math if pos.offset == block.text.len() => {
+                // Enter at the end of a formula is done with it.
+                self.insert_block(pos.block + 1, Block::paragraph());
+                self.set_caret(Pos { block: pos.block + 1, offset: 0 }, false);
+            }
+            Kind::Code(_) | Kind::Raw | Kind::Math => {
                 // Enter on an empty last line leaves the block.
                 let text = &block.text.text;
                 if pos.offset == text.len() && (text.ends_with('\n') || text.is_empty()) && !text.is_empty() {
@@ -1257,6 +1326,11 @@ impl RichEditor {
                 self.blocks[pos.block] = Block::new(Kind::Divider, Rich::default());
                 self.insert_block(pos.block + 1, Block::paragraph());
                 self.set_caret(Pos { block: pos.block + 1, offset: 0 }, false);
+            }
+            Kind::Paragraph if block.text.text == "$$" && pos.offset == block.text.len() => {
+                self.blocks[pos.block] = Block::new(Kind::Math, Rich::default());
+                self.touch(pos.block);
+                self.set_caret(Pos { block: pos.block, offset: 0 }, false);
             }
             Kind::Paragraph if block.text.text.starts_with("```") && pos.offset == block.text.len() => {
                 let language = block.text.text.trim_start_matches('`').trim().to_owned();
@@ -1419,6 +1493,112 @@ impl RichEditor {
         self.commit(cx);
     }
 
+    /// Colours the selected text, or what is typed next: each of `color`
+    /// and `highlight` given replaces the one there, 0 taking it away.
+    fn set_tint(&mut self, color: Option<u8>, highlight: Option<u8>, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if !self.has_selection() {
+            let mut style = self.style_for_typing();
+            style.color = color.unwrap_or(style.color);
+            style.highlight = highlight.unwrap_or(style.highlight);
+            self.pending = Some(style);
+            cx.notify();
+            return;
+        }
+        let (start, end) = self.ordered();
+        for ix in start.block..=end.block {
+            if self.blocks[ix].kind.is_verbatim() || !self.blocks[ix].kind.has_text() {
+                continue;
+            }
+            let Some(range) = self.selected_in(ix).filter(|r| !r.is_empty()) else { continue };
+            self.blocks[ix].text.set_tint(range, color, highlight);
+            self.touch(ix);
+        }
+        self.commit(cx);
+    }
+
+    /// The colour and highlight the whole selection has, where it has one.
+    fn selected_tint(&self) -> (Option<u8>, Option<u8>) {
+        let (start, end) = self.ordered();
+        let mut colors = Vec::new();
+        for ix in start.block..=end.block {
+            let Some(range) = self.selected_in(ix).filter(|r| !r.is_empty()) else { continue };
+            colors.extend(self.blocks[ix].text.styles[range].iter().map(|s| (s.color, s.highlight)));
+        }
+        let same = |pick: fn(&(u8, u8)) -> u8| {
+            let first = pick(colors.first()?);
+            colors.iter().all(|c| pick(c) == first).then_some(first)
+        };
+        (same(|c| c.0), same(|c| c.1))
+    }
+
+    fn render_tints(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let (color, highlight) = self.selected_tint();
+        let swatch = |id: (&'static str, usize), chosen: bool| {
+            div()
+                .id(id)
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .border_1()
+                .border_color(if chosen { theme.primary } else { theme.border })
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+        };
+        let mut text_row = h_flex().gap_1();
+        let mut back_row = h_flex().gap_1();
+        for ix in 0..=TINTS.len() as u8 {
+            let label = if ix == 0 { "Default".to_owned() } else { TINTS[ix as usize - 1].to_owned() };
+            text_row = text_row.child(
+                swatch(("tint-text", ix as usize), color == Some(ix))
+                    .text_color(crate::theme::tint_text(ix, cx))
+                    .child("A")
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Text: {label}")).build(window, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_tint(Some(ix), None, cx);
+                        }),
+                    ),
+            );
+            let label = if ix == 0 { "None".to_owned() } else { TINTS[ix as usize - 1].to_owned() };
+            back_row = back_row.child(
+                swatch(("tint-back", ix as usize), highlight == Some(ix))
+                    .bg(if ix == 0 { theme.popover } else { crate::theme::tint_back(ix, cx) })
+                    .when(ix == 0, |this| this.text_color(theme.muted_foreground).child(Icon::new(Lucide::Ban).xsmall()))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Highlight: {label}")).build(window, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_tint(None, Some(ix), cx);
+                        }),
+                    ),
+            );
+        }
+        let caption = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
+        v_flex()
+            .gap_1()
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_lg()
+            .occlude()
+            .child(caption("Text"))
+            .child(text_row)
+            .child(caption("Highlight"))
+            .child(back_row)
+    }
+
     fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
         let (start, end) = self.ordered();
         if kind == Kind::Divider {
@@ -1495,7 +1675,7 @@ impl RichEditor {
                         return;
                     }
                     let mut rich = Rich::default();
-                    rich.push(&url, &Style { marks: 0, link: Some(url.as_str().into()) });
+                    rich.push(&url, &Style { link: Some(url.as_str().into()), ..Style::default() });
                     this.set_caret(Pos { block, offset: range.start }, false);
                     this.insert_rich(rich);
                 } else {
@@ -1531,7 +1711,7 @@ impl RichEditor {
             return;
         }
         let mut rich = Rich::default();
-        rich.push(name, &Style { marks: 0, link: Some(url.into()) });
+        rich.push(name, &Style { link: Some(url.into()), ..Style::default() });
         self.insert_rich(rich);
         self.pending = Some(Style::default());
         self.commit(cx);
@@ -1539,7 +1719,7 @@ impl RichEditor {
 
     pub fn insert_page_link(&mut self, title: &str, target: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut rich = Rich::default();
-        rich.push(title, &Style { marks: 0, link: Some(target.into()) });
+        rich.push(title, &Style { link: Some(target.into()), ..Style::default() });
         self.insert_rich(rich);
         self.pending = Some(Style::default());
         self.commit(cx);
@@ -1756,6 +1936,7 @@ impl RichEditor {
             Kind::Todo(_) => "To-do".into(),
             Kind::Quote => "Quote".into(),
             Kind::Code(_) => "Code".into(),
+            Kind::Math => "Formula".into(),
             _ => "Text".into(),
         };
         let separator = || div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border);
@@ -1777,6 +1958,7 @@ impl RichEditor {
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.kinds_open = !this.kinds_open;
+                    this.tints_open = false;
                     cx.notify();
                 }),
             );
@@ -1802,7 +1984,12 @@ impl RichEditor {
                 this.toggle_mark(STRIKE, cx)
             }))
             .child(self.toolbar_button("tb-code", Lucide::Code, all_have(CODE), cx, |this, _, cx| this.toggle_mark(CODE, cx)))
-            .child(self.toolbar_button("tb-link", Lucide::Link, false, cx, |this, window, cx| this.edit_link(window, cx)));
+            .child(self.toolbar_button("tb-link", Lucide::Link, false, cx, |this, window, cx| this.edit_link(window, cx)))
+            .child(self.toolbar_button("tb-color", Lucide::Baseline, self.tints_open, cx, |this, _, cx| {
+                this.tints_open = !this.tints_open;
+                this.kinds_open = false;
+                cx.notify();
+            }));
 
         let mut stack = v_flex().gap_1().child(bar);
         if self.kinds_open {
@@ -1842,6 +2029,9 @@ impl RichEditor {
                 );
             }
             stack = stack.child(list);
+        }
+        if self.tints_open {
+            stack = stack.child(self.render_tints(cx));
         }
         Some(
             deferred(anchored().position(point(at.x, at.y - px(44.))).snap_to_window_with_margin(px(8.)).child(stack))
@@ -2103,13 +2293,15 @@ impl Render for RichEditor {
             let id = self.ids[ix];
             let is_head = ix == self.head.block;
             let selection = self.selected_in(ix);
-            let raw_editing = block.kind == Kind::Raw && is_head && editing;
-            let text = if !block.kind.has_text() || (block.kind == Kind::Raw && !raw_editing) {
+            let raw_editing = shown_whole(&block.kind) && is_head && editing;
+            let text = if !block.kind.has_text() || (shown_whole(&block.kind) && !raw_editing) {
                 None
             } else {
                 let (size, line) = text_metrics(&block.kind);
                 let runs = text_runs(block, raw_editing, cx);
-                let mut element = BlockText::new(block.text.text.clone().into(), runs, rems(size), rems(line));
+                let caret_here = (is_head && editing).then_some(self.head.offset);
+                let mut element = BlockText::new(block.text.text.clone().into(), runs, rems(size), rems(line))
+                    .math(inline_math(block, caret_here, cx));
                 let wants_placeholder = (is_head && editing) || (only_empty && !self.read_only);
                 if wants_placeholder && block.text.is_empty() {
                     let text = if only_empty && !is_head || (only_empty && !focused) {
@@ -2141,11 +2333,11 @@ impl Render for RichEditor {
             };
             let mut row = block_row(block, numbers[ix], text, ("raw", id as usize).into(), cx).id(("block", id as usize));
             // A whole block in the selection is shaded as a whole.
-            let whole = selection.as_ref().is_some_and(|r| !block.kind.has_text() || (r.start == 0 && r.end == block.text.len() && block.kind == Kind::Raw));
+            let whole = selection.as_ref().is_some_and(|r| !block.kind.has_text() || (r.start == 0 && r.end == block.text.len() && shown_whole(&block.kind)));
             if whole || (block.kind.is_atomic() && is_head && editing) {
                 row = row.bg(theme.selection.opacity(0.5)).rounded_md();
             }
-            if block.kind.is_atomic() || (block.kind == Kind::Raw && !raw_editing) {
+            if block.kind.is_atomic() || (shown_whole(&block.kind) && !raw_editing) {
                 let len = block.text.len();
                 row = row.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
@@ -2303,7 +2495,8 @@ impl Render for RichEditor {
                 }
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
-                if this.menu.take().is_some() || std::mem::take(&mut this.kinds_open) {
+                let open = std::mem::take(&mut this.kinds_open) | std::mem::take(&mut this.tints_open);
+                if this.menu.take().is_some() || open {
                     cx.notify();
                 } else if this.has_selection() {
                     let head = this.head;
@@ -2354,6 +2547,7 @@ impl Render for RichEditor {
                     }
                     let Some(pos) = this.hit(event.position) else { return };
                     this.kinds_open = false;
+                    this.tints_open = false;
                     if event.modifiers.shift {
                         this.move_to(pos, true, window, cx);
                     } else if event.click_count == 2 {

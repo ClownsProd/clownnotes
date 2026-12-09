@@ -10,13 +10,19 @@
 //! Both are read into the same block tree, which becomes markdown. Images and
 //! attachments become uploaded files, links between documents become links
 //! between the new pages, and folders become pages holding their documents.
-//! Whiteboard (edgeless) drawings are not brought over.
+//!
+//! A document's canvas (AFFiNE's edgeless mode) becomes the page's
+//! whiteboard: each note on it a card, connectors between notes, shapes,
+//! texts, pictures and linked pages the connectors join, freehand drawing
+//! as pen lines. Only notes AFFiNE shows in page mode make up the page's
+//! text, as there.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
+use clown_core::doc::{BODY_NODE, Stroke};
 use clown_core::proto::ServerMsg;
 use clown_core::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -150,10 +156,17 @@ pub fn run(state: &AppState, user: &User, mut workspace: Workspace, org: &Org) -
             title: item.title.clone(),
         };
         let markdown = ctx.document(root);
+        let board = ctx.board(root, &page.id);
         report.files += ctx.files;
         report.warnings.extend(ctx.warnings);
-        if !markdown.trim().is_empty() {
-            state.hub.edit(page, &user.id, |doc| doc.set_text(&markdown).map(|_| ()))?;
+        if !markdown.trim().is_empty() || board.is_some() {
+            state.hub.edit(page, &user.id, |doc| {
+                doc.set_text(&markdown)?;
+                if let Some(board) = &board {
+                    doc.set_board(board)?;
+                }
+                Ok(())
+            })?;
         }
     }
     state.hub.notify(&org.id, ServerMsg::TreeChanged { org: org.id.clone() });
@@ -387,7 +400,7 @@ fn blocks_of(doc: &Doc) -> Option<Value> {
             }
         }
         let children: Vec<Value> = children.iter().filter_map(|c| build(c, all, txn, seen, depth + 1)).collect();
-        Some(json!({ "flavour": flavour, "props": unflatten(props), "children": children }))
+        Some(json!({ "id": id, "flavour": flavour, "props": unflatten(props), "children": children }))
     }
     build(&root, &all, &txn, &mut HashSet::new(), 0)
 }
@@ -503,9 +516,15 @@ struct Chunk {
 }
 
 impl Render<'_> {
+    /// The page's text: the notes AFFiNE shows in page mode.
     fn document(&mut self, root: &Value) -> String {
+        let shown: Vec<Value> = children(root).iter().filter(|b| in_doc(b)).cloned().collect();
+        self.markdown_of(&shown)
+    }
+
+    fn markdown_of(&mut self, blocks: &[Value]) -> String {
         let mut chunks = Vec::new();
-        for child in children(root) {
+        for child in blocks {
             self.block(child, 0, &mut chunks);
         }
         let mut out = String::new();
@@ -543,12 +562,8 @@ impl Render<'_> {
                 }
                 return;
             }
-            "affine:surface" => {
-                if prop("elements").and_then(Value::as_object).is_some_and(|e| !e.is_empty()) {
-                    self.warn("its whiteboard drawings were not imported");
-                }
-                return;
-            }
+            // The canvas becomes the whiteboard; see `board`.
+            "affine:surface" => return,
             "affine:paragraph" => {
                 let text = self.inline(prop("text"));
                 if !text.trim().is_empty() {
@@ -560,7 +575,9 @@ impl Render<'_> {
                         "quote" => quote(&text),
                         _ => escape_line_start(&text),
                     };
-                    if indent > 0 {
+                    // Under a list item it continues the item; after a block
+                    // that broke the list off, indented, it would read as code.
+                    if indent > 0 && out.last().is_some_and(|chunk| chunk.list) {
                         out.push(Chunk { text: indent_lines(&line, &pad), list: true });
                     } else {
                         push(out, line);
@@ -600,7 +617,10 @@ impl Render<'_> {
             "affine:divider" => push(out, "---".to_owned()),
             "affine:latex" => {
                 let latex = prop("latex").and_then(Value::as_str).unwrap_or("");
-                push(out, format!("```latex\n{latex}\n```"));
+                let latex = latex.trim();
+                if !latex.is_empty() {
+                    push(out, format!("$$\n{latex}\n$$"));
+                }
             }
             "affine:image" => {
                 let key = prop("sourceId").and_then(Value::as_str).unwrap_or("");
@@ -758,6 +778,11 @@ impl Render<'_> {
                 out.push_str(&self.page_link(id, title));
                 continue;
             }
+            // An inline formula stands on a placeholder character.
+            if let Some(latex) = attrs.get("latex").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()) {
+                out.push_str(&format!("${latex}$"));
+                continue;
+            }
             if attrs.get("code").and_then(Value::as_bool) == Some(true) {
                 let ticks = "`".repeat(longest_run(&text, '`') + 1);
                 let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
@@ -778,6 +803,16 @@ impl Render<'_> {
             let link = attrs.get("link").and_then(Value::as_str).filter(|l| !l.is_empty());
             if link.is_some() {
                 open.push('[');
+            }
+            // Colours are kept as this app writes them.
+            let tint = |name: &str| attrs.get(name).and_then(Value::as_str).and_then(tint_name);
+            let tints: Vec<String> = [("color", tint("color")), ("background", tint("background"))]
+                .into_iter()
+                .filter_map(|(property, name)| Some(format!("{property}: {}", name?)))
+                .collect();
+            if !tints.is_empty() {
+                open.push_str(&format!("<span style=\"{}\">", tints.join("; ")));
+                close.push_str("</span>");
             }
             for (name, start, end) in
                 [("bold", "**", "**"), ("italic", "*", "*"), ("strike", "~~", "~~"), ("underline", "<u>", "</u>")]
@@ -838,6 +873,281 @@ impl Render<'_> {
         }
         Some(lines.join("\n"))
     }
+}
+
+// ---- The canvas to a whiteboard ----
+
+impl Render<'_> {
+    /// The page's whiteboard, made from AFFiNE's canvas, when the document
+    /// has anything on it beyond the notes of its page.
+    fn board(&mut self, root: &Value, page_id: &Id) -> Option<Board> {
+        let mut board = Board::default();
+        // AFFiNE's ids of what became a card, with the card's id and bounds.
+        let mut cards: HashMap<String, (Id, [f64; 4])> = HashMap::new();
+        // Bounds of everything on the canvas, for connectors ending on what
+        // did not become a card.
+        let mut bounds: HashMap<String, [f64; 4]> = HashMap::new();
+        let mut canvas_only = false;
+        let mut body_placed = false;
+
+        for note in children(root).iter().filter(|b| flavour(b) == "affine:note") {
+            let id = block_id(note);
+            let Some(rect) = xywh(note.pointer("/props/xywh")) else { continue };
+            bounds.insert(id.clone(), rect);
+            // The first note of the page is the page itself on the board.
+            if in_doc(note) && !body_placed {
+                body_placed = true;
+                board.nodes.push(card(BODY_NODE.to_owned(), NodeKind::Page, Some(page_id.clone()), String::new(), rect));
+                cards.insert(id, (BODY_NODE.to_owned(), rect));
+                continue;
+            }
+            canvas_only |= !in_doc(note);
+            let text = self.markdown_of(children(note));
+            board.nodes.push(card(id.clone(), NodeKind::Text, None, text, rect));
+            cards.insert(id.clone(), (id, rect));
+        }
+
+        let surface = children(root).iter().find(|b| flavour(b) == "affine:surface");
+        for block in surface.map(children).unwrap_or_default() {
+            canvas_only = true;
+            let id = block_id(block);
+            let Some(rect) = xywh(block.pointer("/props/xywh")) else { continue };
+            bounds.insert(id.clone(), rect);
+            let node = match flavour(block) {
+                // Frames are regions drawn behind what is on them; the board has none.
+                "affine:frame" => continue,
+                "affine:embed-linked-doc" | "affine:embed-synced-doc" => {
+                    let Some((page, _)) = block.pointer("/props/pageId").and_then(Value::as_str).and_then(|p| self.links.get(p))
+                    else {
+                        continue;
+                    };
+                    let size = [rect[0], rect[1], rect[2].clamp(180., 360.), 52.];
+                    card(id.clone(), NodeKind::Page, Some(page.clone()), String::new(), size)
+                }
+                _ => {
+                    let text = self.markdown_of(std::slice::from_ref(block));
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    card(id.clone(), NodeKind::Text, None, text, rect)
+                }
+            };
+            cards.insert(id.clone(), (id, rect));
+            board.nodes.push(node);
+        }
+
+        let empty = JsonMap::new();
+        let elements = surface.and_then(|s| s.pointer("/props/elements")).and_then(Value::as_object).unwrap_or(&empty);
+        // Boxed in the Yjs document as `{ type, value }`.
+        let elements = match elements.get("value").and_then(Value::as_object) {
+            Some(value) if elements.get("type").and_then(Value::as_str).is_some_and(|t| t.contains("native")) => value,
+            _ => elements,
+        };
+        canvas_only |= !elements.is_empty();
+        let mut shapes_without_text = HashSet::new();
+        for (id, element) in elements {
+            let kind = element.get("type").and_then(Value::as_str).unwrap_or("");
+            let rect = xywh(element.get("xywh"));
+            if let Some(rect) = rect {
+                bounds.insert(id.clone(), rect);
+            }
+            match kind {
+                "shape" | "text" => {
+                    let Some(rect) = rect else { continue };
+                    let text = self.inline(element.get("text"));
+                    if text.trim().is_empty() {
+                        shapes_without_text.insert(id.clone());
+                    }
+                    board.nodes.push(card(id.clone(), NodeKind::Text, None, text, rect));
+                    cards.insert(id.clone(), (id.clone(), rect));
+                }
+                "brush" | "highlighter" => {
+                    let (Some(rect), Some(points)) = (rect, element.get("points").and_then(Value::as_array)) else { continue };
+                    let Some(color) = ink(element.get("color")) else { continue };
+                    // Points are relative to the drawing's box.
+                    let points: Vec<(f64, f64)> = points
+                        .iter()
+                        .filter_map(|p| Some((rect[0] + p.get(0)?.as_f64()?, rect[1] + p.get(1)?.as_f64()?)))
+                        .collect();
+                    if points.len() >= 2 {
+                        let width = element.get("lineWidth").and_then(Value::as_f64).unwrap_or(4.);
+                        board.strokes.push(Stroke { id: id.clone(), points, color, width });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (id, element) in elements {
+            match element.get("type").and_then(Value::as_str).unwrap_or("") {
+                "connector" => {
+                    let (from, to) = (element.get("source"), element.get("target"));
+                    let end_card = |end: Option<&Value>| -> Option<Id> {
+                        let id = end?.get("id")?.as_str()?;
+                        cards.get(id).map(|(card, _)| card.clone())
+                    };
+                    if let (Some(from), Some(to)) = (end_card(from), end_card(to)) {
+                        if from != to {
+                            let label = plain(element.get("text"));
+                            // AFFiNE's usual grey is this app's usual connector colour.
+                            let color = ink(element.get("stroke")).filter(|c| c != "#929292").unwrap_or_default();
+                            board.edges.push(BoardEdge { id: id.clone(), from, to, label, color });
+                        }
+                        continue;
+                    }
+                    // A connector not joining two cards is drawn as a line.
+                    let point = |end: Option<&Value>| -> Option<(f64, f64)> {
+                        let end = end?;
+                        let at = end.get("position").and_then(Value::as_array).and_then(|p| Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?)));
+                        match end.get("id").and_then(Value::as_str) {
+                            Some(id) => {
+                                let r = bounds.get(id)?;
+                                let (fx, fy) = at.unwrap_or((0.5, 0.5));
+                                Some((r[0] + fx * r[2], r[1] + fy * r[3]))
+                            }
+                            None => at,
+                        }
+                    };
+                    let (Some(a), Some(b)) = (point(from), point(to)) else { continue };
+                    let Some(color) = ink(element.get("stroke")) else { continue };
+                    let width = element.get("strokeWidth").and_then(Value::as_f64).unwrap_or(2.);
+                    board.strokes.push(Stroke { id: id.clone(), points: vec![a, b], color, width });
+                }
+                // A mind map's branches join each node to its parent.
+                "mindmap" => {
+                    let Some(nodes) = element.get("children") else { continue };
+                    let nodes = nodes.get("json").unwrap_or(nodes);
+                    for (child, info) in nodes.as_object().into_iter().flatten() {
+                        let Some(parent) = info.get("parent").and_then(Value::as_str) else { continue };
+                        if let (Some((from, _)), Some((to, _))) = (cards.get(parent), cards.get(child.as_str())) {
+                            let edge = format!("{id}-{child}");
+                            board.edges.push(BoardEdge {
+                                id: edge,
+                                from: from.clone(),
+                                to: to.clone(),
+                                label: String::new(),
+                                color: String::new(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // A shape with no text stays only where a connector holds on to it.
+        let joined: HashSet<&Id> = board.edges.iter().flat_map(|e| [&e.from, &e.to]).collect();
+        let dropped: HashSet<Id> =
+            shapes_without_text.into_iter().filter(|id| !joined.contains(id)).collect();
+        board.nodes.retain(|n| !dropped.contains(&n.id));
+
+        if !canvas_only {
+            return None;
+        }
+        // The page's own card, where the document had no note for it.
+        if !body_placed {
+            board.nodes.push(card(BODY_NODE.to_owned(), NodeKind::Page, Some(page_id.clone()), String::new(), [0., 0., 480., 0.]));
+        }
+        Some(board)
+    }
+}
+
+fn card(id: Id, kind: NodeKind, page_id: Option<Id>, text: String, rect: [f64; 4]) -> BoardNode {
+    // Text cards grow to fit what they hold; page cards keep their height.
+    let h = if kind == NodeKind::Text || page_id.is_some() && id == BODY_NODE { 0. } else { rect[3] };
+    BoardNode { id, kind, page_id, text, x: rect[0], y: rect[1], w: rect[2].max(120.), h, color: None }
+}
+
+fn flavour(block: &Value) -> &str {
+    block.get("flavour").and_then(Value::as_str).unwrap_or("")
+}
+
+fn block_id(block: &Value) -> String {
+    block.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(crate::store::new_id)
+}
+
+/// Whether AFFiNE shows a block in page mode: every block but notes kept
+/// to the canvas.
+fn in_doc(block: &Value) -> bool {
+    if flavour(block) != "affine:note" {
+        return flavour(block) != "affine:surface";
+    }
+    let props = block.get("props");
+    let mode = props.and_then(|p| p.get("displayMode")).and_then(Value::as_str);
+    let hidden = props.and_then(|p| p.get("hidden")).and_then(Value::as_bool) == Some(true);
+    mode != Some("edgeless") && !hidden
+}
+
+/// `[x,y,w,h]`, written as a string or as an array.
+fn xywh(value: Option<&Value>) -> Option<[f64; 4]> {
+    let value = value?;
+    let parsed;
+    let list = match value {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).ok()?;
+            parsed.as_array()?
+        }
+        Value::Array(list) => list,
+        _ => return None,
+    };
+    let n = |i: usize| list.get(i).and_then(Value::as_f64).filter(|v| v.is_finite());
+    Some([n(0)?, n(1)?, n(2)?.max(0.), n(3)?.max(0.)])
+}
+
+/// A canvas colour as a pen colour: `#rrggbb`, or empty for the reader's
+/// text colour (AFFiNE's black and white, which flip with the theme).
+/// `None` for an invisible line.
+fn ink(color: Option<&Value>) -> Option<String> {
+    let Some(color) = color else { return Some(String::new()) };
+    let name = match color {
+        Value::String(name) => name.as_str(),
+        Value::Object(by_theme) => {
+            by_theme.get("light").or(by_theme.get("normal")).and_then(Value::as_str).unwrap_or("")
+        }
+        _ => "",
+    };
+    let name = name.trim().to_ascii_lowercase();
+    if name.contains("transparent") {
+        return None;
+    }
+    if let Some(hex) = name.strip_prefix('#') {
+        let plain = hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit());
+        let mono = matches!(hex, "000000" | "ffffff" | "000" | "fff");
+        return Some(if plain && !mono { name.clone() } else { String::new() });
+    }
+    // AFFiNE's palette, by name: `--affine-palette-line-blue` and the like.
+    const NAMED: [(&str, &str); 9] = [
+        ("red", "#e5484d"),
+        ("orange", "#f76b15"),
+        ("yellow", "#ffc53d"),
+        ("green", "#30a46c"),
+        ("teal", "#12a594"),
+        ("blue", "#0090ff"),
+        ("purple", "#8e4ec6"),
+        ("magenta", "#d6409f"),
+        ("grey", "#8b8d98"),
+    ];
+    Some(NAMED.iter().find(|(key, _)| name.ends_with(key)).map(|(_, hex)| (*hex).to_owned()).unwrap_or_default())
+}
+
+/// The colour an AFFiNE colour names, as notes write it: AFFiNE names its
+/// colours in CSS variables such as `var(--affine-text-highlight-orange)`.
+fn tint_name(css: &str) -> Option<&'static str> {
+    let css = css.to_ascii_lowercase();
+    const NAMES: [(&str, &str); 11] = [
+        ("red", "red"),
+        ("pink", "red"),
+        ("orange", "orange"),
+        ("yellow", "yellow"),
+        ("green", "green"),
+        ("teal", "teal"),
+        ("blue", "blue"),
+        ("purple", "purple"),
+        ("magenta", "purple"),
+        ("grey", "grey"),
+        ("gray", "grey"),
+    ];
+    NAMES.iter().find(|(key, _)| css.contains(key)).map(|(_, name)| *name)
 }
 
 fn children(block: &Value) -> &[Value] {
@@ -1008,6 +1318,97 @@ mod tests {
             markdown,
             "## Goals\n\nShip **fast** [Other](page:p1)x_y and a\\*b\n\n- [x] done\n  - nested\n\n```rust\nfn main() {}\n```\n\n---"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A canvas with a page note, a note only on the canvas, a shape, a
+    /// connector between them, a loose connector and a drawing.
+    #[test]
+    fn a_canvas_becomes_a_whiteboard() {
+        let store = std::sync::Arc::new(crate::store::Store::in_memory().unwrap());
+        let dir = std::env::temp_dir().join(format!("clown-import-{}", crate::store::new_id()));
+        let state = AppState {
+            hub: std::sync::Arc::new(crate::hub::Hub::new(store.clone())),
+            blobs: std::sync::Arc::new(crate::blobs::BlobStore::new(dir.clone(), 1 << 20).unwrap()),
+            store,
+        };
+        let user = state.store.create_user("ann", "", "hash", true).unwrap();
+        let org = state.store.create_org("Acme").unwrap();
+        let para = |t: &str| json!({ "flavour": "affine:paragraph", "props": { "type": "text", "text": text(json!([{ "insert": t }])) }, "children": [] });
+        let surface_text = |t: &str| json!({ "affine:surface:text": true, "delta": [{ "insert": t }] });
+        let root = json!({
+            "flavour": "affine:page",
+            "props": { "title": text(json!([{ "insert": "Plan" }])) },
+            "children": [
+                { "id": "main", "flavour": "affine:note", "props": { "xywh": "[10,20,800,400]", "displayMode": "both" }, "children": [para("In the page"), {
+                    "flavour": "affine:paragraph",
+                    "props": { "type": "text", "text": text(json!([
+                        { "insert": "hot", "attributes": { "color": "var(--affine-text-highlight-foreground-orange)", "background": "var(--affine-text-highlight-yellow)" } },
+                        { "insert": " and " },
+                        { "insert": " ", "attributes": { "latex": "x^2" } }
+                    ])) },
+                    "children": []
+                }] },
+                { "id": "side", "flavour": "affine:note", "props": { "xywh": "[-600,0,498,200]", "displayMode": "edgeless" }, "children": [para("Only on the canvas")] },
+                { "id": "surf", "flavour": "affine:surface", "props": { "elements": {
+                    "s1": { "type": "shape", "xywh": "[900,0,200,44]", "text": surface_text("Idea") },
+                    "s2": { "type": "shape", "xywh": "[900,300,200,44]" },
+                    "c1": { "type": "connector", "source": { "id": "side", "position": [1, 0.5] }, "target": { "id": "main" }, "text": surface_text("leads to"), "stroke": "--affine-palette-line-red" },
+                    "c2": { "type": "connector", "source": { "id": "s1", "position": [0.5, 1] }, "target": { "position": [1000, 600] }, "stroke": "--affine-palette-line-blue", "strokeWidth": 2 },
+                    "b1": { "type": "brush", "xywh": "[0,500,20,20]", "points": [[0,0,0.5],[10,10,0.5],[20,20,0.5]], "color": { "dark": "#ffffff", "light": "#000000" }, "lineWidth": 4 }
+                } }, "children": [] }
+            ]
+        });
+        let links = HashMap::new();
+        let mut uploaded = HashMap::new();
+        let mut source = Source::Zip {
+            archive: zip::ZipArchive::new({
+                let path = dir.join("empty.zip");
+                let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+                writer.start_file("x", zip::write::SimpleFileOptions::default()).unwrap();
+                writer.finish().unwrap();
+                File::open(&path).unwrap()
+            })
+            .unwrap(),
+            assets: HashMap::new(),
+        };
+        let mut render = Render {
+            links: &links,
+            uploaded: &mut uploaded,
+            source: &mut source,
+            state: &state,
+            user: &user,
+            org: &org,
+            files: 0,
+            warnings: Vec::new(),
+            title: "Plan".into(),
+        };
+        // Only the page's note is its text.
+        assert_eq!(
+            render.document(&root),
+            "In the page\n\n<span style=\"color: orange; background: yellow\">hot</span> and $x^2$"
+        );
+        let board = render.board(&root, &"page1".to_owned()).expect("a whiteboard");
+
+        let body = board.nodes.iter().find(|n| n.id == BODY_NODE).unwrap();
+        assert_eq!((body.x, body.y, body.w, body.page_id.as_deref()), (10., 20., 800., Some("page1")));
+        let side = board.nodes.iter().find(|n| n.id == "side").unwrap();
+        assert_eq!((side.kind, side.text.as_str(), side.x), (NodeKind::Text, "Only on the canvas", -600.));
+        assert!(board.nodes.iter().any(|n| n.id == "s1" && n.text == "Idea"));
+        // An empty shape nothing joins is left out.
+        assert!(!board.nodes.iter().any(|n| n.id == "s2"));
+        assert_eq!(board.edges.len(), 1);
+        let edge = &board.edges[0];
+        assert_eq!(
+            (edge.from.as_str(), edge.to.as_str(), edge.label.as_str(), edge.color.as_str()),
+            ("side", BODY_NODE, "leads to", "#e5484d")
+        );
+        // The loose connector is a line from the shape's bottom to its end.
+        let line = board.strokes.iter().find(|s| s.id == "c2").unwrap();
+        assert_eq!((line.points.clone(), line.color.as_str()), (vec![(1000., 44.), (1000., 600.)], "#0090ff"));
+        // The drawing's points are placed on its box, in the reader's colour.
+        let drawn = board.strokes.iter().find(|s| s.id == "b1").unwrap();
+        assert_eq!((drawn.points[2], drawn.color.as_str()), ((20., 520.), ""));
         let _ = std::fs::remove_dir_all(dir);
     }
 

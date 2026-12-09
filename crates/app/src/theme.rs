@@ -1,6 +1,7 @@
 //! The look: light or dark, following the system unless the user chose, and
 //! the colours that differ from the component kit's defaults.
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -87,14 +88,40 @@ pub fn apply(window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Hue and saturation of each colour of [`crate::rich::model::TINTS`].
+const TINT_HUES: [(f32, f32); 8] =
+    [(0., 0.72), (25., 0.85), (45., 0.9), (140., 0.55), (175., 0.6), (212., 0.75), (270., 0.55), (220., 0.08)];
+
+/// Text in a colour of [`crate::rich::model::TINTS`] (counting from 1), readable
+/// on the page in either theme.
+pub fn tint_text(ix: u8, cx: &App) -> Hsla {
+    let Some((hue, saturation)) = TINT_HUES.get((ix as usize).wrapping_sub(1)) else { return cx.theme().foreground };
+    let dark = cx.theme().mode.is_dark();
+    // Yellow and orange need to be darker to be read on white.
+    let light = match (dark, ix) {
+        (true, _) => 0.7,
+        (false, 2 | 3) => 0.4,
+        (false, _) => 0.46,
+    };
+    hsla(hue / 360., *saturation, light, 1.)
+}
+
+/// The highlight behind text, in a colour of [`crate::rich::model::TINTS`].
+pub fn tint_back(ix: u8, cx: &App) -> Hsla {
+    let Some((hue, saturation)) = TINT_HUES.get((ix as usize).wrapping_sub(1)) else { return hsla(0., 0., 0., 0.) };
+    if cx.theme().mode.is_dark() {
+        hsla(hue / 360., saturation * 0.7, 0.3, 0.85)
+    } else {
+        hsla(hue / 360., (saturation * 1.1).min(1.), 0.86, 1.)
+    }
+}
+
 /// The surface of a card lying on the whiteboard.
 pub fn card(cx: &App) -> Hsla {
-    use gpui_kit::component::ActiveTheme as _;
     if cx.theme().mode.is_dark() { hsla(0., 0., 0.145, 1.) } else { gpui_kit::white() }
 }
 
 /// The whiteboard's own background.
 pub fn canvas(cx: &App) -> Hsla {
-    use gpui_kit::component::ActiveTheme as _;
     if cx.theme().mode.is_dark() { hsla(0., 0., 0.08, 1.) } else { hsla(0., 0., 0.965, 1.) }
 }

@@ -665,6 +665,7 @@ impl PageView {
                         from: from.clone(),
                         to: target.id.clone(),
                         label: String::new(),
+                        color: String::new(),
                     };
                     self.board.selected = Some(Selected::Edge(edge.id.clone()));
                     // The page's own note is only in the document once something refers to it.
@@ -966,10 +967,32 @@ impl PageView {
                         move |this, _, window, cx| this.start_note_edit(&node, window, cx),
                     )))
                 })
-                .when_some(edge, |this, edge| {
-                    this.child(Button::new("board-label").ghost().small().label("Label…").on_click(cx.listener(
-                        move |this, _, window, cx| this.prompt_label(edge.clone(), window, cx),
-                    )))
+                .when_some(edge, |mut this, edge| {
+                    for (ix, color) in PEN_COLORS.iter().enumerate() {
+                        let chosen = edge.color == *color;
+                        let mut recolored = edge.clone();
+                        recolored.color = (*color).to_owned();
+                        this = this.child(
+                            div()
+                                .id(("edge-color", ix))
+                                .size_5()
+                                .mx_0p5()
+                                .rounded_full()
+                                .border_2()
+                                .border_color(if chosen { cx.theme().primary } else { cx.theme().border })
+                                .bg(if color.is_empty() { cx.theme().muted_foreground } else { ink(color, cx) })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let edge = recolored.clone();
+                                    this.change_board(cx, |doc| doc.put_edge(&edge));
+                                })),
+                        );
+                    }
+                    this.child(div().w(px(1.)).h_4().mx_1().bg(cx.theme().border)).child(
+                        Button::new("board-label").ghost().small().label("Label…").on_click(cx.listener(
+                            move |this, _, window, cx| this.prompt_label(edge.clone(), window, cx),
+                        )),
+                    )
                 })
                 .when(can_delete, |this| {
                     this.child(
@@ -1206,7 +1229,12 @@ impl PageView {
         for edge in &board.edges {
             let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { continue };
             let selected = self.board.selected == Some(Selected::Edge(edge.id.clone()));
-            let color = if selected { cx.theme().primary } else { cx.theme().muted_foreground };
+            // A connector of its own colour keeps it when selected; its label shows the selection.
+            let color = match edge.color.as_str() {
+                "" if selected => cx.theme().primary,
+                "" => cx.theme().muted_foreground,
+                own => ink(own, cx),
+            };
             let curve = Curve::between(from, to, color);
             curves.push(curve);
 
@@ -1231,7 +1259,9 @@ impl PageView {
                             .border_color(if selected { cx.theme().primary } else { cx.theme().border })
                             .bg(theme::canvas(cx))
                             .text_size(px(12. * zoom))
-                            .text_color(if edge.label.is_empty() {
+                            .text_color(if !edge.color.is_empty() {
+                                color
+                            } else if edge.label.is_empty() {
                                 cx.theme().muted_foreground
                             } else {
                                 cx.theme().foreground

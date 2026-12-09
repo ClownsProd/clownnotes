@@ -369,7 +369,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
                 let (Some(from_node), Some(to_node)) = (endpoint(from, &from_page)?, endpoint(to, &to_page)?) else {
                     return Ok(None);
                 };
-                let edge = BoardEdge { id: doc.new_id(), from: from_node, to: to_node, label };
+                let edge = BoardEdge { id: doc.new_id(), from: from_node, to: to_node, label, color: String::new() };
                 doc.put_edge(&edge)?;
                 Ok(Some(edge))
             })?;
