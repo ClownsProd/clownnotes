@@ -14,6 +14,11 @@ serde_json = "1"
 anyhow = "1"
 log = "0.4"
 
+# GPUI's renderer, with text drawn lighter: see vendor/gpui-pre-wgpu, where
+# the change is marked "ClownNotes".
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+
 # Debug info is off everywhere: GPUI's dependency tree is large and this keeps
 # the target directory and link times manageable.
 [profile.dev]

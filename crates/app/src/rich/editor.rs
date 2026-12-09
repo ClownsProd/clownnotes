@@ -342,8 +342,8 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
     let theme = cx.theme();
     let mono = matches!(block.kind, Kind::Code(_) | Kind::Math) || (block.kind == Kind::Raw && editing_raw);
     let base_family = if mono { theme.mono_font_family.clone() } else { theme.font_family.clone() };
+    // Semibold, as AFFiNE has them: bold Inter is heavy at these sizes.
     let base_weight = match block.kind {
-        Kind::Heading(1 | 2) => FontWeight::BOLD,
         Kind::Heading(_) => FontWeight::SEMIBOLD,
         _ => FontWeight::NORMAL,
     };
@@ -359,7 +359,12 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
         // A formula shown as its LaTeX, while the caret is in it.
         let math = style.has(MATH) && !block.kind.is_verbatim();
         let family = if code || math { theme.mono_font_family.clone() } else { base_family.clone() };
-        let weight = if style.has(BOLD) { FontWeight::BOLD } else { base_weight };
+        // Bold text is semibold, and bold in a heading, which already is, bolder still.
+        let weight = match (style.has(BOLD), base_weight >= FontWeight::SEMIBOLD) {
+            (true, true) => FontWeight::BOLD,
+            (true, false) => FontWeight::SEMIBOLD,
+            (false, _) => base_weight,
+        };
         let color = if style.link.is_some() { theme.link } else { base_color };
         let tinted = (style.color != 0).then(|| crate::theme::tint_text(style.color, cx));
         let color = tinted.unwrap_or(color);
