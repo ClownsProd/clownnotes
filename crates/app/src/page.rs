@@ -22,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::BoardUi;
-use crate::net::{self, Api, NetError};
+use crate::net::{self, Api, NetError, PickedFile};
 use crate::rich::{Caret, RichEditor, RichEvent};
 use crate::ui::{self, PagePicker, Picked};
 
@@ -92,6 +92,8 @@ pub struct PageView {
     note_scroll: ScrollHandle,
     /// The dialog choosing a page to link to, while it is open.
     link_picker: Option<(Entity<PagePicker>, Subscription)>,
+    /// Events of the history dialog, while it may be open.
+    history_dialog: Option<Subscription>,
     mode: Mode,
     relations: PageRelations,
     pub(crate) board: BoardUi,
@@ -201,6 +203,7 @@ impl PageView {
             note,
             note_editor,
             link_picker: None,
+            history_dialog: None,
             note_scroll: ScrollHandle::new(),
             mode,
             relations: PageRelations::default(),
@@ -466,7 +469,100 @@ impl PageView {
                     self.title.update(cx, |state, cx| state.focus(window, cx));
                 }
             }
+            RichEvent::Upload { media } => {
+                let accept = if *media { net::Accept::Media } else { net::Accept::Any };
+                let files = net::pick_files(accept, true, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    let files = files.await;
+                    let _ = this.update_in(cx, |this, window, cx| this.upload(files, window, cx));
+                })
+                .detach();
+            }
+            #[cfg(not(target_family = "wasm"))]
+            RichEvent::DropFiles(paths) => {
+                let files = paths.iter().cloned().filter_map(net::file_at).collect();
+                self.upload(files, window, cx);
+            }
+            #[cfg(target_family = "wasm")]
+            RichEvent::DropFiles(_) => {}
+            RichEvent::PasteImage(image) => self.upload_image(image.clone(), window, cx),
         }
+    }
+
+    // ---- Files ----
+
+    /// Uploads files and puts them in the note: pictures and videos where
+    /// they can be seen, anything else as a link.
+    pub fn upload(&mut self, files: Vec<PickedFile>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only() || files.is_empty() {
+            return;
+        }
+        for file in files {
+            let api = self.api.clone();
+            let path = format!("/api/orgs/{}/blobs?name={}", self.page.org_id, percent_encode(&file.name));
+            window.push_notification((NotificationType::Info, format!("Uploading {}…", file.name)), cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let outcome = api.upload::<BlobInfo>(&path, &file).await;
+                let _ = this.update_in(cx, |this, window, cx| match outcome {
+                    Ok(info) => this.place_file(&info, window, cx),
+                    Err(error) => cx.emit(PageEvent::Failed(error)),
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Uploads a pasted picture.
+    fn upload_image(&mut self, image: std::sync::Arc<Image>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return;
+        }
+        let (extension, mime) = match image.format {
+            ImageFormat::Png => ("png", "image/png"),
+            ImageFormat::Jpeg => ("jpg", "image/jpeg"),
+            ImageFormat::Webp => ("webp", "image/webp"),
+            ImageFormat::Gif => ("gif", "image/gif"),
+            ImageFormat::Svg => ("svg", "image/svg+xml"),
+            ImageFormat::Bmp => ("bmp", "image/bmp"),
+            _ => ("png", "image/png"),
+        };
+        let api = self.api.clone();
+        let path = format!("/api/orgs/{}/blobs?name=pasted-image.{extension}", self.page.org_id);
+        let bytes = image.bytes.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = api.upload_bytes::<BlobInfo>(&path, bytes, mime).await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok(info) => this.place_file(&info, window, cx),
+                Err(error) => cx.emit(PageEvent::Failed(error)),
+            });
+        })
+        .detach();
+    }
+
+    /// Puts an uploaded file where the user is writing.
+    fn place_file(&mut self, info: &BlobInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let media = info.mime.starts_with("image/") || info.mime.starts_with("video/");
+        let path = info.path();
+        if self.mode == Mode::Source {
+            let mut text = self.doc.text();
+            let line = if media { format!("![{}]({path})", info.name) } else { format!("[{}]({path})", info.name) };
+            if !text.trim().is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&line);
+            self.set_body(&text, cx);
+            self.editor.update(cx, |state, cx| state.set_value(text, window, cx));
+            return;
+        }
+        let editing_card = self.note_editor.read(cx).is_focused(window);
+        let editor = if editing_card { self.note_editor.clone() } else { self.note.clone() };
+        editor.update(cx, |editor, cx| {
+            if media {
+                editor.insert_media(&path, &info.name, cx);
+            } else {
+                editor.insert_file_link(&info.name, &path, cx);
+            }
+        });
     }
 
     /// Makes the next edit a step of its own for undo.
@@ -502,7 +598,9 @@ impl PageView {
     }
 
     fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        if let Some(id) = url.strip_prefix(PAGE_SCHEME) {
+        if blob_id_of(url).is_some() {
+            crate::media::open(url, cx);
+        } else if let Some(id) = url.strip_prefix(PAGE_SCHEME) {
             cx.emit(PageEvent::Open(id.to_owned()));
         } else if let Some(title) = url.strip_prefix(WIKI_SCHEME) {
             cx.emit(PageEvent::OpenTitle(title.to_owned()));
@@ -525,6 +623,24 @@ impl PageView {
         self.link_picker = Some((picker.clone(), subscription));
         window.open_dialog(cx, move |dialog, window, _| {
             dialog.title("Link to page").width(ui::dialog_width(480., window)).child(picker.clone())
+        });
+    }
+
+    fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| crate::history::HistoryView::new(self.api.clone(), self.page.id.clone(), window, cx));
+        let subscription = cx.subscribe_in(&view, window, |this, _, event: &crate::history::HistoryEvent, window, cx| {
+            match event {
+                crate::history::HistoryEvent::Restored => {
+                    window.close_dialog(cx);
+                    window.push_notification((NotificationType::Success, "The page was rolled back."), cx);
+                }
+                crate::history::HistoryEvent::Failed(error) => cx.emit(PageEvent::Failed(error.clone())),
+            }
+            let _ = this;
+        });
+        self.history_dialog = Some(subscription);
+        window.open_dialog(cx, move |dialog, window, _| {
+            dialog.title("Page history").width(ui::dialog_width(900., window)).child(view.clone())
         });
     }
 
@@ -645,6 +761,10 @@ impl PageView {
                                     }),
                                 ),
                             )
+                            .item(PopupMenuItem::new("Page history…").on_click(window.listener_for(
+                                &view,
+                                move |this, _, window, cx| this.open_history(window, cx),
+                            )))
                             .item(PopupMenuItem::new("Copy link to this page").on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                                 window.push_notification((NotificationType::Success, "Link copied."), cx);

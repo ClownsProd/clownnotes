@@ -94,9 +94,39 @@ impl Api {
             Some(body) => Some(serde_json::to_string(body).map_err(|e| NetError::Message(e.to_string()))?),
             None => None,
         };
-        let (status, text) = platform::request(&self.executor, method, url, self.token.clone(), body)
+        let answer = platform::request(&self.executor, method, url, self.token.clone(), body).await;
+        Self::finish(answer)
+    }
+
+    /// Sends a file chosen by the user as the body of a POST to `path`.
+    pub async fn upload<T: DeserializeOwned>(&self, path: &str, file: &PickedFile) -> NetResult<T> {
+        let url = format!("{}{path}", self.base);
+        let answer = platform::send_file(&self.executor, url, self.token.clone(), &file.handle, file.mime()).await;
+        Self::finish(answer)
+    }
+
+    /// Sends bytes as the body of a POST to `path`.
+    pub async fn upload_bytes<T: DeserializeOwned>(&self, path: &str, bytes: Vec<u8>, mime: &str) -> NetResult<T> {
+        let url = format!("{}{path}", self.base);
+        let answer = platform::send_bytes(&self.executor, url, self.token.clone(), bytes, mime.to_owned()).await;
+        Self::finish(answer)
+    }
+
+    /// The raw body of a GET, for files.
+    pub async fn get_bytes(&self, path: &str) -> NetResult<Vec<u8>> {
+        let url = format!("{}{path}", self.base);
+        let (status, bytes) = platform::fetch_bytes(&self.executor, url, self.token.clone())
             .await
             .map_err(|e| NetError::Message(format!("Could not reach the server: {e}")))?;
+        match status {
+            200..=299 => Ok(bytes),
+            401 => Err(NetError::Unauthorized),
+            status => Err(NetError::Message(format!("The server answered with status {status}."))),
+        }
+    }
+
+    fn finish<T: DeserializeOwned>(answer: Result<(u16, String), String>) -> NetResult<T> {
+        let (status, text) = answer.map_err(|e| NetError::Message(format!("Could not reach the server: {e}")))?;
         if status == 401 {
             return Err(NetError::Unauthorized);
         }
@@ -125,6 +155,91 @@ fn capitalize(message: &str) -> String {
         }
         None => String::new(),
     }
+}
+
+// ---- Files ----
+
+/// A file the user chose to upload.
+pub struct PickedFile {
+    pub name: String,
+    pub size: u64,
+    handle: platform::FileHandle,
+}
+
+impl PickedFile {
+    /// The media type to send it with, from its name.
+    pub fn mime(&self) -> &'static str {
+        mime_of(&self.name)
+    }
+}
+
+/// The media type of a file from its name.
+pub fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "affine" => "application/vnd.sqlite3",
+        "txt" | "md" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// What files a picker offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Accept {
+    Any,
+    /// Pictures and videos.
+    Media,
+    /// AFFiNE exports.
+    Affine,
+}
+
+/// Asks the user for files. Resolves to nothing when they cancel.
+pub fn pick_files(accept: Accept, multiple: bool, cx: &mut gpui_kit::App) -> futures::future::LocalBoxFuture<'static, Vec<PickedFile>> {
+    platform::pick_files(accept, multiple, cx)
+}
+
+/// Files dropped on the window or pasted in the browser, which has no other
+/// way to hand them over. Never yields anything on the desktop, where drops
+/// arrive as paths through GPUI.
+pub fn dropped_files() -> UnboundedReceiver<Vec<PickedFile>> {
+    platform::dropped_files()
+}
+
+/// A dropped file on the desktop, by its path.
+#[cfg(not(target_family = "wasm"))]
+pub fn file_at(path: std::path::PathBuf) -> Option<PickedFile> {
+    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    Some(PickedFile { name, size: meta.len(), handle: path })
+}
+
+// ---- Time ----
+
+/// The time now, in milliseconds since 1970.
+pub fn now_ms() -> i64 {
+    platform::now_ms()
+}
+
+/// How far local time is ahead of UTC, in milliseconds. The desktop app
+/// shows UTC, as it has no reliable way to learn the time zone.
+pub fn local_offset_ms() -> i64 {
+    platform::local_offset_ms()
 }
 
 // ---- Sync socket ----
@@ -420,6 +535,117 @@ mod platform {
             .await
     }
 
+    pub type FileHandle = PathBuf;
+
+    pub fn now_ms() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    }
+
+    pub fn local_offset_ms() -> i64 {
+        0
+    }
+
+    fn upload_agent() -> ureq::Agent {
+        // Large files take long to send: only connecting is timed.
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .build()
+            .into()
+    }
+
+    pub async fn send_file(
+        executor: &BackgroundExecutor,
+        url: String,
+        token: Option<String>,
+        path: &FileHandle,
+        mime: &'static str,
+    ) -> Result<(u16, String), String> {
+        let path = path.clone();
+        executor
+            .spawn(async move {
+                let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+                let mut request = ureq::http::Request::builder().method("POST").uri(&url).header("Content-Type", mime);
+                if let Some(token) = &token {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+                let request = request.body(file).map_err(|e| e.to_string())?;
+                let mut response = upload_agent().run(request).map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let text = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                Ok((status, text))
+            })
+            .await
+    }
+
+    pub async fn send_bytes(
+        executor: &BackgroundExecutor,
+        url: String,
+        token: Option<String>,
+        bytes: Vec<u8>,
+        mime: String,
+    ) -> Result<(u16, String), String> {
+        executor
+            .spawn(async move {
+                let mut request = ureq::http::Request::builder().method("POST").uri(&url).header("Content-Type", mime);
+                if let Some(token) = &token {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+                let request = request.body(bytes).map_err(|e| e.to_string())?;
+                let mut response = upload_agent().run(request).map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let text = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                Ok((status, text))
+            })
+            .await
+    }
+
+    pub async fn fetch_bytes(
+        executor: &BackgroundExecutor,
+        url: String,
+        token: Option<String>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        executor
+            .spawn(async move {
+                let mut request = ureq::http::Request::builder().method("GET").uri(&url);
+                if let Some(token) = &token {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+                let request = request.body(()).map_err(|e| e.to_string())?;
+                let mut response = upload_agent().run(request).map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let bytes = response
+                    .body_mut()
+                    .with_config()
+                    .limit(256 * 1024 * 1024)
+                    .read_to_vec()
+                    .map_err(|e| e.to_string())?;
+                Ok((status, bytes))
+            })
+            .await
+    }
+
+    pub fn pick_files(
+        _accept: super::Accept,
+        multiple: bool,
+        cx: &mut gpui_kit::App,
+    ) -> futures::future::LocalBoxFuture<'static, Vec<super::PickedFile>> {
+        let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple,
+            prompt: None,
+        });
+        Box::pin(async move {
+            let paths = paths.await.ok().and_then(Result::ok).flatten().unwrap_or_default();
+            paths.into_iter().filter_map(super::file_at).collect()
+        })
+    }
+
+    pub fn dropped_files() -> futures::channel::mpsc::UnboundedReceiver<Vec<super::PickedFile>> {
+        futures::channel::mpsc::unbounded().1
+    }
+
     pub fn send(outgoing: &Outgoing, json: String) -> bool {
         outgoing.send(json).is_ok()
     }
@@ -590,6 +816,141 @@ mod platform {
         let status = response.status();
         let text = response.text().await.map_err(|e| e.to_string())?;
         Ok((status, text))
+    }
+
+    pub type FileHandle = web_sys::File;
+
+    pub fn now_ms() -> i64 {
+        js_sys::Date::now() as i64
+    }
+
+    pub fn local_offset_ms() -> i64 {
+        -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60_000
+    }
+
+    async fn post_body(
+        url: String,
+        token: Option<String>,
+        body: wasm_bindgen::JsValue,
+        mime: &str,
+    ) -> Result<(u16, String), String> {
+        let mut request = RequestBuilder::new(&url).method(Method::POST).header("Content-Type", mime);
+        if let Some(token) = &token {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        let response = request.body(body).map_err(|e| e.to_string())?.send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+        Ok((status, text))
+    }
+
+    pub async fn send_file(
+        _executor: &BackgroundExecutor,
+        url: String,
+        token: Option<String>,
+        file: &FileHandle,
+        mime: &'static str,
+    ) -> Result<(u16, String), String> {
+        // The browser reads the file as it sends it.
+        post_body(url, token, file.clone().into(), mime).await
+    }
+
+    pub async fn send_bytes(
+        _executor: &BackgroundExecutor,
+        url: String,
+        token: Option<String>,
+        bytes: Vec<u8>,
+        mime: String,
+    ) -> Result<(u16, String), String> {
+        let array = js_sys::Uint8Array::from(bytes.as_slice());
+        post_body(url, token, array.into(), &mime).await
+    }
+
+    pub async fn fetch_bytes(
+        _executor: &BackgroundExecutor,
+        url: String,
+        token: Option<String>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let mut request = RequestBuilder::new(&url).method(Method::GET);
+        if let Some(token) = &token {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        let bytes = response.binary().await.map_err(|e| e.to_string())?;
+        Ok((status, bytes))
+    }
+
+    fn files_of(list: Option<web_sys::FileList>) -> Vec<super::PickedFile> {
+        let Some(list) = list else { return Vec::new() };
+        (0..list.length())
+            .filter_map(|i| list.get(i))
+            .map(|file| super::PickedFile { name: file.name(), size: file.size() as u64, handle: file })
+            .collect()
+    }
+
+    pub fn pick_files(
+        accept: super::Accept,
+        multiple: bool,
+        _cx: &mut gpui_kit::App,
+    ) -> futures::future::LocalBoxFuture<'static, Vec<super::PickedFile>> {
+        use wasm_bindgen::JsCast as _;
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let input = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.create_element("input").ok())
+            .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok());
+        let Some(input) = input else { return Box::pin(async { Vec::new() }) };
+        input.set_type("file");
+        input.set_multiple(multiple);
+        input.set_accept(match accept {
+            super::Accept::Any => "",
+            super::Accept::Media => "image/*,video/*",
+            super::Accept::Affine => ".affine,.zip",
+        });
+        let sender = std::cell::RefCell::new(Some(sender));
+        let target = input.clone();
+        let on_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            if let Some(sender) = sender.borrow_mut().take() {
+                let _ = sender.send(files_of(target.files()));
+            }
+        });
+        input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+        on_change.forget();
+        // Called while the click that asked for it is being handled, which
+        // browsers require before they show a file chooser.
+        input.click();
+        Box::pin(async move { receiver.await.unwrap_or_default() })
+    }
+
+    pub fn dropped_files() -> futures::channel::mpsc::UnboundedReceiver<Vec<super::PickedFile>> {
+        use wasm_bindgen::JsCast as _;
+        let (sender, receiver) = unbounded();
+        let Some(window) = web_sys::window() else { return receiver };
+        let on_drop = {
+            let sender = sender.clone();
+            wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::DragEvent)>::new(move |event: web_sys::DragEvent| {
+                let files = files_of(event.data_transfer().and_then(|d| d.files()));
+                if !files.is_empty() {
+                    event.prevent_default();
+                    let _ = sender.unbounded_send(files);
+                }
+            })
+        };
+        let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(
+            move |event: web_sys::ClipboardEvent| {
+                let files = files_of(event.clipboard_data().and_then(|d| d.files()));
+                if !files.is_empty() {
+                    let _ = sender.unbounded_send(files);
+                }
+            },
+        );
+        // Capturing, so they are seen before the canvas handles the event.
+        let _ = window.add_event_listener_with_callback_and_bool("drop", on_drop.as_ref().unchecked_ref(), true);
+        let _ = window.add_event_listener_with_callback_and_bool("paste", on_paste.as_ref().unchecked_ref(), true);
+        on_drop.forget();
+        on_paste.forget();
+        receiver
     }
 
     pub fn send(outgoing: &Outgoing, json: String) -> bool {

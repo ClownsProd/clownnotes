@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::doc::Board;
+
 pub type Id = String;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -283,4 +285,107 @@ pub const SERVER_NAME: &str = "clownnotes";
 pub struct ServerInfo {
     pub name: String,
     pub version: String,
+}
+
+// ---- Uploaded files ----
+
+/// A file uploaded to an organization: an image, a video or anything else.
+/// Notes refer to it as `/api/blobs/<id>/<name>`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BlobInfo {
+    pub id: Id,
+    pub org_id: Id,
+    pub name: String,
+    /// Media type, e.g. `image/png`.
+    pub mime: String,
+    pub size: i64,
+    pub created_at: i64,
+    /// Display name of whoever uploaded it, if that account still exists.
+    pub created_by: Option<String>,
+    /// Live pages whose note refers to the file; filled in for administrators.
+    #[serde(default)]
+    pub used_in: Vec<PageBrief>,
+}
+
+impl BlobInfo {
+    /// The path notes use for the file, relative to the server.
+    pub fn path(&self) -> String {
+        blob_path(&self.id, &self.name)
+    }
+}
+
+/// The path of an uploaded file, with a name that keeps its extension.
+pub fn blob_path(id: &str, name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .collect();
+    let name = name.trim_matches('-');
+    format!("{BLOB_PREFIX}{id}/{}", if name.is_empty() { "file" } else { name })
+}
+
+/// Where uploaded files are served, followed by the file's id.
+pub const BLOB_PREFIX: &str = "/api/blobs/";
+
+/// The id of an uploaded file from a path or address that points at one.
+pub fn blob_id_of(url: &str) -> Option<&str> {
+    let start = url.find(BLOB_PREFIX)? + BLOB_PREFIX.len();
+    let id = url[start..].split(['/', '?', '#']).next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// How much an organization stores.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OrgStorage {
+    pub org: Org,
+    pub files: i64,
+    pub bytes: i64,
+    pub pages: i64,
+}
+
+/// A short-lived address that opens a file without signing in, for handing
+/// to a browser or media player.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct BlobTicket {
+    /// Server-relative path including the ticket.
+    pub path: String,
+}
+
+// ---- Page history ----
+
+/// A saved state of a page that it can be rolled back to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PageVersion {
+    pub id: Id,
+    /// When the page was last changed before this state was saved.
+    pub created_at: i64,
+    /// Who made the changes that led to this state.
+    pub editors: Vec<String>,
+    /// Characters in the note.
+    pub chars: usize,
+    /// Items on the whiteboard: cards and lines.
+    pub board_items: usize,
+    /// Why it was saved: `edit` (before a later burst of edits) or `restore`
+    /// (before rolling back).
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PageVersionDetail {
+    pub version: PageVersion,
+    pub markdown: String,
+    pub board: Board,
+}
+
+// ---- Import ----
+
+/// What an import brought in.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ImportReport {
+    /// The organization the pages went into.
+    pub org: Option<Org>,
+    pub pages: usize,
+    pub files: usize,
+    /// Things that could not be brought over as they were.
+    pub warnings: Vec<String>,
 }

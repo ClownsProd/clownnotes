@@ -5,14 +5,17 @@
 //! - `CLOWN_BIND` — address to listen on (default `0.0.0.0:8787`).
 //! - `CLOWN_DATA_DIR` — where the database lives (default `./data`).
 //! - `CLOWN_WEB_DIR` — the built web app to serve (default `./web`).
+//! - `CLOWN_MAX_UPLOAD_MB` — the largest file that can be uploaded (default 1024).
 //! - `CLOWN_ADMIN_USER`, `CLOWN_ADMIN_PASSWORD` — the first administrator,
 //!   created only while there are no users. Without them a random password is
 //!   generated and printed once.
 
 mod api;
 mod auth;
+mod blobs;
 mod error;
 mod hub;
+mod import;
 mod mcp;
 mod ops;
 mod store;
@@ -36,6 +39,7 @@ use crate::store::Store;
 pub struct AppState {
     pub store: Arc<Store>,
     pub hub: Arc<Hub>,
+    pub blobs: Arc<blobs::BlobStore>,
 }
 
 pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
@@ -86,6 +90,10 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&data_dir.join("clownnotes.db")).map_err(|e| anyhow::anyhow!("{e:?}"))?);
     bootstrap_admin(&store)?;
 
+    let max_upload_mb: u64 = env("CLOWN_MAX_UPLOAD_MB").and_then(|v| v.parse().ok()).unwrap_or(1024);
+    let blobs = Arc::new(blobs::BlobStore::new(data_dir.join("blobs"), max_upload_mb * 1024 * 1024)?);
+    blobs.sweep(&store);
+
     let hub = Arc::new(Hub::new(store.clone()));
     tokio::spawn({
         let hub = hub.clone();
@@ -110,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
     let addr: SocketAddr = env("CLOWN_BIND").unwrap_or_else(|| "0.0.0.0:8787".to_owned()).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on http://{addr}");
-    let state = AppState { store, hub: hub.clone() };
+    let state = AppState { store, hub: hub.clone(), blobs };
     axum::serve(listener, app(state, web_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await?;

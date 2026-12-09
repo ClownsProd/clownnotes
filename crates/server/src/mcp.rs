@@ -296,7 +296,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
             let replace = args.get("markdown").and_then(Value::as_str);
             let append = args.get("append_markdown").and_then(Value::as_str);
             if replace.is_some() || append.is_some() {
-                state.hub.edit(&page, |doc| {
+                state.hub.edit(&page, &user.id, |doc| {
                     let mut text = replace.map(str::to_owned).unwrap_or_else(|| doc.text());
                     if let Some(extra) = append {
                         if !text.is_empty() && !text.ends_with('\n') {
@@ -338,7 +338,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
                 return Err(AppError::bad("give either card_page_id or text"));
             }
             let position = args.get("x").and_then(Value::as_f64).zip(args.get("y").and_then(Value::as_f64));
-            let id = state.hub.edit(&board_page, |doc| {
+            let id = state.hub.edit(&board_page, &user.id, |doc| {
                 let node = new_node(doc, card_page.as_ref().map(|p| p.id.clone()), text, position);
                 doc.put_node(&node)?;
                 Ok(node.id)
@@ -352,7 +352,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
             // Resolve page ids up front; anything else must be a node id.
             let as_page = |reference: &str| same_org(state, user, &board_page, reference).ok().map(|p| p.id);
             let (from_page, to_page) = (as_page(from), as_page(to));
-            let outcome = state.hub.edit(&board_page, |doc| {
+            let outcome = state.hub.edit(&board_page, &user.id, |doc| {
                 let endpoint = |reference: &str, page: &Option<Id>| -> Result<Option<Id>, doc::DocError> {
                     let board = doc.board();
                     if let Some(node) = board.nodes.iter().find(|n| n.id == reference) {
@@ -384,7 +384,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
             if node.is_none() && edge.is_none() {
                 return Err(AppError::bad("give node_id or edge_id"));
             }
-            state.hub.edit(&board_page, |doc| {
+            state.hub.edit(&board_page, &user.id, |doc| {
                 if let Some(node) = node {
                     doc.remove_node(node)?;
                 }

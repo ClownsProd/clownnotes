@@ -84,6 +84,7 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     _socket_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
+    _drop_task: Task<()>,
 }
 
 impl EventEmitter<SignedOut> for Workspace {}
@@ -103,6 +104,18 @@ impl Workspace {
             net::save_setting(SETTING_ORG, Some(&org.id));
         }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search pages"));
+        crate::media::set_source(api.clone(), None, cx);
+        // In the browser, files dropped or pasted anywhere go into the open page.
+        let mut dropped = net::dropped_files();
+        let _drop_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(files) = dropped.next().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Main::Page(page) = &this.main {
+                        page.update(cx, |page, cx| page.upload(files, window, cx));
+                    }
+                });
+            }
+        });
         let _subscriptions = vec![cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.run_search(window, cx);
@@ -129,6 +142,7 @@ impl Workspace {
             _subscriptions,
             _socket_task: None,
             _search_task: None,
+            _drop_task,
         };
         this.connect(window, cx);
         this.reload_pages(window, cx);

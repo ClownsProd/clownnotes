@@ -113,6 +113,33 @@ CREATE TABLE IF NOT EXISTS shares (
     created_by TEXT,
     created_at INTEGER NOT NULL
 );
+-- Uploaded files. The bytes live on disk, named by their SHA-256, so the
+-- same file uploaded twice is stored once.
+CREATE TABLE IF NOT EXISTS blobs (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS blobs_org ON blobs(org_id, created_at);
+CREATE INDEX IF NOT EXISTS blobs_sha ON blobs(sha256);
+-- Earlier states of a page, for rolling back. Each holds the whole note and
+-- whiteboard as they were, so it stays readable whatever happens later.
+CREATE TABLE IF NOT EXISTS page_versions (
+    id TEXT PRIMARY KEY,
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    saved_at INTEGER NOT NULL,
+    markdown TEXT NOT NULL,
+    board TEXT NOT NULL,
+    editors TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT 'edit'
+);
+CREATE INDEX IF NOT EXISTS page_versions_page ON page_versions(page_id, saved_at);
 ";
 
 const PAGE_COLS: &str = "id, org_id, parent_id, position, title, icon, created_at, updated_at, whiteboard";
@@ -180,6 +207,22 @@ fn page_from(row: &Row<'_>) -> rusqlite::Result<PageMeta> {
         whiteboard: row.get::<_, i64>(8)? != 0,
     })
 }
+
+fn blob_from(row: &Row<'_>) -> rusqlite::Result<BlobInfo> {
+    Ok(BlobInfo {
+        id: row.get(0)?,
+        org_id: row.get(1)?,
+        name: row.get(2)?,
+        mime: row.get(3)?,
+        size: row.get(4)?,
+        created_at: row.get(5)?,
+        created_by: row.get(6)?,
+        used_in: Vec::new(),
+    })
+}
+
+/// Saved versions kept per page; older ones are dropped.
+const MAX_VERSIONS: i64 = 300;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -1201,6 +1244,220 @@ impl Store {
             }
         }
         Ok(graph)
+    }
+
+    // ---- Uploaded files ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_blob(
+        &self,
+        org_id: &str,
+        name: &str,
+        mime: &str,
+        size: i64,
+        sha256: &str,
+        created_by: &str,
+    ) -> AppResult<BlobInfo> {
+        let id = format!("{}{}", new_id(), new_id());
+        let now = now_ms();
+        self.db().execute(
+            "INSERT INTO blobs (id, org_id, name, mime, size, sha256, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, org_id, name, mime, size, sha256, created_by, now],
+        )?;
+        self.blob(&id).map(|(info, _)| info)
+    }
+
+    /// A file and the name of its bytes on disk.
+    pub fn blob(&self, id: &str) -> AppResult<(BlobInfo, String)> {
+        self.db()
+            .query_row(
+                "SELECT b.id, b.org_id, b.name, b.mime, b.size, b.created_at, u.display_name, b.sha256
+                 FROM blobs b LEFT JOIN users u ON u.id = b.created_by WHERE b.id = ?1",
+                [id],
+                |r| Ok((blob_from(r)?, r.get(7)?)),
+            )
+            .optional()?
+            .ok_or(AppError::NotFound("file"))
+    }
+
+    /// The organization's files, newest first, each with the pages using it.
+    pub fn blobs(&self, org_id: &str) -> AppResult<Vec<BlobInfo>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT b.id, b.org_id, b.name, b.mime, b.size, b.created_at, u.display_name
+             FROM blobs b LEFT JOIN users u ON u.id = b.created_by
+             WHERE b.org_id = ?1 ORDER BY b.created_at DESC",
+        )?;
+        let mut blobs: Vec<BlobInfo> = stmt.query_map([org_id], blob_from)?.collect::<Result<_, _>>()?;
+        let mut used = db.prepare(
+            "SELECT id, title FROM pages WHERE org_id = ?1 AND deleted_at IS NULL AND instr(markdown, ?2) > 0
+             ORDER BY title",
+        )?;
+        for blob in &mut blobs {
+            blob.used_in = used
+                .query_map([org_id, &blob.id], |r| Ok(PageBrief { id: r.get(0)?, title: r.get(1)? }))?
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(blobs)
+    }
+
+    /// Forgets a file. Returns the name of its bytes on disk when no other
+    /// file has the same content, so the caller can delete them.
+    pub fn delete_blob(&self, id: &str) -> AppResult<Option<String>> {
+        let db = self.db();
+        let sha: String = db
+            .query_row("SELECT sha256 FROM blobs WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or(AppError::NotFound("file"))?;
+        db.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
+        let shared: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1)", [&sha], |r| r.get(0))?;
+        Ok((!shared).then_some(sha))
+    }
+
+    /// Names of every file's bytes, to find files on disk nothing refers to.
+    pub fn blob_hashes(&self) -> AppResult<HashSet<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT DISTINCT sha256 FROM blobs")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether a page under `root` (or `root` itself) refers to the file in
+    /// its note: what lets a public link show it.
+    pub fn blob_in_subtree(&self, root: &str, blob_id: &str) -> AppResult<bool> {
+        Ok(self.db().query_row(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.deleted_at IS NULL
+             )
+             SELECT EXISTS(SELECT 1 FROM pages WHERE id IN (SELECT id FROM sub) AND instr(markdown, ?2) > 0)",
+            [root, blob_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Every organization with how much it stores.
+    pub fn storage(&self) -> AppResult<Vec<OrgStorage>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT o.id, o.name,
+                    (SELECT count(*) FROM blobs b WHERE b.org_id = o.id),
+                    (SELECT coalesce(sum(size), 0) FROM blobs b WHERE b.org_id = o.id),
+                    (SELECT count(*) FROM pages p WHERE p.org_id = o.id AND p.deleted_at IS NULL)
+             FROM orgs o ORDER BY o.name",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(OrgStorage {
+                    org: Org { id: r.get(0)?, name: r.get(1)? },
+                    files: r.get(2)?,
+                    bytes: r.get(3)?,
+                    pages: r.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- Page history ----
+
+    /// When the newest saved version of a page was saved, if it has any.
+    pub fn last_version_at(&self, page_id: &str) -> AppResult<Option<i64>> {
+        Ok(self.db().query_row("SELECT max(saved_at) FROM page_versions WHERE page_id = ?1", [page_id], |r| r.get(0))?)
+    }
+
+    /// Saves a state of a page, unless it is the same as the newest one.
+    /// `created_at` is when the page reached that state.
+    pub fn save_version(
+        &self,
+        page_id: &str,
+        created_at: i64,
+        markdown: &str,
+        board: &Board,
+        editors: &[Id],
+        reason: &str,
+    ) -> AppResult<bool> {
+        let board = serde_json::to_string(board).map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let newest: Option<(String, String)> = tx
+            .query_row(
+                "SELECT markdown, board FROM page_versions WHERE page_id = ?1 ORDER BY saved_at DESC LIMIT 1",
+                [page_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if newest.is_some_and(|(m, b)| m == markdown && b == board) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO page_versions (id, page_id, created_at, saved_at, markdown, board, editors, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![new_id(), page_id, created_at, now_ms(), markdown, board, editors.join(","), reason],
+        )?;
+        // Only the newest ones are kept.
+        tx.execute(
+            "DELETE FROM page_versions WHERE page_id = ?1 AND id NOT IN (
+                 SELECT id FROM page_versions WHERE page_id = ?1 ORDER BY saved_at DESC LIMIT ?2)",
+            params![page_id, MAX_VERSIONS],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn editor_names(db: &Connection, editors: &str) -> AppResult<Vec<String>> {
+        let mut names = Vec::new();
+        for id in editors.split(',').filter(|id| !id.is_empty()) {
+            let name: Option<String> =
+                db.query_row("SELECT display_name FROM users WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+            names.push(name.unwrap_or_else(|| "Former member".to_owned()));
+        }
+        Ok(names)
+    }
+
+    fn version_from(db: &Connection, row: &Row<'_>) -> AppResult<(PageVersion, String, Board)> {
+        let markdown: String = row.get(2)?;
+        let board: String = row.get(3)?;
+        let board: Board = serde_json::from_str(&board).unwrap_or_default();
+        let editors: String = row.get(4)?;
+        let version = PageVersion {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            editors: Self::editor_names(db, &editors)?,
+            chars: markdown.chars().count(),
+            board_items: board.nodes.len() + board.edges.len() + board.strokes.len(),
+            reason: row.get(5)?,
+        };
+        Ok((version, markdown, board))
+    }
+
+    /// A page's saved versions, newest first.
+    pub fn versions(&self, page_id: &str) -> AppResult<Vec<PageVersion>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, created_at, markdown, board, editors, reason FROM page_versions
+             WHERE page_id = ?1 ORDER BY saved_at DESC",
+        )?;
+        let mut rows = stmt.query([page_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Self::version_from(&db, row)?.0);
+        }
+        Ok(out)
+    }
+
+    pub fn version(&self, page_id: &str, version_id: &str) -> AppResult<PageVersionDetail> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, created_at, markdown, board, editors, reason FROM page_versions
+             WHERE page_id = ?1 AND id = ?2",
+        )?;
+        let mut rows = stmt.query([page_id, version_id])?;
+        let row = rows.next()?.ok_or(AppError::NotFound("version"))?;
+        let (version, markdown, board) = Self::version_from(&db, row)?;
+        Ok(PageVersionDetail { version, markdown, board })
     }
 
     // ---- Search ----

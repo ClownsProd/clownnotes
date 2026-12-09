@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
@@ -13,6 +14,7 @@ use gpui_kit::*;
 
 use super::element::{BlockText, EditState, TextLayout};
 use super::model::{self, BOLD, Block, CODE, ITALIC, Kind, Rich, STRIKE, Style, UNDERLINE};
+use crate::media::{self, Loaded, MediaKind};
 use crate::ui;
 
 type Lucide = gpui_kit::assets::IconName;
@@ -161,6 +163,13 @@ pub enum RichEvent {
     Blur,
     /// Up was pressed on the first line.
     ExitUp,
+    /// The `/` menu asked for files to upload: pictures and videos, or any.
+    Upload { media: bool },
+    /// Files were dropped on the note (desktop).
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    DropFiles(Vec<std::path::PathBuf>),
+    /// A picture was pasted.
+    PasteImage(Arc<Image>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -182,6 +191,8 @@ pub enum Caret {
 enum MenuAction {
     Kind(Kind),
     LinkPage,
+    /// Upload pictures and videos (`true`) or any file.
+    Upload(bool),
 }
 
 struct MenuItem {
@@ -208,6 +219,8 @@ fn menu_items() -> Vec<MenuItem> {
         item("Quote", "A quotation", Lucide::TextQuote, MenuAction::Kind(Kind::Quote)),
         item("Divider", "A line across the page", Lucide::Minus, MenuAction::Kind(Kind::Divider)),
         item("Link to page", "Link to another page", Lucide::FileText, MenuAction::LinkPage),
+        item("Image or video", "Upload a picture or a video", Lucide::ImagePlus, MenuAction::Upload(true)),
+        item("File", "Upload a file to download", Lucide::Paperclip, MenuAction::Upload(false)),
     ]
 }
 
@@ -238,6 +251,8 @@ pub struct RichEditor {
     /// Whether the caret moved in a way that should bring it into view.
     reveal: bool,
     menu: Option<Menu>,
+    /// Keeps the chosen `/` menu item in view.
+    menu_scroll: ScrollHandle,
     kinds_open: bool,
     read_only: bool,
     markdown: String,
@@ -415,6 +430,109 @@ fn numbers(blocks: &[Block]) -> Vec<Option<u32>> {
         .collect()
 }
 
+/// Starts loading the pictures among `blocks`.
+fn load_media(blocks: &[Block], cx: &mut App) {
+    for block in blocks {
+        if let Kind::Media { url, .. } = &block.kind
+            && media::kind_of(url) == MediaKind::Image
+        {
+            media::image(url, cx);
+        }
+    }
+}
+
+/// A picture as it has loaded, or a card for a video or another file.
+fn media_view(url: &str, alt: &str, key: ElementId, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let name = if alt.trim().is_empty() { media::file_name(url) } else { alt.to_owned() };
+    let kind = media::kind_of(url);
+    if kind == MediaKind::Image {
+        let placeholder = |text: String| {
+            div()
+                .w_full()
+                .h(rems(6.))
+                .rounded(rems(0.5))
+                .bg(theme.muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_size(rems(0.8125))
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(Lucide::Image).small())
+                .child(text)
+                .into_any_element()
+        };
+        return match media::peek(url, cx) {
+            Some(Loaded::Ready { image, width, height }) => div()
+                .w_full()
+                .max_w(px(width))
+                .aspect_ratio(width / height)
+                .rounded(rems(0.5))
+                .overflow_hidden()
+                .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element(),
+            Some(Loaded::Failed) => placeholder(format!("{name} could not be loaded")),
+            _ => placeholder("Loading…".to_owned()),
+        };
+    }
+    let (icon, what) = match kind {
+        MediaKind::Video => (Lucide::Film, "Video · opens in a player"),
+        MediaKind::Audio => (Lucide::Music, "Audio · opens in a player"),
+        _ => (Lucide::Paperclip, "File · opens or downloads"),
+    };
+    let open_icon = if kind == MediaKind::File { Lucide::Download } else { Lucide::Play };
+    let url = url.to_owned();
+    h_flex()
+        .w_full()
+        .max_w(rems(28.))
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded(rems(0.5))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .child(
+            div()
+                .size(rems(2.25))
+                .flex_shrink_0()
+                .rounded(rems(0.375))
+                .bg(theme.muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(icon).small()),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_size(rems(0.875)).truncate().child(name))
+                .child(div().text_size(rems(0.75)).text_color(theme.muted_foreground).child(what)),
+        )
+        .child(
+            div()
+                .id(key)
+                .flex_shrink_0()
+                .size(rems(2.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(theme.primary)
+                .text_color(theme.primary_foreground)
+                .child(Icon::new(open_icon).small())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    media::open(&url, cx);
+                }),
+        )
+        .into_any_element()
+}
+
 /// One block, laid out with its marker and spacing. `text` is its text
 /// element, or `None` where the block has no text to edit in place.
 fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_id: ElementId, cx: &App) -> Div {
@@ -475,6 +593,8 @@ fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_i
                 .children(text),
         ),
         Kind::Divider => row.py(rems(0.75)).child(div().w_full().h(px(1.)).bg(theme.border)),
+        // The block's own id names the card's button.
+        Kind::Media { url, alt } => row.py(rems(0.375)).child(media_view(url, alt, raw_id, cx)),
         Kind::Raw => row.py(rems(0.25)).child(match text {
             Some(text) => div().w_full().px(rems(0.5)).rounded(rems(0.25)).bg(theme.muted).child(text).into_any_element(),
             None => TextView::markdown(raw_id, block.text.text.clone()).selectable(false).w_full().into_any_element(),
@@ -489,8 +609,9 @@ fn static_text(block: &Block, cx: &App) -> AnyElement {
 }
 
 /// A note shown formatted, as the editor would show it, without editing.
-pub fn render_static(markdown: &str, cx: &App) -> AnyElement {
+pub fn render_static(markdown: &str, cx: &mut App) -> AnyElement {
     let blocks = model::parse(markdown);
+    load_media(&blocks, cx);
     let numbers = numbers(&blocks);
     let mut column = v_flex().w_full();
     for (ix, block) in blocks.iter().enumerate() {
@@ -524,6 +645,7 @@ impl RichEditor {
             selecting: false,
             reveal: false,
             menu: None,
+            menu_scroll: ScrollHandle::new(),
             kinds_open: false,
             read_only: false,
             markdown: String::new(),
@@ -964,6 +1086,7 @@ impl RichEditor {
             let before = block.text.text[..pos.offset - 1].chars().next_back();
             if before.is_none_or(char::is_whitespace) {
                 self.menu = Some(Menu { block_id: self.ids[pos.block], slash: pos.offset - 1, selected: 0 });
+                self.menu_scroll.set_offset(Point::default());
                 cx.notify();
             }
             return;
@@ -1097,7 +1220,7 @@ impl RichEditor {
         let pos = self.head;
         let block = self.blocks[pos.block].clone();
         match &block.kind {
-            Kind::Divider => {
+            kind if kind.is_atomic() => {
                 self.insert_block(pos.block + 1, Block::paragraph());
                 self.set_caret(Pos { block: pos.block + 1, offset: 0 }, false);
             }
@@ -1183,7 +1306,7 @@ impl RichEditor {
         // At the start of a block: first it loses its kind, then it joins the one above.
         if block.kind.is_list() && block.indent > 0 {
             self.blocks[pos.block].indent -= 1;
-        } else if block.kind == Kind::Divider {
+        } else if block.kind.is_atomic() {
             self.remove_block(pos.block);
             let back = pos.block.saturating_sub(1);
             let end = self.blocks[back].text.len();
@@ -1196,7 +1319,7 @@ impl RichEditor {
             }
         } else if pos.block > 0 {
             let above = self.blocks[pos.block - 1].clone();
-            if above.kind == Kind::Divider {
+            if above.kind.is_atomic() {
                 self.remove_block(pos.block - 1);
                 self.set_caret(Pos { block: pos.block - 1, offset: 0 }, false);
             } else if above.kind.is_verbatim() && !block.text.is_empty() {
@@ -1232,7 +1355,7 @@ impl RichEditor {
             self.touch(pos.block);
         } else if pos.block + 1 < self.blocks.len() {
             let below = self.blocks[pos.block + 1].clone();
-            if below.kind == Kind::Divider || below.text.is_empty() {
+            if below.kind.is_atomic() || below.text.is_empty() {
                 self.remove_block(pos.block + 1);
             } else if self.blocks[pos.block].kind.has_text() && !below.kind.is_verbatim() {
                 let removed = self.remove_block(pos.block + 1);
@@ -1380,6 +1503,34 @@ impl RichEditor {
     }
 
     /// Inserts a link to a page at the caret, named after it.
+    /// Puts an uploaded picture or video in at the caret, as a block of its own.
+    pub fn insert_media(&mut self, url: &str, alt: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let block = Block::new(Kind::Media { url: url.to_owned(), alt: alt.to_owned() }, Rich::default());
+        self.insert_blocks(vec![block]);
+        // Writing goes on below it.
+        let at = self.head.block + 1;
+        if !self.text_block(at) {
+            self.insert_block(at, Block::paragraph());
+        }
+        self.set_caret(Pos { block: at, offset: 0 }, false);
+        self.commit(cx);
+    }
+
+    /// Puts a link to an uploaded file in at the caret.
+    pub fn insert_file_link(&mut self, name: &str, url: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let mut rich = Rich::default();
+        rich.push(name, &Style { marks: 0, link: Some(url.into()) });
+        self.insert_rich(rich);
+        self.pending = Some(Style::default());
+        self.commit(cx);
+    }
+
     pub fn insert_page_link(&mut self, title: &str, target: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut rich = Rich::default();
         rich.push(title, &Style { marks: 0, link: Some(target.into()) });
@@ -1447,6 +1598,10 @@ impl RichEditor {
                 self.commit(cx);
                 cx.emit(RichEvent::PickPage);
             }
+            MenuAction::Upload(media) => {
+                self.commit(cx);
+                cx.emit(RichEvent::Upload { media });
+            }
         }
     }
 
@@ -1475,7 +1630,8 @@ impl RichEditor {
         let (at, lh) = self.caret_point(Pos { block: ix, offset: menu.slash })?;
         let matches = self.menu_matches();
         let theme = cx.theme().clone();
-        let mut list = v_flex().id("slash-menu-list").max_h(px(320.)).overflow_y_scroll().p_1();
+        let mut list =
+            v_flex().id("slash-menu-list").max_h(px(320.)).track_scroll(&self.menu_scroll).overflow_y_scroll().p_1();
         if matches.is_empty() {
             list = list.child(div().p_2().text_sm().text_color(theme.muted_foreground).child("No matching blocks"));
         }
@@ -1798,6 +1954,11 @@ impl EntityInputHandler for RichEditor {
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
             self.paste_text(&text, cx);
+        } else if let Some(image) = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        }) {
+            cx.emit(RichEvent::PasteImage(Arc::new(image)));
         }
     }
 
@@ -1906,6 +2067,7 @@ impl Render for RichEditor {
         // Ids of blocks no longer shown do not keep their layouts.
         let ids: std::collections::HashSet<u64> = self.ids.iter().copied().collect();
         self.layouts.retain(|id, _| ids.contains(id));
+        load_media(&self.blocks, cx);
 
         let mut column = v_flex().w_full();
         for (ix, block) in self.blocks.iter().enumerate() {
@@ -1951,10 +2113,10 @@ impl Render for RichEditor {
             let mut row = block_row(block, numbers[ix], text, ("raw", id as usize).into(), cx).id(("block", id as usize));
             // A whole block in the selection is shaded as a whole.
             let whole = selection.as_ref().is_some_and(|r| !block.kind.has_text() || (r.start == 0 && r.end == block.text.len() && block.kind == Kind::Raw));
-            if whole || (block.kind == Kind::Divider && is_head && editing) {
+            if whole || (block.kind.is_atomic() && is_head && editing) {
                 row = row.bg(theme.selection.opacity(0.5)).rounded_md();
             }
-            if matches!(block.kind, Kind::Divider) || (block.kind == Kind::Raw && !raw_editing) {
+            if block.kind.is_atomic() || (block.kind == Kind::Raw && !raw_editing) {
                 let len = block.text.len();
                 row = row.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
@@ -1993,7 +2155,11 @@ impl Render for RichEditor {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .w_full()
-            .when(!self.read_only, |this| this.cursor_text())
+            .when(!self.read_only, |this| {
+                this.cursor_text().on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+                    cx.emit(RichEvent::DropFiles(paths.paths().to_vec()));
+                }))
+            })
             .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
                 if !this.collapse_or(true, window, cx) {
                     this.on_move(false, |this, pos| this.left_of(pos, false), window, cx)
@@ -2025,6 +2191,7 @@ impl Render for RichEditor {
             .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 if let Some(menu) = &mut this.menu {
                     menu.selected = menu.selected.saturating_sub(1);
+                    this.menu_scroll.scroll_to_item(menu.selected);
                     cx.notify();
                     return;
                 }
@@ -2042,6 +2209,7 @@ impl Render for RichEditor {
                     let count = this.menu_matches().len();
                     if let Some(menu) = &mut this.menu {
                         menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        this.menu_scroll.scroll_to_item(menu.selected);
                     }
                     cx.notify();
                     return;

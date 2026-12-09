@@ -43,6 +43,7 @@ impl SharedView {
             Route::Share { token, page, board, server } => (token, page, board, server),
             _ => (String::new(), None, None, None),
         };
+        crate::media::set_source(api.clone(), Some(token.clone()), cx);
         let mut this = Self {
             api,
             token,

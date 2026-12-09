@@ -5,7 +5,7 @@
 //! relation indexes, and fans updates out to the other subscribers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clown_core::doc::DocError;
@@ -15,10 +15,14 @@ use clown_core::{Id, PageDoc, PageMeta, Viewer};
 use tokio::sync::broadcast;
 
 use crate::error::AppResult;
-use crate::store::Store;
+use crate::store::{Store, now_ms};
 
 /// Stored updates are folded into a snapshot once this many have accumulated.
 const COMPACT_AFTER: usize = 200;
+
+/// A page keeps a version of itself for rolling back when it is edited
+/// after this long without a version being saved.
+const VERSION_EVERY_MS: i64 = 10 * 60 * 1000;
 
 /// Origin id used for changes made by the server itself (REST and MCP edits).
 pub const SERVER_ORIGIN: u64 = 0;
@@ -44,6 +48,12 @@ pub struct Live {
     pub updates: broadcast::Sender<DocUpdate>,
     /// Updates stored since the last snapshot.
     pending: AtomicUsize,
+    /// When a version of the page was last saved for its history.
+    last_version: AtomicI64,
+    /// When the page last changed.
+    last_change: AtomicI64,
+    /// Who changed the page since its last saved version.
+    editors: Mutex<Vec<Id>>,
 }
 
 /// Who has a page open, announced whenever that changes.
@@ -142,33 +152,95 @@ impl Hub {
             doc: Mutex::new(doc),
             updates: broadcast::channel(256).0,
             pending: AtomicUsize::new(updates.len()),
+            last_version: AtomicI64::new(self.store.last_version_at(&page.id)?.unwrap_or(0)),
+            last_change: AtomicI64::new(page.updated_at),
+            editors: Mutex::new(Vec::new()),
         });
         docs.insert(page.id.clone(), live.clone());
         Ok(live)
     }
 
-    /// Merges an update received from a client.
-    pub fn apply_remote(&self, live: &Live, data: Vec<u8>, origin: u64) -> AppResult<()> {
+    /// Merges an update received from a client of `editor`.
+    pub fn apply_remote(&self, live: &Live, data: Vec<u8>, origin: u64, editor: &str) -> AppResult<()> {
         let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
+        self.keep_version(live, &doc, editor)?;
         doc.import(&data)?;
         self.after_change(live, &doc, data, origin)
     }
 
-    /// Changes a page's document on the server and distributes the result.
+    /// Changes a page's document on the server, on behalf of `editor`, and
+    /// distributes the result.
     pub fn edit<T>(
         &self,
         page: &PageMeta,
+        editor: &str,
+        change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
+    ) -> AppResult<T> {
+        self.edit_as(page, editor, None, change)
+    }
+
+    /// [`Hub::edit`], first saving the page's current state as a version
+    /// whenever `save_reason` is given.
+    pub fn edit_as<T>(
+        &self,
+        page: &PageMeta,
+        editor: &str,
+        save_reason: Option<&str>,
         change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
     ) -> AppResult<T> {
         let live = self.open(page)?;
         let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
         let before = doc.version();
+        let text_before = doc.text();
+        let board_before = doc.board();
         let out = change(&doc)?;
         let update = doc.updates_since(&before);
         if !update.is_empty() {
+            // The version is of the state before the change, which `change`
+            // has already altered; it is saved from the copies taken above.
+            self.keep_version_of(&live, &text_before, &board_before, editor, save_reason)?;
             self.after_change(&live, &doc, update, SERVER_ORIGIN)?;
         }
         Ok(out)
+    }
+
+    /// Before a change: saves the page as it is now when it has gone long
+    /// enough without a saved version, and notes who is about to change it.
+    fn keep_version(&self, live: &Live, doc: &PageDoc, editor: &str) -> AppResult<()> {
+        if now_ms() - live.last_version.load(Ordering::Relaxed) < VERSION_EVERY_MS {
+            self.note_editor(live, editor);
+            return Ok(());
+        }
+        self.keep_version_of(live, &doc.text(), &doc.board(), editor, None)
+    }
+
+    fn keep_version_of(
+        &self,
+        live: &Live,
+        text: &str,
+        board: &clown_core::Board,
+        editor: &str,
+        reason: Option<&str>,
+    ) -> AppResult<()> {
+        let now = now_ms();
+        if reason.is_some() || now - live.last_version.load(Ordering::Relaxed) >= VERSION_EVERY_MS {
+            let empty = text.trim().is_empty() && board.nodes.is_empty() && board.strokes.is_empty();
+            if !empty {
+                let editors = std::mem::take(&mut *live.editors.lock().unwrap_or_else(|p| p.into_inner()));
+                let at = live.last_change.load(Ordering::Relaxed);
+                self.store.save_version(&live.page_id, at, text, board, &editors, reason.unwrap_or("edit"))?;
+            }
+            live.last_version.store(now, Ordering::Relaxed);
+        }
+        self.note_editor(live, editor);
+        Ok(())
+    }
+
+    fn note_editor(&self, live: &Live, editor: &str) {
+        let mut editors = live.editors.lock().unwrap_or_else(|p| p.into_inner());
+        if !editor.is_empty() && !editors.iter().any(|e| e == editor) {
+            editors.push(editor.to_owned());
+        }
     }
 
     /// Reads from a page's document.
@@ -185,6 +257,7 @@ impl Hub {
     // Runs with the document locked, so storage order matches merge order.
     fn after_change(&self, live: &Live, doc: &PageDoc, update: Vec<u8>, origin: u64) -> AppResult<()> {
         self.store.append_update(&live.page_id, &update)?;
+        live.last_change.store(now_ms(), Ordering::Relaxed);
         let markdown = doc.text();
         let relations_changed =
             self.store.set_derived(&live.page_id, &markdown, &parse_links(&markdown), &doc.board())?;
@@ -245,14 +318,14 @@ mod tests {
         let client = PageDoc::from_bytes(&hub.snapshot(&live)).unwrap();
         let base = client.version();
         client.set_text("Linked to [[Beta]]").unwrap();
-        hub.apply_remote(&live, client.updates_since(&base), 7).unwrap();
+        hub.apply_remote(&live, client.updates_since(&base), 7, &user.id).unwrap();
         assert_eq!(updates.try_recv().unwrap().origin, 7);
         assert!(matches!(events.try_recv().unwrap().msg, ServerMsg::RelationsChanged { .. }));
         assert_eq!(store.markdown(&a.id).unwrap(), "Linked to [[Beta]]");
         assert_eq!(store.relations(&b).unwrap().incoming.len(), 1);
 
         // A server-side edit reaches the client as an update it can merge.
-        hub.edit(&a, |doc| {
+        hub.edit(&a, &user.id, |doc| {
             doc.put_node(&BoardNode {
                 id: "n1".into(),
                 kind: NodeKind::Page,
@@ -286,7 +359,7 @@ mod tests {
         assert!(incoming.iter().any(|r| r.kind == LinkKind::BoardEdge && r.target_title.as_deref() == Some("idea")));
 
         // An edit that changes nothing produces no update.
-        hub.edit(&a, |doc| doc.set_text("Linked to [[Beta]]").map(|_| ())).unwrap();
+        hub.edit(&a, &user.id, |doc| doc.set_text("Linked to [[Beta]]").map(|_| ())).unwrap();
         assert!(updates.try_recv().is_err());
 
         // Everything is still there after the documents are dropped from memory.

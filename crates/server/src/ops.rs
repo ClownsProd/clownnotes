@@ -32,7 +32,7 @@ pub fn create_page(state: &AppState, user: &User, org_id: &str, req: CreatePageR
         &user.id,
     )?;
     if let Some(markdown) = req.markdown.filter(|m| !m.is_empty()) {
-        state.hub.edit(&page, |doc| doc.set_text(&markdown).map(|_| ()))?;
+        state.hub.edit(&page, &user.id, |doc| doc.set_text(&markdown).map(|_| ()))?;
     }
     tree_changed(state, org_id);
     Ok(page)
@@ -53,7 +53,7 @@ pub fn update_page(state: &AppState, user: &User, page_id: &str, req: UpdatePage
             // Keep `[[Old title]]` links in other notes pointing at this page.
             for source_id in state.store.pages_linking_to_title(&page.org_id, &page.title)? {
                 let Ok(source) = state.store.page(&source_id) else { continue };
-                state.hub.edit(&source, |doc| {
+                state.hub.edit(&source, &user.id, |doc| {
                     if let Some(text) = rename_wikilinks(&doc.text(), &page.title, &renamed.title) {
                         doc.set_text(&text)?;
                     }
@@ -179,22 +179,34 @@ pub fn shared_page(state: &AppState, token: &str, page_id: &str) -> AppResult<Sh
     relations.incoming.retain(keep);
     // A copy of the current state only. The stored document also holds its
     // edit history, deleted text included, which a visitor must not receive.
-    let snapshot = state.hub.read(&stored, |doc| -> Result<Vec<u8>, doc::DocError> {
-        let copy = PageDoc::new();
-        copy.set_text(&doc.text())?;
-        let board = doc.board();
-        for node in &board.nodes {
-            copy.put_node(node)?;
-        }
-        for edge in &board.edges {
-            copy.put_edge(edge)?;
-        }
-        for stroke in &board.strokes {
-            copy.put_stroke(stroke)?;
-        }
-        Ok(copy.snapshot())
-    })??;
+    let snapshot = state
+        .hub
+        .read(&stored, |doc| PageDoc::clean(&doc.text(), &doc.board()).map(|copy| copy.snapshot()))??;
     let snapshot = proto::b64_encode(&snapshot);
     let meta = tree.pages.into_iter().find(|p| p.id == page_id).ok_or(AppError::NotFound("shared page"))?;
     Ok(SharedPage { meta, snapshot, relations })
+}
+
+// ---- Page history ----
+
+pub fn versions(state: &AppState, user: &User, page_id: &str) -> AppResult<Vec<PageVersion>> {
+    require_page(state, user, page_id)?;
+    state.store.versions(page_id)
+}
+
+pub fn version(state: &AppState, user: &User, page_id: &str, version_id: &str) -> AppResult<PageVersionDetail> {
+    require_page(state, user, page_id)?;
+    state.store.version(page_id, version_id)
+}
+
+/// Rolls a page back to a saved version. Its state before that is saved as
+/// a version first, so the rollback can itself be undone.
+pub fn restore_version(state: &AppState, user: &User, page_id: &str, version_id: &str) -> AppResult<PageMeta> {
+    let page = require_page(state, user, page_id)?;
+    let saved = state.store.version(page_id, version_id)?;
+    state.hub.edit_as(&page, &user.id, Some("restore"), |doc| {
+        doc.set_text(&saved.markdown)?;
+        doc.set_board(&saved.board)
+    })?;
+    state.store.page(page_id)
 }

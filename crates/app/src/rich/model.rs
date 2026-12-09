@@ -143,6 +143,9 @@ pub enum Kind {
     /// Its language, possibly empty. The text is the code, unstyled.
     Code(String),
     Divider,
+    /// A picture, video or other uploaded file shown on a line of its own:
+    /// `![alt](url)`.
+    Media { url: String, alt: String },
     /// Markdown the editor does not model (tables, HTML, images…). The text
     /// is its source, edited as it is and shown formatted.
     Raw,
@@ -159,7 +162,13 @@ impl Kind {
     }
 
     pub fn has_text(&self) -> bool {
-        !matches!(self, Kind::Divider)
+        !self.is_atomic()
+    }
+
+    /// Whether the block is one piece, selected and deleted whole, with no
+    /// text to place a caret in.
+    pub fn is_atomic(&self) -> bool {
+        matches!(self, Kind::Divider | Kind::Media { .. })
     }
 }
 
@@ -313,6 +322,18 @@ fn is_html_start(line: &str) -> bool {
     TAGS.contains(&name.as_str())
 }
 
+/// The alt text and address of a line that is exactly one image.
+pub fn image_of(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    let rest = line.strip_prefix("![")?;
+    let (end, url, after) = link_after(line, 1)?;
+    if after != line.len() || url.is_empty() {
+        return None;
+    }
+    let alt = rest[..end - 2].replace("\\]", "]").replace("\\[", "[");
+    Some((alt, url))
+}
+
 fn is_image_line(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.starts_with("![") && trimmed.ends_with(')')
@@ -327,6 +348,7 @@ fn starts_block(line: &str, next: Option<&str>) -> bool {
         || line.trim_start().starts_with('>')
         || is_table_start(line, next)
         || is_html_start(line)
+        || image_of(line).is_some()
 }
 
 /// Reads a whole note.
@@ -399,6 +421,9 @@ pub fn parse(text: &str) -> Vec<Block> {
                 i += 1;
             }
             Block::new(Kind::Quote, parse_inline(&text.join("\n")))
+        } else if let Some((alt, url)) = image_of(line) {
+            i += 1;
+            Block::new(Kind::Media { url, alt }, Rich::default())
         } else if is_table_start(line, next) || is_html_start(line) || is_image_line(line) || line.starts_with("    ") {
             while i < lines.len() && !lines[i].trim().is_empty() {
                 i += 1;
@@ -763,6 +788,9 @@ fn block_markdown(block: &Block, markers: &mut Vec<usize>) -> String {
             format!("{fence}{language}\n{}\n{fence}", block.text.text)
         }
         Kind::Divider => "---".to_owned(),
+        Kind::Media { url, alt } => {
+            format!("![{}]({})", alt.replace('[', "\\[").replace(']', "\\]"), url.replace(' ', "%20"))
+        }
         Kind::Raw => block.text.text.clone(),
     }
 }
@@ -1065,6 +1093,19 @@ mod tests {
             block.source = None;
         }
         blocks
+    }
+
+    #[test]
+    fn media_lines_are_blocks_of_their_own() {
+        let text = "Before\n![My clip](/api/blobs/abc/clip.mp4)\n\n![a [b]](/api/blobs/x/a.png)";
+        let blocks = parse(text);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].kind, Kind::Media { url: "/api/blobs/abc/clip.mp4".into(), alt: "My clip".into() });
+        assert!(matches!(&blocks[2].kind, Kind::Media { alt, .. } if alt == "a [b]"));
+        let fresh: Vec<Block> = blocks.into_iter().map(|mut b| { b.source = None; b }).collect();
+        assert_eq!(serialize(&fresh), "Before\n\n![My clip](/api/blobs/abc/clip.mp4)\n\n![a \\[b\\]](/api/blobs/x/a.png)");
+        // Text around an image keeps it inline.
+        assert_eq!(parse("see ![x](y.png) here")[0].kind, Kind::Paragraph);
     }
 
     #[test]

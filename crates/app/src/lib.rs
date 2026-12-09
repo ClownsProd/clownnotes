@@ -3,7 +3,9 @@
 mod admin;
 mod app;
 mod board;
+mod history;
 mod login;
+mod media;
 mod net;
 mod page;
 mod rich;
@@ -63,9 +65,10 @@ fn launch(cx: &mut App) {
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Bold, Check, ChevronDown, Code, Eraser, ExternalLink, FileText, Heading1, Heading2, Heading3, Heading4, Heading5,
-        Heading6, Italic, Link, List, ListOrdered, ListTodo, Minus, MousePointer2, Pencil, Pilcrow, SquareCode,
-        StickyNote, Strikethrough, TextQuote, Underline, Unlink, Workflow
+        Bold, Check, ChevronDown, Clock, Code, Download, Eraser, ExternalLink, FileText, FileUp, Film, HardDrive,
+        Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Image, ImagePlus, Italic, Link, List, ListOrdered,
+        ListTodo, Minus, MousePointer2, Music, Paperclip, Pencil, Pilcrow, Play, RotateCcw, SquareCode, StickyNote,
+        Strikethrough, TextQuote, Trash, Underline, Unlink, Upload, Workflow
     ]
 );
 

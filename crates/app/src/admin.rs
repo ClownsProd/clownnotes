@@ -1,4 +1,5 @@
-//! Administration (accounts, organizations and their members) and the
+//! Administration, in tabs: accounts, organizations and their members,
+//! each organization's uploaded files, and importing from AFFiNE. Also the
 //! dialog for personal API tokens.
 
 use std::cell::Cell;
@@ -18,7 +19,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::net::{Api, NetError, NetResult};
+use crate::media;
+use crate::net::{self, Api, NetError, NetResult, PickedFile};
 use crate::ui::{self, format_date};
 
 pub enum AdminEvent {
@@ -29,8 +31,28 @@ pub enum AdminEvent {
     Failed(NetError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Members,
+    Organizations,
+    Files,
+    Import,
+}
+
 pub struct AdminView {
     api: Api,
+    tab: Tab,
+    /// Every organization with how much it stores, for the files tab.
+    storage: Vec<OrgStorage>,
+    /// The organization whose files are listed.
+    files_org: Option<Id>,
+    files: Option<Vec<BlobInfo>>,
+    /// Where an import goes: an existing organization, or a new one.
+    import_into: Option<Id>,
+    import_name: Entity<InputState>,
+    /// The file being imported, while it is.
+    importing: Option<String>,
+    import_report: Option<ImportReport>,
     me: User,
     users: Vec<User>,
     orgs: Vec<Org>,
@@ -55,6 +77,8 @@ impl AdminView {
         let new_password =
             cx.new(|cx| InputState::new(window, cx).placeholder("Password, at least 8 characters").masked(true));
         let new_org = cx.new(|cx| InputState::new(window, cx).placeholder("New organization name"));
+        let import_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Name of the new organization (optional)"));
         let on_enter = |submit: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             move |this: &mut Self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -68,6 +92,14 @@ impl AdminView {
         ];
         let mut this = Self {
             api,
+            tab: Tab::Members,
+            storage: Vec::new(),
+            files_org: None,
+            files: None,
+            import_into: None,
+            import_name,
+            importing: None,
+            import_report: None,
             me,
             users: Vec::new(),
             orgs: Vec::new(),
@@ -132,7 +164,11 @@ impl AdminView {
                 }
                 match outcome {
                     Ok(value) => done(this, value, window, cx),
-                    Err(error) => cx.emit(AdminEvent::Failed(error)),
+                    Err(error) => {
+                        this.importing = None;
+                        cx.notify();
+                        cx.emit(AdminEvent::Failed(error))
+                    }
                 }
             });
         })
@@ -156,7 +192,128 @@ impl AdminView {
                     this.selected_org = this.orgs.first().map(|org| org.id.clone());
                 }
                 this.reload_members(window, cx);
+                if this.tab == Tab::Files {
+                    this.reload_storage(window, cx);
+                }
                 cx.notify();
+            },
+        );
+    }
+
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == Tab::Files {
+            self.reload_storage(window, cx);
+        }
+        cx.notify();
+    }
+
+    // ---- Files ----
+
+    fn reload_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(
+            window,
+            cx,
+            |api| async move { api.get::<Vec<OrgStorage>>("/api/admin/storage").await },
+            |this, storage, window, cx| {
+                this.storage = storage;
+                if !this.storage.iter().any(|s| Some(&s.org.id) == this.files_org.as_ref()) {
+                    this.files_org = this.storage.first().map(|s| s.org.id.clone());
+                }
+                this.reload_files(window, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(org) = self.files_org.clone() else {
+            self.files = None;
+            return;
+        };
+        let path = format!("/api/admin/orgs/{org}/blobs");
+        self.request(
+            window,
+            cx,
+            |api| async move { api.get::<Vec<BlobInfo>>(&path).await },
+            move |this, files, _, cx| {
+                if this.files_org.as_ref() == Some(&org) {
+                    this.files = Some(files);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn confirm_delete_file(&mut self, file: &BlobInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let id = file.id.clone();
+        let description = if file.used_in.is_empty() {
+            "No page uses it. This cannot be undone.".to_owned()
+        } else {
+            let pages: Vec<&str> = file.used_in.iter().map(|p| p.title.as_str()).collect();
+            format!("{} will show it as missing: {}. This cannot be undone.", plural(pages.len(), "page"), pages.join(", "))
+        };
+        let name = file.name.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, id) = (view.clone(), id.clone());
+            alert
+                .confirm()
+                .title(format!("Delete “{name}”?"))
+                .description(description.clone())
+                .ok_text("Delete file")
+                .on_ok(move |_, window, cx| {
+                    let id = id.clone();
+                    let _ = view.update(cx, |this, cx| {
+                        this.request(
+                            window,
+                            cx,
+                            move |api| async move { api.delete(&format!("/api/admin/blobs/{id}")).await },
+                            |this, (), window, cx| this.reload_storage(window, cx),
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    // ---- Import ----
+
+    fn choose_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.importing.is_some() {
+            return;
+        }
+        let files = net::pick_files(net::Accept::Affine, false, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let files = files.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(file) = files.into_iter().next() {
+                    this.import(file, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn import(&mut self, file: PickedFile, window: &mut Window, cx: &mut Context<Self>) {
+        let query = match &self.import_into {
+            Some(org) => format!("org={org}"),
+            None => format!("name={}", crate::page::percent_encode(self.import_name.read(cx).value().trim())),
+        };
+        self.importing = Some(format!("{} ({})", file.name, media::format_size(file.size as i64)));
+        self.import_report = None;
+        cx.notify();
+        self.run(
+            None,
+            window,
+            cx,
+            move |api| async move { api.upload::<ImportReport>(&format!("/api/admin/import?{query}"), &file).await },
+            |this, report, window, cx| {
+                this.importing = None;
+                this.import_name.update(cx, |state, cx| state.set_value("", window, cx));
+                this.import_report = Some(report);
+                this.reload(window, cx);
+                cx.emit(AdminEvent::OrgsChanged);
             },
         );
     }
@@ -575,6 +732,230 @@ impl AdminView {
     }
 }
 
+impl AdminView {
+    fn render_files(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let mut orgs = v_flex().gap_1().when(!compact, |this| this.w(px(240.)).flex_shrink_0());
+        if self.storage.is_empty() {
+            orgs = orgs.child(div().px_2().text_sm().text_color(muted).child("No organizations yet."));
+        }
+        for (ix, entry) in self.storage.iter().enumerate() {
+            let selected = self.files_org.as_ref() == Some(&entry.org.id);
+            let id = entry.org.id.clone();
+            orgs = orgs.child(
+                v_flex()
+                    .id(("storage-org", ix))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |this| this.bg(cx.theme().accent))
+                    .hover(|style| style.bg(cx.theme().accent))
+                    .child(div().text_sm().truncate().when(selected, |this| this.font_medium()).child(entry.org.name.clone()))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{} · {} · {}",
+                        plural(entry.files as usize, "file"),
+                        media::format_size(entry.bytes),
+                        plural(entry.pages as usize, "page")
+                    )))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.files_org = Some(id.clone());
+                        this.files = None;
+                        this.reload_files(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let view = cx.entity();
+        let mut list = v_flex().flex_1().min_w(px(280.)).gap_1();
+        match &self.files {
+            None => list = list.child(div().text_sm().text_color(muted).child("Loading…")),
+            Some(files) if files.is_empty() => {
+                list = list.child(div().text_sm().text_color(muted).child(
+                    "No files. Files are uploaded from a page: type / and choose “Image or video” or “File”, or drop them on the page.",
+                ))
+            }
+            Some(files) => {
+                for (ix, file) in files.iter().enumerate() {
+                    let kind = media::kind_of(&file.path());
+                    let icon = match kind {
+                        media::MediaKind::Image => gpui_kit::assets::IconName::Image,
+                        media::MediaKind::Video => gpui_kit::assets::IconName::Film,
+                        media::MediaKind::Audio => gpui_kit::assets::IconName::Music,
+                        media::MediaKind::File => gpui_kit::assets::IconName::Paperclip,
+                    };
+                    let who = file.created_by.clone().unwrap_or_else(|| "a former member".into());
+                    let used = if file.used_in.is_empty() {
+                        "Not used on any page".to_owned()
+                    } else {
+                        let titles: Vec<&str> = file.used_in.iter().map(|p| p.title.as_str()).collect();
+                        format!("Used on {}", titles.join(", "))
+                    };
+                    let (open, delete) = (file.path(), file.clone());
+                    let view = view.clone();
+                    list = list.child(
+                        h_flex()
+                            .px_2()
+                            .py_1p5()
+                            .gap_3()
+                            .rounded_md()
+                            .hover(|style| style.bg(cx.theme().accent))
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .bg(cx.theme().muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(gpui_kit::component::Icon::new(icon).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().truncate().child(file.name.clone()))
+                                    .child(div().text_xs().text_color(muted).truncate().child(format!(
+                                        "{} · {} · {who}, {}",
+                                        media::format_size(file.size),
+                                        file.mime,
+                                        format_date(file.created_at)
+                                    )))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(if file.used_in.is_empty() { muted } else { cx.theme().foreground })
+                                            .child(used),
+                                    ),
+                            )
+                            .child(Button::new(("file-menu", ix)).ghost().small().icon(IconName::Ellipsis).dropdown_menu(
+                                move |menu, window, _| {
+                                    let (open, delete) = (open.clone(), delete.clone());
+                                    menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| media::open(&open, cx)))
+                                        .separator()
+                                        .item(PopupMenuItem::new("Delete…").on_click(window.listener_for(
+                                            &view,
+                                            move |this, _, window, cx| this.confirm_delete_file(&delete, window, cx),
+                                        )))
+                                },
+                            )),
+                    );
+                }
+            }
+        }
+        let total: i64 = self.storage.iter().map(|s| s.bytes).sum();
+        v_flex()
+            .gap_3()
+            .w_full()
+            .child(heading("Files", cx))
+            .child(div().text_sm().text_color(muted).child(format!(
+                "Pictures, videos and other files uploaded to each organization: {} in all.",
+                media::format_size(total)
+            )))
+            .child(if compact {
+                v_flex().gap_4().child(orgs).child(list).into_any_element()
+            } else {
+                h_flex().items_start().gap_6().child(orgs).child(list).into_any_element()
+            })
+    }
+
+    fn render_import(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let view = cx.entity();
+        let target = match &self.import_into {
+            Some(id) => self.orgs.iter().find(|o| &o.id == id).map_or("an organization".to_owned(), |o| o.name.clone()),
+            None => "A new organization".to_owned(),
+        };
+        let orgs = self.orgs.clone();
+        let chooser = Button::new("import-into").outline().small().label(target).dropdown_menu(move |mut menu, window, _| {
+            menu = menu.item(PopupMenuItem::new("A new organization").on_click(window.listener_for(
+                &view,
+                |this, _, _, cx| {
+                    this.import_into = None;
+                    cx.notify();
+                },
+            )));
+            menu = menu.separator();
+            for org in &orgs {
+                let id = org.id.clone();
+                menu = menu.item(PopupMenuItem::new(org.name.clone()).on_click(window.listener_for(
+                    &view,
+                    move |this, _, _, cx| {
+                        this.import_into = Some(id.clone());
+                        cx.notify();
+                    },
+                )));
+            }
+            menu
+        });
+        let mut panel = v_flex()
+            .gap_4()
+            .max_w(px(640.))
+            .child(heading("Import from AFFiNE", cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_sm()
+                    .child("Bring a whole AFFiNE workspace over: its documents, folders, pictures and attachments.")
+                    .child(div().text_color(muted).child(
+                        "In the AFFiNE desktop app, open Settings → Workspace → Storage and export the workspace; that gives a .affine file. A snapshot archive (.zip) from AFFiNE works too, but has no folders.",
+                    ))
+                    .child(div().text_color(muted).child(
+                        "Documents become pages and folders become pages holding them. Whiteboard (edgeless) drawings and database columns are not brought over.",
+                    )),
+            )
+            .child(h_flex().gap_2().items_center().child(div().text_sm().child("Import into")).child(chooser))
+            .when(self.import_into.is_none(), |this| this.child(Input::new(&self.import_name)))
+            .child(
+                h_flex().gap_3().items_center().child(
+                    Button::new("import-choose")
+                        .primary()
+                        .icon(gpui_kit::assets::IconName::FileUp)
+                        .label(if self.importing.is_some() { "Importing…" } else { "Choose a file and import" })
+                        .disabled(self.importing.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.choose_import(window, cx))),
+                )
+                .when_some(self.importing.clone(), |this, name| {
+                    this.child(div().text_sm().text_color(muted).child(format!("Sending and reading {name}…")))
+                }),
+            );
+        if let Some(report) = &self.import_report {
+            let org = report.org.as_ref().map_or(String::new(), |o| format!(" into “{}”", o.name));
+            let mut result = v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(div().text_sm().font_medium().child(format!(
+                    "Imported {} and {}{org}.",
+                    plural(report.pages, "page"),
+                    plural(report.files, "file")
+                )));
+            if !report.warnings.is_empty() {
+                result = result.child(div().text_xs().text_color(muted).child("Not everything came over as it was:"));
+                for warning in report.warnings.iter().take(30) {
+                    result = result.child(div().text_xs().text_color(muted).child(format!("• {warning}")));
+                }
+                if report.warnings.len() > 30 {
+                    result = result.child(
+                        div().text_xs().text_color(muted).child(format!("…and {} more.", report.warnings.len() - 30)),
+                    );
+                }
+            }
+            panel = panel.child(result);
+        }
+        panel
+    }
+}
+
+fn plural(count: usize, what: &str) -> String {
+    if count == 1 { format!("1 {what}") } else { format!("{count} {what}s") }
+}
+
 fn heading(text: &'static str, cx: &App) -> impl IntoElement {
     div().text_lg().font_semibold().text_color(cx.theme().foreground).child(text)
 }
@@ -593,6 +974,35 @@ fn badge(text: &'static str, cx: &App) -> impl IntoElement {
 impl Render for AdminView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = ui::is_compact(window);
+        let tab_button = |id: &'static str, label: &'static str, tab: Tab, cx: &mut Context<Self>| {
+            let on = self.tab == tab;
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .when(on, |this| this.bg(cx.theme().accent).font_medium().text_color(cx.theme().foreground))
+                .when(!on, |this| {
+                    this.text_color(cx.theme().muted_foreground).hover(|style| style.text_color(cx.theme().foreground))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
+        };
+        let tabs = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(tab_button("tab-members", "Members", Tab::Members, cx))
+            .child(tab_button("tab-orgs", "Organizations", Tab::Organizations, cx))
+            .child(tab_button("tab-files", "Files", Tab::Files, cx))
+            .child(tab_button("tab-import", "Import", Tab::Import, cx));
+        let body = match self.tab {
+            Tab::Members => self.render_people(cx).into_any_element(),
+            Tab::Organizations => self.render_orgs(cx).into_any_element(),
+            Tab::Files => self.render_files(compact, cx).into_any_element(),
+            Tab::Import => self.render_import(cx).into_any_element(),
+        };
         v_flex()
             .size_full()
             .child(
@@ -600,7 +1010,7 @@ impl Render for AdminView {
                     .h(px(44.))
                     .when(compact, |this| this.px_2())
                     .when(!compact, |this| this.px_4())
-                    .gap_1()
+                    .gap_3()
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -615,19 +1025,16 @@ impl Render for AdminView {
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(AdminEvent::ShowNavigation))),
                         )
                     })
-                    .child("Administration"),
+                    .when(!compact, |this| this.child(div().font_medium().child("Administration")))
+                    .child(tabs),
             )
             .child(
                 div().id("admin-body").flex_1().min_h_0().overflow_y_scrollbar().child(
-                    h_flex()
-                        .items_start()
-                        .flex_wrap()
-                        .gap_8()
+                    div()
                         .when(compact, |this| this.p_4())
                         .when(!compact, |this| this.p_8())
                         .max_w(px(980.))
-                        .child(self.render_people(cx))
-                        .child(self.render_orgs(cx)),
+                        .child(body),
                 ),
             )
     }

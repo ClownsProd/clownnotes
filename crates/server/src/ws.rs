@@ -172,7 +172,7 @@ fn handle(
                 return Err(crate::error::AppError::bad("subscribe to a page before sending updates for it"));
             };
             let bytes = b64_decode(&data).ok_or_else(|| crate::error::AppError::bad("update is not valid base64"))?;
-            state.hub.apply_remote(live, bytes, connection)?;
+            state.hub.apply_remote(live, bytes, connection, &user.id)?;
         }
     }
     Ok(())

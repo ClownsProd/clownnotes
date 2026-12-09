@@ -192,6 +192,26 @@ impl Render for PagePicker {
 }
 
 /// A UTC calendar date (`2026-12-09`) for milliseconds since the Unix epoch.
+/// A moment for people: how long ago when recent, otherwise the date and
+/// time of day.
+pub fn format_moment(ms: i64) -> String {
+    let ago = crate::net::now_ms() - ms;
+    let minutes = ago / 60_000;
+    match minutes {
+        i64::MIN..=0 => "just now".to_owned(),
+        1 => "a minute ago".to_owned(),
+        2..=59 => format!("{minutes} minutes ago"),
+        60..=119 => "an hour ago".to_owned(),
+        120..=719 => format!("{} hours ago", minutes / 60),
+        _ => {
+            let local = ms + crate::net::local_offset_ms();
+            let minute_of_day = local.rem_euclid(86_400_000) / 60_000;
+            let zone = if crate::net::local_offset_ms() == 0 && cfg!(not(target_family = "wasm")) { " UTC" } else { "" };
+            format!("{} {:02}:{:02}{zone}", format_date(local), minute_of_day / 60, minute_of_day % 60)
+        }
+    }
+}
+
 pub fn format_date(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000) + 719_468;
     let era = days.div_euclid(146_097);

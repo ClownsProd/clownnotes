@@ -353,6 +353,56 @@ impl PageDoc {
         Ok(())
     }
 
+    /// Makes the whiteboard exactly `board`: what it lacks is removed, the
+    /// rest is added or brought up to date.
+    pub fn set_board(&self, board: &Board) -> Result<(), DocError> {
+        let current = self.board();
+        let edges = self.doc.get_map(EDGES);
+        for edge in &current.edges {
+            if !board.edges.iter().any(|e| e.id == edge.id) {
+                edges.delete(&edge.id).map_err(err)?;
+            }
+        }
+        let nodes = self.doc.get_map(NODES);
+        for node in &current.nodes {
+            if !board.nodes.iter().any(|n| n.id == node.id) {
+                nodes.delete(&node.id).map_err(err)?;
+            }
+        }
+        let strokes = self.doc.get_map(STROKES);
+        for stroke in &current.strokes {
+            if !board.strokes.iter().any(|s| s.id == stroke.id) {
+                strokes.delete(&stroke.id).map_err(err)?;
+            }
+        }
+        for node in &board.nodes {
+            if !current.nodes.contains(node) {
+                self.put_node(node)?;
+            }
+        }
+        for edge in &board.edges {
+            if !current.edges.contains(edge) {
+                self.put_edge(edge)?;
+            }
+        }
+        for stroke in &board.strokes {
+            if !current.strokes.contains(stroke) {
+                self.put_stroke(stroke)?;
+            }
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// A document holding only `text` and `board`, without any history: what
+    /// may be handed to someone who must not see earlier or deleted content.
+    pub fn clean(text: &str, board: &Board) -> Result<Self, DocError> {
+        let copy = Self::new();
+        copy.set_text(text)?;
+        copy.set_board(board)?;
+        Ok(copy)
+    }
+
     /// A fresh id for a node or edge, unique across replicas: it combines this
     /// replica's random peer id with a local counter.
     pub fn new_id(&self) -> Id {

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use clown_core::*;
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::{Admin, Auth, hash_password, verify_password};
 use crate::error::{AppError, AppResult};
-use crate::ops;
+use crate::{blobs, ops};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -27,7 +27,17 @@ pub fn router() -> Router<AppState> {
         .route("/admin/orgs/{org}", patch(rename_org).delete(delete_org))
         .route("/admin/orgs/{org}/members", post(add_member))
         .route("/admin/orgs/{org}/members/{user}", delete(remove_member))
+        .route("/admin/storage", get(blobs::storage))
+        .route("/admin/import", post(blobs::import).layer(DefaultBodyLimit::disable()))
+        .route("/admin/orgs/{org}/blobs", get(blobs::list))
+        .route("/admin/blobs/{id}", delete(blobs::delete))
         .route("/orgs/{org}/members", get(list_members))
+        .route("/orgs/{org}/blobs", post(blobs::upload).layer(DefaultBodyLimit::disable()))
+        .route("/blobs/{id}", get(blobs::serve))
+        .route("/blobs/{id}/{name}", get(blobs::serve))
+        .route("/blob-tickets/{id}", post(blobs::ticket))
+        .route("/public/{token}/blobs/{id}", get(blobs::serve_public))
+        .route("/public/{token}/blobs/{id}/{name}", get(blobs::serve_public))
         .route("/orgs/{org}/pages", get(list_pages).post(create_page))
         .route("/orgs/{org}/search", get(search))
         .route("/orgs/{org}/graph", get(graph))
@@ -39,6 +49,9 @@ pub fn router() -> Router<AppState> {
         .route("/pages/{id}/relations", get(get_relations))
         .route("/pages/{id}/board", get(get_board))
         .route("/pages/{id}/share", get(get_share).post(share_page).delete(unshare_page))
+        .route("/pages/{id}/versions", get(list_versions))
+        .route("/pages/{id}/versions/{version}", get(get_version))
+        .route("/pages/{id}/versions/{version}/restore", post(restore_version))
         .route("/public/{token}", get(shared_tree))
         .route("/public/{token}/pages/{id}", get(shared_page))
         .route("/info", get(info))
@@ -180,7 +193,10 @@ async fn rename_org(
 }
 
 async fn delete_org(State(state): State<AppState>, _: Admin, Path(org): Path<Id>) -> AppResult<()> {
-    state.store.delete_org(&org)
+    state.store.delete_org(&org)?;
+    // Its files went with it; their bytes are not needed any more.
+    state.blobs.sweep(&state.store);
+    Ok(())
 }
 
 async fn add_member(
@@ -281,6 +297,28 @@ async fn get_relations(State(state): State<AppState>, auth: Auth, Path(id): Path
 
 async fn get_board(State(state): State<AppState>, auth: Auth, Path(id): Path<Id>) -> AppResult<Json<Board>> {
     Ok(Json(ops::board(&state, &auth.user, &id)?))
+}
+
+// ---- Page history ----
+
+async fn list_versions(State(state): State<AppState>, auth: Auth, Path(id): Path<Id>) -> AppResult<Json<Vec<PageVersion>>> {
+    Ok(Json(ops::versions(&state, &auth.user, &id)?))
+}
+
+async fn get_version(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, version)): Path<(Id, Id)>,
+) -> AppResult<Json<PageVersionDetail>> {
+    Ok(Json(ops::version(&state, &auth.user, &id, &version)?))
+}
+
+async fn restore_version(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, version)): Path<(Id, Id)>,
+) -> AppResult<Json<PageMeta>> {
+    Ok(Json(ops::restore_version(&state, &auth.user, &id, &version)?))
 }
 
 // ---- Public links ----
