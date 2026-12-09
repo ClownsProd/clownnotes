@@ -48,6 +48,13 @@ const SIDE_REACH: f32 = 22.;
 
 /// The sides of a card a connector can be attached to.
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+/// The widest a connector's label gets before its words wrap, in board units.
+const LABEL_MAX_W: f32 = 280.;
+/// How close, in screen pixels, a press has to be to the end of the selected
+/// connector to take hold of that end.
+const END_REACH_MOUSE: f32 = 9.;
+const END_REACH_TOUCH: f32 = 24.;
+
 /// How far a duplicate lands from what it copies, in board units.
 const DUPLICATE_OFFSET: f64 = 32.;
 
@@ -114,6 +121,9 @@ enum Drag {
     Resize { id: Id, start: Point<Pixels>, dw: f32 },
     /// Pulling a connector out of one side of a card towards the pointer.
     Connect { from: Id, side: &'static str, at: Point<Pixels> },
+    /// Moving one end of a connector to another card or side: its `to`
+    /// end, or else its `from` end.
+    MoveEnd { edge: Id, to_end: bool, at: Point<Pixels> },
     /// Drawing a line; points are board coordinates.
     Draw { points: Vec<(f64, f64)> },
     Erase,
@@ -365,6 +375,15 @@ impl Curve {
     }
 }
 
+/// Half the width and height of a connector's label on screen, roughly as
+/// it is laid out: up to [`LABEL_MAX_W`] wide, then wrapped.
+fn label_half_size(label: &str, zoom: f32) -> (f32, f32) {
+    let text = label.chars().count().max(1) as f32 * 6.6;
+    let inner = LABEL_MAX_W - 14.;
+    let lines = (text / inner).ceil().max(1.);
+    ((text.min(inner) + 14.) / 2. * zoom, (lines * 16. + 6.) / 2. * zoom)
+}
+
 /// Whether `point` is within `reach` of the line through `points`.
 fn near_line(points: &[(f64, f64)], point: (f64, f64), reach: f64) -> bool {
     let distance = |a: (f64, f64), b: (f64, f64)| {
@@ -532,16 +551,60 @@ impl PageView {
             .iter()
             .rev()
             .find(|edge| {
-                let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { return false };
-                let curve = Curve::between(from, &edge.from_side, to, &edge.to_side, Hsla::default());
+                let Some(curve) = self.edge_curve(edge, &rect_of, Hsla::default()) else { return false };
                 let middle = curve.middle();
                 // Roughly the label's size, as it is drawn on the middle.
-                let half_width = (edge.label.chars().count().max(1) as f32 * 3.5 + 8.).min(80.) * zoom;
+                let (half_width, half_height) = label_half_size(&edge.label, zoom);
                 let on_label = (at.0 - middle.0).abs() <= half_width.max(reach)
-                    && (at.1 - middle.1).abs() <= (11. * zoom).max(reach);
+                    && (at.1 - middle.1).abs() <= half_height.max(reach);
                 on_label || line && curve.passes_near(at, reach)
             })
             .map(|edge| edge.id.clone())
+    }
+
+    /// A connector's curve as it is drawn. While one of its ends is being
+    /// moved, that end follows the pointer, or lies where it would join
+    /// the card under the pointer.
+    fn edge_curve(&self, edge: &BoardEdge, rect_of: &dyn Fn(&str) -> Option<Rect>, color: Hsla) -> Option<Curve> {
+        let (from, to) = (rect_of(&edge.from)?, rect_of(&edge.to)?);
+        let Some(Drag::MoveEnd { edge: moving, to_end, at }) = &self.board.drag else {
+            return Some(Curve::between(from, &edge.from_side, to, &edge.to_side, color));
+        };
+        if *moving != edge.id {
+            return Some(Curve::between(from, &edge.from_side, to, &edge.to_side, color));
+        }
+        let pointer = self.surface_point(*at);
+        let (fixed_id, fixed, fixed_side) =
+            if *to_end { (&edge.from, from, &edge.from_side) } else { (&edge.to, to, &edge.to_side) };
+        Some(match self.connect_target(fixed_id, pointer) {
+            Some((_, target, side)) if *to_end => Curve::between(fixed, fixed_side, target, side, color),
+            Some((_, target, side)) => Curve::between(target, side, fixed, fixed_side, color),
+            None => {
+                let (end, out) = fixed.side(fixed_side).unwrap_or_else(|| fixed.anchor_towards(pointer));
+                if *to_end {
+                    Curve::new(end, out, pointer, (0., 0.), color)
+                } else {
+                    Curve::new(pointer, (0., 0.), end, out, color)
+                }
+            }
+        })
+    }
+
+    /// The end of the selected connector within `reach` of a point on
+    /// screen: whether it is its `to` end, if there is one.
+    fn selected_edge_end(&self, position: Point<Pixels>, reach: f32) -> Option<(Id, bool)> {
+        let Some(Selected::Edge(id)) = self.board.only() else { return None };
+        let (board, cards) = self.board_cards();
+        let edge = board.edges.iter().find(|edge| edge.id == *id)?;
+        let rect_of = |id: &str| cards.iter().find(|n| n.id == id).map(|n| self.node_rect(n));
+        let curve = self.edge_curve(edge, &rect_of, Hsla::default())?;
+        let at = self.surface_point(position);
+        let distance = |p: (f32, f32)| ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt();
+        let (to, from) = (distance(curve.to), distance(curve.from));
+        if to.min(from) > reach {
+            return None;
+        }
+        Some((id.clone(), to <= from))
     }
 
     /// The drawing at a point on screen, the topmost when several are.
@@ -919,6 +982,12 @@ impl PageView {
                 Drag::Erase
             }
             Tool::Select if !self.read_only() => {
+                // The ends of the selected connector can be taken to another card.
+                if let Some((edge, to_end)) = self.selected_edge_end(position, END_REACH_MOUSE) {
+                    self.board.drag = Some(Drag::MoveEnd { edge, to_end, at: position });
+                    cx.notify();
+                    return;
+                }
                 if let Some(id) = self.stroke_at(position, EDGE_REACH_MOUSE) {
                     self.press_item(Selected::Stroke(id), position, add, cx);
                     return;
@@ -967,7 +1036,7 @@ impl PageView {
                 self.board.selected = selected;
             }
             Some(Drag::Resize { start, dw, .. }) => *dw = f(position.x - start.x),
-            Some(Drag::Connect { at, .. }) => *at = position,
+            Some(Drag::Connect { at, .. } | Drag::MoveEnd { at, .. }) => *at = position,
             Some(Drag::Draw { points }) => {
                 // A point every pixel and a half on screen is plenty.
                 let far_enough = points
@@ -1058,6 +1127,27 @@ impl PageView {
                     width: if self.board.thick { 6. } else { 2.5 },
                 };
                 self.change_board(cx, |doc| doc.put_stroke(&stroke));
+            }
+            Some(Drag::MoveEnd { edge: id, to_end, .. }) => {
+                let Some(mut edge) = board.edges.iter().find(|edge| edge.id == id).cloned() else { return };
+                let fixed = if to_end { edge.from.clone() } else { edge.to.clone() };
+                // Let go away from any card, the connector stays as it was.
+                if let Some((target, _, side)) = self.connect_target(&fixed, self.surface_point(position)) {
+                    if to_end {
+                        (edge.to, edge.to_side) = (target.id.clone(), side.to_owned());
+                    } else {
+                        (edge.from, edge.from_side) = (target.id.clone(), side.to_owned());
+                    }
+                    let twin = board.edges.iter().any(|e| e.id != edge.id && e.from == edge.from && e.to == edge.to);
+                    let unchanged = board.edges.iter().any(|e| *e == edge);
+                    if !twin && !unchanged {
+                        // The page's own note is only in the document once something refers to it.
+                        self.change_board(cx, |doc| {
+                            doc.put_node(&target)?;
+                            doc.put_edge(&edge)
+                        });
+                    }
+                }
             }
             Some(Drag::Pan { .. } | Drag::Area { .. } | Drag::Erase) | None => {}
         }
@@ -1311,7 +1401,11 @@ impl PageView {
                 let hit = cards.iter().rev().find(|node| self.node_rect(node).contains(at)).cloned();
                 let drawing = matches!(self.board.tool, Tool::Pen | Tool::Eraser) && !self.read_only();
                 let selecting = self.board.tool == Tool::Select && !self.read_only() && self.board.editing.is_none();
-                // Drawings lie over the cards.
+                // The ends of the selected connector, then drawings, lie over the cards.
+                if selecting && let Some((edge, to_end)) = self.selected_edge_end(start, END_REACH_TOUCH) {
+                    self.board.drag = Some(Drag::MoveEnd { edge, to_end, at: event.position });
+                    return true;
+                }
                 if selecting && let Some(id) = self.stroke_at(start, EDGE_REACH_TOUCH / 2.) {
                     self.press_item(Selected::Stroke(id), start, false, cx);
                     return true;
@@ -1868,8 +1962,20 @@ impl PageView {
         let handles = !read_only && matches!(self.board.tool, Tool::Select | Tool::Note) && !editing && !self.board.space;
         // While a connector is pulled over this card, its dots show where it
         // can hold on, the one it would take larger.
-        let target_side = match &self.board.drag {
-            Some(Drag::Connect { from, at, .. }) if *from != node.id => {
+        let pulling = match &self.board.drag {
+            Some(Drag::Connect { from, at, .. }) => Some((from.clone(), *at)),
+            // The end being moved may go to any card but the one at the other end.
+            Some(Drag::MoveEnd { edge, to_end, at }) => self
+                .doc
+                .board()
+                .edges
+                .into_iter()
+                .find(|e| e.id == *edge)
+                .map(|e| (if *to_end { e.from } else { e.to }, *at)),
+            _ => None,
+        };
+        let target_side = match &pulling {
+            Some((from, at)) if *from != node.id => {
                 let pointer = self.surface_point(*at);
                 match self.connect_target(from, pointer) {
                     Some((target, ..)) if target.id == node.id => Some(rect.side_near(pointer, SIDE_REACH)),
@@ -2004,7 +2110,6 @@ impl PageView {
         let mut curves = Vec::new();
         let mut chips = Vec::new();
         for edge in &board.edges {
-            let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { continue };
             let selected = self.board.is_selected(&Selected::Edge(edge.id.clone()));
             // A connector of its own colour keeps it when selected; its label shows the selection.
             let color = match edge.color.as_str() {
@@ -2012,26 +2117,33 @@ impl PageView {
                 "" => cx.theme().muted_foreground,
                 own => ink(own, cx),
             };
-            let curve = Curve::between(from, &edge.from_side, to, &edge.to_side, color);
+            let Some(curve) = self.edge_curve(edge, &rect_of, color) else { continue };
             curves.push(curve);
 
             // A connector's label sits on its middle. Without one there is a
             // dot, which is what selects the connector to label or delete it.
             let middle = curve.middle();
             let edge_for_down = edge.clone();
+            // Centred on the middle, however many lines its words wrap onto.
             let chip = div().absolute().left(px(middle.0)).top(px(middle.1)).child(
                 div()
                     .absolute()
-                    .left(px(-80. * zoom))
-                    .top(px(-11. * zoom))
-                    .w(px(160. * zoom))
+                    .left(px(-LABEL_MAX_W / 2. * zoom))
+                    .top_0()
+                    .w(px(LABEL_MAX_W * zoom))
+                    .h_0()
                     .flex()
+                    .items_center()
                     .justify_center()
                     .child(
                         div()
                             .id(SharedString::from(format!("edge-{}", edge.id)))
+                            .max_w(px(LABEL_MAX_W * zoom))
                             .px(px(6. * zoom))
+                            .py(px(1. * zoom))
                             .rounded(px(6. * zoom))
+                            .text_center()
+                            .line_height(px(16. * zoom))
                             .border_1()
                             .border_color(if selected { cx.theme().primary } else { cx.theme().border })
                             .bg(theme::canvas(cx))
@@ -2044,7 +2156,6 @@ impl PageView {
                                 cx.theme().foreground
                             })
                             .cursor_pointer()
-                            .truncate()
                             .child(if edge.label.is_empty() { "•".to_owned() } else { edge.label.clone() })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2070,7 +2181,38 @@ impl PageView {
                             ),
                     ),
             );
-            chips.push(chip);
+            chips.push(chip.into_any_element());
+
+            // The selected connector's ends, which can be taken to another card.
+            let alone = self.board.only() == Some(&Selected::Edge(edge.id.clone()));
+            if alone && !read_only && self.board.tool == Tool::Select {
+                for (to_end, at) in [(false, curve.from), (true, curve.to)] {
+                    let edge_id = edge.id.clone();
+                    chips.push(
+                        div()
+                            .id(SharedString::from(format!("edge-end-{}-{to_end}", edge.id)))
+                            .absolute()
+                            .left(px(at.0 - 6.))
+                            .top(px(at.1 - 6.))
+                            .size(px(12.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(cx.theme().primary)
+                            .bg(cx.theme().background)
+                            .cursor_move()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.board.drag =
+                                        Some(Drag::MoveEnd { edge: edge_id.clone(), to_end, at: event.position });
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
         }
         if let Some(Drag::Connect { from, side, at }) = &self.board.drag
             && let Some(rect) = rect_of(from)
@@ -2288,7 +2430,7 @@ impl PageView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Curve, Rect, near_line};
+    use super::{Curve, LABEL_MAX_W, Rect, label_half_size, near_line};
 
     fn close(a: (f32, f32), b: (f32, f32)) -> bool {
         (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
@@ -2341,6 +2483,17 @@ mod tests {
         assert_eq!(card.side_touched((290., 140.), 36.), Some("right"));
         assert_eq!(card.side_touched((200., 175.), 36.), Some("bottom"));
         assert_eq!(card.side_touched((200., 140.), 36.), None);
+    }
+
+    #[test]
+    fn a_long_label_wraps_instead_of_growing() {
+        let (short_w, short_h) = label_half_size("blocks", 1.);
+        let (long_w, long_h) = label_half_size(&"depends on ".repeat(12), 1.);
+        assert!(short_w < 40. && short_h < 12.);
+        // As wide as a label gets, and several lines tall.
+        assert!((long_w - LABEL_MAX_W / 2.).abs() < 0.01 && long_h > 2. * short_h);
+        let (zoomed_w, _) = label_half_size("blocks", 2.);
+        assert!((zoomed_w - 2. * short_w).abs() < 0.01);
     }
 
     #[test]
