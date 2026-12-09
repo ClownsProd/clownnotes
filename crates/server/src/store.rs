@@ -1663,8 +1663,8 @@ mod tests {
         let board = Board {
             nodes: vec![node("n1", Some(&a), ""), node("n2", Some(&b), ""), node("n3", None, "open question")],
             edges: vec![
-                BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "blocks".into(), color: String::new() },
-                BoardEdge { id: "e2".into(), from: "n1".into(), to: "n3".into(), label: String::new(), color: String::new() },
+                BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "blocks".into(), ..Default::default() },
+                BoardEdge { id: "e2".into(), from: "n1".into(), to: "n3".into(), label: String::new(), ..Default::default() },
             ],
             strokes: Vec::new(),
         };

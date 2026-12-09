@@ -519,8 +519,29 @@ impl PageView {
         }
     }
 
-    /// Uploads a pasted picture.
+    /// Uploads a pasted picture into the note being written.
     fn upload_image(&mut self, image: std::sync::Arc<Image>, window: &mut Window, cx: &mut Context<Self>) {
+        self.upload_pasted(image, None, window, cx);
+    }
+
+    /// Uploads a picture pasted on the whiteboard into a new note at `at`.
+    pub(crate) fn upload_image_onto_board(
+        &mut self,
+        image: std::sync::Arc<Image>,
+        at: (f64, f64),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.upload_pasted(image, Some(at), window, cx);
+    }
+
+    fn upload_pasted(
+        &mut self,
+        image: std::sync::Arc<Image>,
+        onto_board: Option<(f64, f64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only() {
             return;
         }
@@ -538,9 +559,10 @@ impl PageView {
         let bytes = image.bytes.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = api.upload_bytes::<BlobInfo>(&path, bytes, mime).await;
-            let _ = this.update_in(cx, |this, window, cx| match outcome {
-                Ok(info) => this.place_file(&info, window, cx),
-                Err(error) => cx.emit(PageEvent::Failed(error)),
+            let _ = this.update_in(cx, |this, window, cx| match (outcome, onto_board) {
+                (Ok(info), Some(at)) => this.paste_note(format!("![{}]({})", info.name, info.path()), at, cx),
+                (Ok(info), None) => this.place_file(&info, window, cx),
+                (Err(error), _) => cx.emit(PageEvent::Failed(error)),
             });
         })
         .detach();
@@ -572,9 +594,14 @@ impl PageView {
         });
     }
 
-    /// Makes the next edit a step of its own for undo.
-    pub(crate) fn undo_checkpoint(&mut self) {
+    /// Makes the edits made by `change` one step to undo.
+    pub(crate) fn undo_as_one<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
         self.history.checkpoint();
+        self.history.group_start();
+        let result = change(self);
+        self.history.group_end();
+        self.history.checkpoint();
+        result
     }
 
     /// Records that an edit was made here, for undo.

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use clown_core::doc::{BODY_NODE, Stroke};
+use clown_core::links::PAGE_SCHEME;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::assets::IconName as Lucide;
@@ -36,11 +37,46 @@ const MAX_ZOOM: f32 = 3.;
 /// How far from a connector, on screen, a click or a tap still selects it.
 const EDGE_REACH_MOUSE: f32 = 8.;
 const EDGE_REACH_TOUCH: f32 = 22.;
-/// How far in from a selected card's right edge a touch still counts as
-/// being on its connector dot.
+/// How far in from a selected card's edges a touch still counts as being on
+/// the connector dot of that side.
 const TOUCH_DOT_REACH: f32 = 36.;
 /// How close, in screen pixels, the eraser has to pass to a line to remove it.
 const ERASER_REACH: f32 = 10.;
+/// How close, in screen pixels, a connector being pulled has to come to the
+/// middle of a side of a card to hold on to that side.
+const SIDE_REACH: f32 = 22.;
+
+/// The sides of a card a connector can be attached to.
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+/// How far a duplicate lands from what it copies, in board units.
+const DUPLICATE_OFFSET: f64 = 32.;
+
+/// What was last copied from a whiteboard, and the text that went on the
+/// system clipboard for it. Pasting that same text brings back these, with
+/// their connectors and drawings; any other text becomes a note.
+#[derive(Clone)]
+struct Copied {
+    text: String,
+    nodes: Vec<BoardNode>,
+    edges: Vec<BoardEdge>,
+    strokes: Vec<Stroke>,
+    /// The heights of the notes as they were laid out, by id.
+    heights: HashMap<Id, f32>,
+}
+
+thread_local! {
+    /// Shared by every page in the app, so cards can go from one board to another.
+    static COPIED: RefCell<Option<Copied>> = const { RefCell::new(None) };
+}
+
+/// Where pasted things go.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// Centred on this board point.
+    At((f64, f64)),
+    /// Moved by this much from where they were copied.
+    By((f64, f64)),
+}
 
 /// Pen colours. The first, empty, is the reader's text colour, which stays
 /// visible in light and dark themes alike.
@@ -50,11 +86,14 @@ const PEN_COLORS: [&str; 7] = ["", "#e5484d", "#f76b15", "#ffc53d", "#30a46c", "
 enum Selected {
     Node(Id),
     Edge(Id),
+    Stroke(Id),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Select,
+    /// Dragging anywhere moves the surface.
+    Hand,
     /// The next click on the surface puts a new note there.
     Note,
     Pen,
@@ -65,12 +104,16 @@ enum Drag {
     /// Moving the whole surface, with the left button or a finger, or with
     /// the middle button over anything.
     Pan { start: Point<Pixels>, pan: (f32, f32), middle: bool },
-    /// Moving a card; the document is updated when the button is released.
-    Node { id: Id, start: Point<Pixels>, dx: f32, dy: f32 },
+    /// Moving the selected cards and drawings together; the document is
+    /// updated when the button is released.
+    Move { start: Point<Pixels>, dx: f32, dy: f32 },
+    /// Drawing a rectangle on the surface to select what it touches.
+    /// `kept` was selected before and stays selected (with Shift).
+    Area { start: Point<Pixels>, at: Point<Pixels>, kept: Vec<Selected> },
     /// Changing a card's width.
     Resize { id: Id, start: Point<Pixels>, dw: f32 },
-    /// Pulling a connector out of a card towards the pointer.
-    Connect { from: Id, at: Point<Pixels> },
+    /// Pulling a connector out of one side of a card towards the pointer.
+    Connect { from: Id, side: &'static str, at: Point<Pixels> },
     /// Drawing a line; points are board coordinates.
     Draw { points: Vec<(f64, f64)> },
     Erase,
@@ -79,8 +122,12 @@ enum Drag {
 pub struct BoardUi {
     pan: (f32, f32),
     zoom: f32,
-    selected: Option<Selected>,
+    selected: Vec<Selected>,
     drag: Option<Drag>,
+    /// Space is held: dragging moves the surface whatever the tool.
+    space: bool,
+    /// Where the mouse was last seen over the surface: pastes go there.
+    pointer: Option<Point<Pixels>>,
     tool: Tool,
     /// Index into [`PEN_COLORS`].
     color: usize,
@@ -104,8 +151,10 @@ impl BoardUi {
             // The page's note sits at the board's origin; start with it in view.
             pan: if compact { (16., 72.) } else { (96., 64.) },
             zoom: if compact { 0.7 } else { 1. },
-            selected: None,
+            selected: Vec::new(),
             drag: None,
+            space: false,
+            pointer: None,
             tool: Tool::Select,
             color: 0,
             thick: false,
@@ -116,6 +165,43 @@ impl BoardUi {
             picker: None,
             focus,
         }
+    }
+
+    fn select(&mut self, item: Option<Selected>) {
+        self.selected = item.into_iter().collect();
+    }
+
+    fn is_selected(&self, item: &Selected) -> bool {
+        self.selected.contains(item)
+    }
+
+    /// The one thing selected, if just one is.
+    fn only(&self) -> Option<&Selected> {
+        match self.selected.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    fn node_selected(&self, id: &str) -> bool {
+        self.selected.iter().any(|item| matches!(item, Selected::Node(node) if node == id))
+    }
+
+    fn stroke_selected(&self, id: &str) -> bool {
+        self.selected.iter().any(|item| matches!(item, Selected::Stroke(stroke) if stroke == id))
+    }
+
+    /// How far the selection is being moved, on screen.
+    fn moving(&self) -> (f32, f32) {
+        match self.drag {
+            Some(Drag::Move { dx, dy, .. }) => (dx, dy),
+            _ => (0., 0.),
+        }
+    }
+
+    /// Whether a drag on anything moves the surface.
+    fn panning(&self) -> bool {
+        self.tool == Tool::Hand || self.space
     }
 }
 
@@ -138,6 +224,61 @@ impl Rect {
 
     fn contains(self, (px, py): (f32, f32)) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    fn intersects(self, other: Rect) -> bool {
+        self.x <= other.x + other.w && other.x <= self.x + self.w && self.y <= other.y + other.h && other.y <= self.y + self.h
+    }
+
+    fn grown(self, by: f32) -> Rect {
+        Rect { x: self.x - by, y: self.y - by, w: self.w + 2. * by, h: self.h + 2. * by }
+    }
+
+    /// The rectangle with corners `a` and `b`.
+    fn spanning(a: (f32, f32), b: (f32, f32)) -> Rect {
+        Rect { x: a.0.min(b.0), y: a.1.min(b.1), w: (a.0 - b.0).abs(), h: (a.1 - b.1).abs() }
+    }
+
+    /// The middle of one side and that side's outward direction; `None`
+    /// for an empty or unknown side.
+    fn side(self, side: &str) -> Option<((f32, f32), (f32, f32))> {
+        let (cx, cy) = self.center();
+        Some(match side {
+            "top" => ((cx, self.y), (0., -1.)),
+            "right" => ((self.x + self.w, cy), (1., 0.)),
+            "bottom" => ((cx, self.y + self.h), (0., 1.)),
+            "left" => ((self.x, cy), (-1., 0.)),
+            _ => return None,
+        })
+    }
+
+    /// The side whose middle is within `reach` of `at`, the nearest if several are.
+    fn side_near(self, at: (f32, f32), reach: f32) -> Option<&'static str> {
+        SIDES
+            .iter()
+            .filter_map(|side| {
+                let ((x, y), _) = self.side(side)?;
+                let distance = ((x - at.0).powi(2) + (y - at.1).powi(2)).sqrt();
+                (distance <= reach).then_some((*side, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(side, _)| side)
+    }
+
+    /// The side a finger at `at`, inside the card, is close to: within
+    /// `reach` of it, but no further in than a third of the card.
+    fn side_touched(self, at: (f32, f32), reach: f32) -> Option<&'static str> {
+        let (across, down) = (reach.min(self.w / 3.), reach.min(self.h / 3.));
+        [
+            ("top", at.1 - self.y, down),
+            ("right", self.x + self.w - at.0, across),
+            ("bottom", self.y + self.h - at.1, down),
+            ("left", at.0 - self.x, across),
+        ]
+        .into_iter()
+        .filter(|(_, distance, reach)| *distance <= *reach)
+        .min_by(|a, b| (a.1 / a.2).total_cmp(&(b.1 / b.2)))
+        .map(|(side, ..)| side)
     }
 
     /// Where a connector to `target` leaves this rectangle: the middle of the
@@ -168,9 +309,12 @@ struct Curve {
 }
 
 impl Curve {
-    fn between(from: Rect, to: Rect, color: Hsla) -> Self {
-        let (start, out) = from.anchor_towards(to.center());
-        let (end, into) = to.anchor_towards(from.center());
+    /// A connector between two cards, attached to the sides given, or
+    /// where a side is empty to the side facing the other end.
+    fn between(from: Rect, from_side: &str, to: Rect, to_side: &str, color: Hsla) -> Self {
+        let (fixed_start, fixed_end) = (from.side(from_side), to.side(to_side));
+        let (start, out) = fixed_start.unwrap_or_else(|| from.anchor_towards(fixed_end.map_or(to.center(), |end| end.0)));
+        let (end, into) = fixed_end.unwrap_or_else(|| to.anchor_towards(fixed_start.map_or(from.center(), |start| start.0)));
         Self::new(start, out, end, into, color)
     }
 
@@ -265,6 +409,62 @@ fn paint_line(points: &[Point<Pixels>], width: Pixels, color: Hsla, window: &mut
     }
 }
 
+/// Takes what the browser pastes while the board has the focus. It takes
+/// no typing, so a phone does not bring up its keyboard for it.
+#[cfg(target_family = "wasm")]
+struct BoardPaste(WeakEntity<PageView>);
+
+#[cfg(target_family = "wasm")]
+impl InputHandler for BoardPaste {
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, _: &str, _: &mut Window, _: &mut App) {}
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        _: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        let _ = self.0.update(cx, |this, cx| this.board_paste(item, window, cx));
+    }
+
+    fn bounds_for_range(&mut self, _: std::ops::Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        false
+    }
+}
+
 impl PageView {
     // ---- What is on the board ----
 
@@ -304,7 +504,7 @@ impl PageView {
         let (mut x, mut y) = (node.x as f32 * zoom + pan_x, node.y as f32 * zoom + pan_y);
         let mut w = node.w.max(MIN_W) as f32;
         match &self.board.drag {
-            Some(Drag::Node { id, dx, dy, .. }) if *id == node.id => {
+            Some(Drag::Move { dx, dy, .. }) if self.board.node_selected(&node.id) => {
                 x += dx;
                 y += dy;
             }
@@ -319,7 +519,6 @@ impl PageView {
         Rect { x, y, w: w * zoom, h: h * zoom }
     }
 
-    /// Pointer position relative to the surface's corner.
     /// The connector at a point on screen, the topmost when several are.
     /// With `line` false only its label (or dot) counts, which sits above
     /// the cards; its line runs beneath them.
@@ -334,7 +533,7 @@ impl PageView {
             .rev()
             .find(|edge| {
                 let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { return false };
-                let curve = Curve::between(from, to, Hsla::default());
+                let curve = Curve::between(from, &edge.from_side, to, &edge.to_side, Hsla::default());
                 let middle = curve.middle();
                 // Roughly the label's size, as it is drawn on the middle.
                 let half_width = (edge.label.chars().count().max(1) as f32 * 3.5 + 8.).min(80.) * zoom;
@@ -345,6 +544,62 @@ impl PageView {
             .map(|edge| edge.id.clone())
     }
 
+    /// The drawing at a point on screen, the topmost when several are.
+    fn stroke_at(&self, position: Point<Pixels>, reach: f32) -> Option<Id> {
+        let at = self.board_point(position);
+        let reach = (reach / self.board.zoom) as f64;
+        self.doc
+            .board()
+            .strokes
+            .into_iter()
+            .rev()
+            .find(|stroke| near_line(&stroke.points, at, reach + stroke.width / 2.))
+            .map(|stroke| stroke.id)
+    }
+
+    /// Everything on the board that touches `area` (surface coordinates):
+    /// cards, drawings, and connectors whose middle is inside it.
+    fn items_in(&self, area: Rect) -> Vec<Selected> {
+        let (board, cards) = self.board_cards();
+        let (zoom, (pan_x, pan_y)) = (self.board.zoom, self.board.pan);
+        let rect_of = |id: &str| cards.iter().find(|n| n.id == id).map(|n| self.node_rect(n));
+        let mut items: Vec<Selected> = cards
+            .iter()
+            .filter(|node| self.node_rect(node).intersects(area))
+            .map(|node| Selected::Node(node.id.clone()))
+            .collect();
+        items.extend(
+            board
+                .edges
+                .iter()
+                .filter(|edge| {
+                    let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { return false };
+                    area.contains(Curve::between(from, &edge.from_side, to, &edge.to_side, Hsla::default()).middle())
+                })
+                .map(|edge| Selected::Edge(edge.id.clone())),
+        );
+        items.extend(
+            board
+                .strokes
+                .iter()
+                .filter(|stroke| {
+                    let on_screen = |(x, y): (f64, f64)| (x as f32 * zoom + pan_x, y as f32 * zoom + pan_y);
+                    stroke.points.iter().any(|point| area.contains(on_screen(*point)))
+                        || stroke.points.windows(2).any(|pair| {
+                            // A long straight stretch can cross the area without a point in it.
+                            let (a, b) = (on_screen(pair[0]), on_screen(pair[1]));
+                            (1..8).any(|step| {
+                                let t = step as f32 / 8.;
+                                area.contains((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+                            })
+                        })
+                })
+                .map(|stroke| Selected::Stroke(stroke.id.clone())),
+        );
+        items
+    }
+
+    /// Pointer position relative to the surface's corner.
     fn surface_point(&self, position: Point<Pixels>) -> (f32, f32) {
         let origin = self.board.bounds.get().origin;
         (f(position.x - origin.x), f(position.y - origin.y))
@@ -369,13 +624,14 @@ impl PageView {
         if self.read_only() {
             return;
         }
-        // Each change to the board is undone on its own.
-        self.undo_checkpoint();
-        if let Err(error) = change(&self.doc) {
-            log::error!("whiteboard change failed: {error}");
-        }
+        // Each change to the board is undone on its own, and as a whole,
+        // however many cards, connectors and drawings it touches.
+        self.undo_as_one(|this| {
+            if let Err(error) = change(&this.doc) {
+                log::error!("whiteboard change failed: {error}");
+            }
+        });
         self.flush(cx);
-        self.undo_checkpoint();
         cx.notify();
     }
 
@@ -402,7 +658,7 @@ impl PageView {
             color: None,
         };
         self.board.tool = Tool::Select;
-        self.board.selected = Some(Selected::Node(node.id.clone()));
+        self.board.select(Some(Selected::Node(node.id.clone())));
         self.change_board(cx, |doc| doc.put_node(&node));
         node
     }
@@ -447,21 +703,105 @@ impl PageView {
         });
     }
 
+    /// Removes everything selected, in one step to undo. The page's own
+    /// note belongs to the page and cannot be removed from its board; it
+    /// stays selected.
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        match self.board.selected.take() {
-            // The page's own note belongs to the page; it cannot be removed from its board.
-            Some(Selected::Node(id)) => {
-                let (_, cards) = self.board_cards();
-                if cards.iter().any(|node| node.id == id && !self.is_body(node)) {
-                    self.board.heights.borrow_mut().remove(&id);
-                    self.change_board(cx, |doc| doc.remove_node(&id));
-                } else {
-                    self.board.selected = Some(Selected::Node(id));
-                }
+        let (board, cards) = self.board_cards();
+        let mut nodes = Vec::new();
+        let (mut edges, mut strokes, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+        for item in std::mem::take(&mut self.board.selected) {
+            match item {
+                Selected::Node(id) => match cards.iter().find(|node| node.id == id) {
+                    Some(node) if self.is_body(node) => kept.push(Selected::Node(id)),
+                    Some(_) => nodes.push(id),
+                    None => {}
+                },
+                Selected::Edge(id) if board.edges.iter().any(|edge| edge.id == id) => edges.push(id),
+                Selected::Stroke(id) if board.strokes.iter().any(|stroke| stroke.id == id) => strokes.push(id),
+                _ => {}
             }
-            Some(Selected::Edge(id)) => self.change_board(cx, |doc| doc.remove_edge(&id)),
-            None => {}
         }
+        self.board.selected = kept;
+        // A card takes its connectors with it.
+        edges.retain(|id| {
+            board.edges.iter().any(|edge| &edge.id == id && !nodes.contains(&edge.from) && !nodes.contains(&edge.to))
+        });
+        if nodes.is_empty() && edges.is_empty() && strokes.is_empty() {
+            cx.notify();
+            return;
+        }
+        for id in &nodes {
+            self.board.heights.borrow_mut().remove(id);
+        }
+        self.change_board(cx, |doc| {
+            nodes.iter().try_for_each(|id| doc.remove_node(id))?;
+            edges.iter().try_for_each(|id| doc.remove_edge(id))?;
+            strokes.iter().try_for_each(|id| doc.remove_stroke(id))
+        });
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let (board, cards) = self.board_cards();
+        self.board.selected = cards.into_iter().map(|node| Selected::Node(node.id)).collect();
+        self.board.selected.extend(board.edges.into_iter().map(|edge| Selected::Edge(edge.id)));
+        self.board.selected.extend(board.strokes.into_iter().map(|stroke| Selected::Stroke(stroke.id)));
+        cx.notify();
+    }
+
+    /// Moves the selected cards and drawings by `(dx, dy)` on screen.
+    fn move_selected(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if dx == 0. && dy == 0. {
+            return;
+        }
+        let (dx, dy) = (dx as f64 / self.board.zoom as f64, dy as f64 / self.board.zoom as f64);
+        let (board, cards) = self.board_cards();
+        let nodes: Vec<BoardNode> = cards
+            .into_iter()
+            .filter(|node| self.board.node_selected(&node.id))
+            .map(|mut node| {
+                node.x += dx;
+                node.y += dy;
+                node
+            })
+            .collect();
+        let strokes: Vec<Stroke> = board
+            .strokes
+            .into_iter()
+            .filter(|stroke| self.board.stroke_selected(&stroke.id))
+            .map(|mut stroke| {
+                stroke.points.iter_mut().for_each(|point| *point = (point.0 + dx, point.1 + dy));
+                stroke
+            })
+            .collect();
+        if nodes.is_empty() && strokes.is_empty() {
+            return;
+        }
+        self.change_board(cx, |doc| {
+            nodes.iter().try_for_each(|node| doc.put_node(node))?;
+            strokes.iter().try_for_each(|stroke| doc.put_stroke(stroke))
+        });
+    }
+
+    /// A press on something that can be selected. With Shift it is added
+    /// to the selection, or taken out of it; otherwise it becomes the
+    /// selection unless it is already part of it. Then dragging moves the
+    /// whole selection.
+    fn press_item(&mut self, item: Selected, position: Point<Pixels>, add: bool, cx: &mut Context<Self>) {
+        if add {
+            if let Some(ix) = self.board.selected.iter().position(|selected| *selected == item) {
+                self.board.selected.remove(ix);
+                cx.notify();
+                return;
+            }
+            self.board.selected.push(item);
+        } else if !self.board.is_selected(&item) {
+            self.board.select(Some(item));
+        }
+        if !self.read_only() {
+            self.board.drag = Some(Drag::Move { start: position, dx: 0., dy: 0. });
+        }
+        cx.notify();
     }
 
     // ---- Writing in a card ----
@@ -474,7 +814,7 @@ impl PageView {
         let text = if self.is_body(node) { self.doc.text() } else { node.text.clone() };
         let end = text.len();
         self.board.editing = Some(node.id.clone());
-        self.board.selected = Some(Selected::Node(node.id.clone()));
+        self.board.select(Some(Selected::Node(node.id.clone())));
         let _ = end;
         self.note_editor.update(cx, |editor, cx| {
             editor.set_markdown(&text, Caret::Keep, cx);
@@ -514,7 +854,7 @@ impl PageView {
             .any(|node| node.id == id && node.kind == NodeKind::Text && node.text.trim().is_empty());
         if empty_note {
             self.board.heights.borrow_mut().remove(&id);
-            self.board.selected = None;
+            self.board.selected.retain(|item| *item != Selected::Node(id.clone()));
             self.change_board(cx, |doc| doc.remove_node(&id));
         }
         cx.notify();
@@ -557,31 +897,47 @@ impl PageView {
         self.stop_note_edit(cx);
         self.board.tool = tool;
         if tool != Tool::Select {
-            self.board.selected = None;
+            self.board.selected.clear();
         }
         cx.notify();
     }
 
-    /// A press on the surface itself, not on a card.
-    fn surface_pressed(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A press on the surface itself, not on a card. `add` is whether Shift
+    /// (or the platform key) was held, which adds to the selection.
+    fn surface_pressed(&mut self, position: Point<Pixels>, add: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.board.tool == Tool::Note && !self.read_only() {
             self.add_note(position, window, cx);
             return;
         }
         self.stop_note_edit(cx);
+        let pan = Drag::Pan { start: position, pan: self.board.pan, middle: false };
         self.board.drag = Some(match self.board.tool {
+            _ if self.board.panning() => pan,
             Tool::Pen if !self.read_only() => Drag::Draw { points: vec![self.board_point(position)] },
             Tool::Eraser if !self.read_only() => {
                 self.erase_at(position, cx);
                 Drag::Erase
             }
+            Tool::Select if !self.read_only() => {
+                if let Some(id) = self.stroke_at(position, EDGE_REACH_MOUSE) {
+                    self.press_item(Selected::Stroke(id), position, add, cx);
+                    return;
+                }
+                if let Some(id) = self.edge_at(position, EDGE_REACH_MOUSE, true) {
+                    self.press_item(Selected::Edge(id), position, add, cx);
+                    // A connector moves with its cards, not on its own.
+                    self.board.drag = None;
+                    return;
+                }
+                // Dragging on the empty surface selects what the drawn
+                // rectangle touches.
+                let kept = if add { self.board.selected.clone() } else { Vec::new() };
+                self.board.selected = kept.clone();
+                Drag::Area { start: position, at: position, kept }
+            }
             _ => {
-                self.board.selected = if self.board.tool == Tool::Select && !self.read_only() {
-                    self.edge_at(position, EDGE_REACH_MOUSE, true).map(Selected::Edge)
-                } else {
-                    None
-                };
-                Drag::Pan { start: position, pan: self.board.pan, middle: false }
+                self.board.selected.clear();
+                pan
             }
         });
         cx.notify();
@@ -594,9 +950,21 @@ impl PageView {
             Some(Drag::Pan { start, pan, .. }) => {
                 self.board.pan = (pan.0 + f(position.x - start.x), pan.1 + f(position.y - start.y));
             }
-            Some(Drag::Node { start, dx, dy, .. }) => {
+            Some(Drag::Move { start, dx, dy }) => {
                 *dx = f(position.x - start.x);
                 *dy = f(position.y - start.y);
+            }
+            Some(Drag::Area { start, at, kept }) => {
+                *at = position;
+                let (start, kept) = (*start, kept.clone());
+                let area = Rect::spanning(self.surface_point(start), self.surface_point(position));
+                let mut selected = kept;
+                for item in self.items_in(area) {
+                    if !selected.contains(&item) {
+                        selected.push(item);
+                    }
+                }
+                self.board.selected = selected;
             }
             Some(Drag::Resize { start, dw, .. }) => *dw = f(position.x - start.x),
             Some(Drag::Connect { at, .. }) => *at = position,
@@ -616,6 +984,7 @@ impl PageView {
     }
 
     fn board_pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.board.pointer = Some(event.position);
         if self.board.drag.is_none() {
             return;
         }
@@ -632,19 +1001,23 @@ impl PageView {
         self.drag_to(event.position, cx);
     }
 
+    /// The card a connector being pulled out of `from` would join if let go
+    /// at `pointer` (surface coordinates), and the side of it, if the
+    /// pointer is on the middle of one. Its sides' dots stick out of it a
+    /// little, and count as on it.
+    fn connect_target(&self, from: &str, pointer: (f32, f32)) -> Option<(BoardNode, Rect, &'static str)> {
+        let (_, cards) = self.board_cards();
+        let target = cards.into_iter().rev().find(|n| n.id != from && self.node_rect(n).grown(10.).contains(pointer))?;
+        let rect = self.node_rect(&target);
+        let side = rect.side_near(pointer, SIDE_REACH).unwrap_or("");
+        Some((target, rect, side))
+    }
+
     fn board_pointer_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let zoom = self.board.zoom as f64;
         let (board, cards) = self.board_cards();
         match self.board.drag.take() {
-            Some(Drag::Node { id, dx, dy, .. }) => {
-                if (dx != 0. || dy != 0.)
-                    && let Some(mut node) = cards.into_iter().find(|n| n.id == id)
-                {
-                    node.x += dx as f64 / zoom;
-                    node.y += dy as f64 / zoom;
-                    self.change_board(cx, |doc| doc.put_node(&node));
-                }
-            }
+            Some(Drag::Move { dx, dy, .. }) => self.move_selected(dx, dy, cx),
             Some(Drag::Resize { id, dw, .. }) => {
                 if dw != 0.
                     && let Some(mut node) = cards.into_iter().find(|n| n.id == id)
@@ -653,21 +1026,21 @@ impl PageView {
                     self.change_board(cx, |doc| doc.put_node(&node));
                 }
             }
-            Some(Drag::Connect { from, .. }) => {
-                let pointer = self.surface_point(position);
-                let target = cards.iter().rev().find(|n| n.id != from && self.node_rect(n).contains(pointer));
+            Some(Drag::Connect { from, side, .. }) => {
+                let target = self.connect_target(&from, self.surface_point(position));
                 let duplicate = |to: &str| board.edges.iter().any(|e| e.from == from && e.to == to);
-                if let (Some(source), Some(target)) = (cards.iter().find(|n| n.id == from), target)
+                if let (Some(source), Some((target, _, to_side))) = (cards.iter().find(|n| n.id == from), target)
                     && !duplicate(&target.id)
                 {
                     let edge = BoardEdge {
                         id: self.doc.new_id(),
                         from: from.clone(),
                         to: target.id.clone(),
-                        label: String::new(),
-                        color: String::new(),
+                        from_side: side.to_owned(),
+                        to_side: to_side.to_owned(),
+                        ..Default::default()
                     };
-                    self.board.selected = Some(Selected::Edge(edge.id.clone()));
+                    self.board.select(Some(Selected::Edge(edge.id.clone())));
                     // The page's own note is only in the document once something refers to it.
                     let (source, target) = (source.clone(), target.clone());
                     self.change_board(cx, |doc| {
@@ -686,9 +1059,221 @@ impl PageView {
                 };
                 self.change_board(cx, |doc| doc.put_stroke(&stroke));
             }
-            Some(Drag::Pan { .. } | Drag::Erase) | None => {}
+            Some(Drag::Pan { .. } | Drag::Area { .. } | Drag::Erase) | None => {}
         }
         cx.notify();
+    }
+
+    // ---- Copy and paste ----
+
+    /// The selected cards and drawings, with the connectors between the
+    /// cards. The page's own note becomes a note with its title and text.
+    fn collect_selected(&self) -> Option<Copied> {
+        let (board, cards) = self.board_cards();
+        let heights = self.board.heights.borrow();
+        let nodes: Vec<BoardNode> = cards
+            .iter()
+            .filter(|node| self.board.node_selected(&node.id))
+            .map(|node| {
+                if !self.is_body(node) {
+                    return node.clone();
+                }
+                let body = self.doc.text();
+                let text = format!("# {}\n\n{}", self.page.title.trim(), body.trim()).trim().to_owned();
+                BoardNode { kind: NodeKind::Text, page_id: None, text, ..node.clone() }
+            })
+            .collect();
+        let copied = |id: &str| nodes.iter().any(|node| node.id == id);
+        let edges: Vec<BoardEdge> =
+            board.edges.iter().filter(|edge| copied(&edge.from) && copied(&edge.to)).cloned().collect();
+        let strokes: Vec<Stroke> =
+            board.strokes.iter().filter(|stroke| self.board.stroke_selected(&stroke.id)).cloned().collect();
+        if nodes.is_empty() && strokes.is_empty() {
+            return None;
+        }
+        // As text: the notes' markdown and links to the pages, for pasting
+        // into a page or into another program.
+        let mut parts: Vec<String> = nodes
+            .iter()
+            .filter_map(|node| match (&node.kind, &node.page_id) {
+                (NodeKind::Page, Some(page_id)) => {
+                    let title = self.titles.get(page_id).cloned().unwrap_or_else(|| "Page".to_owned());
+                    Some(format!("[{title}]({PAGE_SCHEME}{page_id})"))
+                }
+                _ => Some(node.text.trim().to_owned()).filter(|text| !text.is_empty()),
+            })
+            .collect();
+        if parts.is_empty() {
+            parts.push(if strokes.len() == 1 { "A drawing".to_owned() } else { format!("{} drawings", strokes.len()) });
+        }
+        let heights = nodes.iter().filter_map(|node| Some((node.id.clone(), *heights.get(&node.id)?))).collect();
+        Some(Copied { text: parts.join("\n\n"), nodes, edges, strokes, heights })
+    }
+
+    /// Puts the selection on the clipboard. Returns whether there was one.
+    fn copy_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(copied) = self.collect_selected() else { return false };
+        cx.write_to_clipboard(ClipboardItem::new_string(copied.text.clone()));
+        COPIED.with(|slot| *slot.borrow_mut() = Some(copied));
+        cx.notify();
+        true
+    }
+
+    fn cut_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.read_only() && self.copy_selected(cx) {
+            self.delete_selected(cx);
+        }
+    }
+
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(copied) = self.collect_selected() {
+            self.paste_copied(copied, Placement::By((DUPLICATE_OFFSET, DUPLICATE_OFFSET)), cx);
+        }
+    }
+
+    /// Where a paste goes: under the mouse if it is over the board, else in
+    /// the middle of what is visible.
+    fn paste_point(&self) -> (f64, f64) {
+        match self.board.pointer.filter(|pointer| self.board.bounds.get().contains(pointer)) {
+            Some(pointer) => self.board_point(pointer),
+            None => self.visible_center(),
+        }
+    }
+
+    /// Something was pasted on the board: what was copied from a board, or
+    /// else text, which becomes a note, or a picture, which is uploaded
+    /// into a note.
+    pub(crate) fn board_paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only() || self.board.editing.is_some() {
+            return;
+        }
+        let at = self.paste_point();
+        if let Some(text) = item.text() {
+            let copied = COPIED.with(|slot| slot.borrow().clone()).filter(|copied| copied.text.trim() == text.trim());
+            match copied {
+                Some(copied) => self.paste_copied(copied, Placement::At(at), cx),
+                None if !text.trim().is_empty() => self.paste_note(text.trim().to_owned(), at, cx),
+                None => {}
+            }
+        } else if let Some(image) = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        }) {
+            self.upload_image_onto_board(std::sync::Arc::new(image), at, window, cx);
+        }
+    }
+
+    /// Pastes what was last copied on any board, without the system
+    /// clipboard, which a browser lets be read only after asking.
+    fn paste_from_app(&mut self, cx: &mut Context<Self>) {
+        if let Some(copied) = COPIED.with(|slot| slot.borrow().clone()) {
+            self.paste_copied(copied, Placement::At(self.visible_center()), cx);
+        }
+    }
+
+    /// A new note holding `text`, centred across `at`.
+    pub(crate) fn paste_note(&mut self, text: String, at: (f64, f64), cx: &mut Context<Self>) {
+        let node = BoardNode {
+            id: self.doc.new_id(),
+            kind: NodeKind::Text,
+            page_id: None,
+            text,
+            x: at.0 - NOTE_W / 2.,
+            y: at.1 - 40.,
+            w: NOTE_W,
+            h: 0.,
+            color: None,
+        };
+        self.board.tool = Tool::Select;
+        self.board.select(Some(Selected::Node(node.id.clone())));
+        self.change_board(cx, |doc| doc.put_node(&node));
+    }
+
+    /// Adds copies of `copied` to this board, as one step to undo, and
+    /// selects them. A card for a page that already has one here, or for
+    /// this page, is not repeated: connectors join the card already here.
+    fn paste_copied(&mut self, copied: Copied, placement: Placement, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return;
+        }
+        let (board, cards) = self.board_cards();
+        let body = cards[0].clone();
+
+        // The extent of what was copied, to place it as a whole.
+        let (mut left, mut top, mut right, mut bottom) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for node in &copied.nodes {
+            let h = match node.kind {
+                NodeKind::Page => CARD_H,
+                _ => copied.heights.get(&node.id).copied().unwrap_or(UNMEASURED_H) as f64,
+            };
+            (left, top) = (left.min(node.x), top.min(node.y));
+            (right, bottom) = (right.max(node.x + node.w.max(MIN_W)), bottom.max(node.y + h));
+        }
+        for &(x, y) in copied.strokes.iter().flat_map(|stroke| &stroke.points) {
+            (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+        }
+        if left > right {
+            return;
+        }
+        let (dx, dy) = match placement {
+            Placement::At((x, y)) => (x - (left + right) / 2., y - (top + bottom) / 2.),
+            Placement::By(offset) => offset,
+        };
+
+        let mut ids: HashMap<Id, Id> = HashMap::new();
+        let mut nodes = Vec::new();
+        for node in &copied.nodes {
+            let here = match (&node.kind, &node.page_id) {
+                (NodeKind::Page, Some(page)) if *page == self.page.id => Some(body.id.clone()),
+                (NodeKind::Page, Some(page)) => {
+                    cards.iter().find(|card| card.page_id.as_ref() == Some(page)).map(|card| card.id.clone())
+                }
+                _ => None,
+            };
+            if let Some(here) = here {
+                ids.insert(node.id.clone(), here);
+                continue;
+            }
+            let id = self.doc.new_id();
+            if let Some(height) = copied.heights.get(&node.id) {
+                self.board.heights.borrow_mut().insert(id.clone(), *height);
+            }
+            ids.insert(node.id.clone(), id.clone());
+            nodes.push(BoardNode { id, x: node.x + dx, y: node.y + dy, ..node.clone() });
+        }
+        let mut edges: Vec<BoardEdge> = Vec::new();
+        for edge in &copied.edges {
+            let (Some(from), Some(to)) = (ids.get(&edge.from), ids.get(&edge.to)) else { continue };
+            let exists = |e: &BoardEdge| e.from == *from && e.to == *to;
+            if from == to || board.edges.iter().any(exists) || edges.iter().any(exists) {
+                continue;
+            }
+            edges.push(BoardEdge { id: self.doc.new_id(), from: from.clone(), to: to.clone(), ..edge.clone() });
+        }
+        let strokes: Vec<Stroke> = copied
+            .strokes
+            .iter()
+            .map(|stroke| Stroke {
+                id: self.doc.new_id(),
+                points: stroke.points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+                ..stroke.clone()
+            })
+            .collect();
+        // The page's own note is only in the document once something refers to it.
+        let body_joined = edges.iter().any(|edge| edge.from == body.id || edge.to == body.id);
+
+        self.board.tool = Tool::Select;
+        self.board.selected = nodes.iter().map(|node| Selected::Node(node.id.clone())).collect();
+        self.board.selected.extend(edges.iter().map(|edge| Selected::Edge(edge.id.clone())));
+        self.board.selected.extend(strokes.iter().map(|stroke| Selected::Stroke(stroke.id.clone())));
+        self.change_board(cx, |doc| {
+            if body_joined {
+                doc.put_node(&body)?;
+            }
+            nodes.iter().try_for_each(|node| doc.put_node(node))?;
+            edges.iter().try_for_each(|edge| doc.put_edge(edge))?;
+            strokes.iter().try_for_each(|stroke| doc.put_stroke(stroke))
+        });
     }
 
     /// Removes the lines the eraser is on.
@@ -709,9 +1294,10 @@ impl PageView {
     }
 
     /// A finger dragging on the surface. With the pen or the eraser it draws
-    /// or erases. Otherwise a drag that starts on a card moves it, or pulls a
-    /// connector out of the selected card's dot, and any other is left to the
-    /// platform, which turns it into panning. Returns whether the drag is taken.
+    /// or erases. Otherwise a drag that starts on a drawing or a card moves
+    /// it, with the rest of the selection, or pulls a connector out of the
+    /// side of the selected card it starts at; any other moves the surface.
+    /// Returns whether the drag is taken.
     fn board_touch_drag(&mut self, event: &TouchDragEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match event.phase {
             TouchPhase::Started => {
@@ -724,12 +1310,18 @@ impl PageView {
                 let (_, cards) = self.board_cards();
                 let hit = cards.iter().rev().find(|node| self.node_rect(node).contains(at)).cloned();
                 let drawing = matches!(self.board.tool, Tool::Pen | Tool::Eraser) && !self.read_only();
+                let selecting = self.board.tool == Tool::Select && !self.read_only() && self.board.editing.is_none();
+                // Drawings lie over the cards.
+                if selecting && let Some(id) = self.stroke_at(start, EDGE_REACH_TOUCH / 2.) {
+                    self.press_item(Selected::Stroke(id), start, false, cx);
+                    return true;
+                }
                 // A connector's label is above the cards: a tap on it selects
                 // the connector when the touch ends, as on the empty surface.
                 let on_label = self.board.tool == Tool::Select
                     && !self.read_only()
                     && self.edge_at(start, EDGE_REACH_TOUCH / 2., false).is_some();
-                if (hit.is_none() || on_label) && !drawing && self.board.tool != Tool::Note {
+                if (hit.is_none() || on_label || self.board.tool == Tool::Hand) && !drawing && self.board.tool != Tool::Note {
                     // The surface pans in every direction at once; the
                     // platform's own panning keeps to one axis.
                     self.board.drag = Some(Drag::Pan { start, pan: self.board.pan, middle: false });
@@ -739,7 +1331,7 @@ impl PageView {
                     return false;
                 }
                 if drawing {
-                    self.surface_pressed(start, window, cx);
+                    self.surface_pressed(start, false, window, cx);
                     return true;
                 }
                 if self.board.tool == Tool::Note {
@@ -750,15 +1342,14 @@ impl PageView {
                 }
                 let Some(node) = hit.as_ref() else { return false };
                 let rect = self.node_rect(node);
-                // The dot is small; a finger gets the card's whole right end.
-                let on_dot = self.board.selected == Some(Selected::Node(node.id.clone()))
-                    && at.0 >= rect.x + rect.w - TOUCH_DOT_REACH;
-                self.board.drag = Some(if on_dot {
-                    Drag::Connect { from: node.id.clone(), at: event.position }
+                let item = Selected::Node(node.id.clone());
+                // The dots are small; a finger gets the whole edge of the card.
+                let side = (self.board.only() == Some(&item)).then(|| rect.side_touched(at, TOUCH_DOT_REACH)).flatten();
+                if let Some(side) = side {
+                    self.board.drag = Some(Drag::Connect { from: node.id.clone(), side, at: event.position });
                 } else {
-                    Drag::Node { id: node.id.clone(), start, dx: 0., dy: 0. }
-                });
-                self.board.selected = Some(Selected::Node(node.id.clone()));
+                    self.press_item(item, start, false, cx);
+                }
             }
             TouchPhase::Moved => {
                 if self.board.drag.is_none() {
@@ -774,11 +1365,12 @@ impl PageView {
                     && (f(event.position.x - start.x).abs() + f(event.position.y - start.y).abs()) < 8.
                 {
                     let start = *start;
-                    self.board.selected = if self.board.tool == Tool::Select && !self.read_only() {
+                    let edge = if self.board.tool == Tool::Select && !self.read_only() {
                         self.edge_at(start, EDGE_REACH_TOUCH, true).map(Selected::Edge)
                     } else {
                         None
                     };
+                    self.board.select(edge);
                     self.stop_note_edit(cx);
                 }
                 self.board_pointer_released(event.position, cx);
@@ -800,14 +1392,43 @@ impl PageView {
             }
             return;
         }
+        let modifiers = &event.keystroke.modifiers;
+        let command = (modifiers.control || modifiers.platform) && !modifiers.alt && !modifiers.shift;
+        if command && key == "c" {
+            if self.copy_selected(cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.read_only() {
             return;
         }
-        let modifiers = &event.keystroke.modifiers;
+        if command && key == "v" {
+            // In a browser the key is left to it: it hands over what is on
+            // the clipboard in a paste event, which reaches `board_paste`.
+            if !cfg!(target_family = "wasm")
+                && let Some(item) = cx.read_from_clipboard()
+            {
+                self.board_paste(item, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "space" && !modifiers.modified() {
+            if !self.board.space {
+                self.board.space = true;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if (modifiers.control || modifiers.platform) && !modifiers.alt {
             match (key, modifiers.shift) {
                 ("z", false) => self.undo(false, window, cx),
                 ("z", true) | ("y", false) => self.undo(true, window, cx),
+                ("a", false) => self.select_all(cx),
+                ("x", false) => self.cut_selected(cx),
+                ("d", false) => self.duplicate_selected(cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -819,10 +1440,11 @@ impl PageView {
         match key {
             "delete" | "backspace" => self.delete_selected(cx),
             "escape" => {
-                self.board.selected = None;
+                self.board.selected.clear();
                 self.set_tool(Tool::Select, cx);
             }
             "v" => self.set_tool(Tool::Select, cx),
+            "h" => self.set_tool(Tool::Hand, cx),
             "p" => self.set_tool(Tool::Pen, cx),
             "e" => self.set_tool(Tool::Eraser, cx),
             "n" => self.set_tool(Tool::Note, cx),
@@ -854,7 +1476,7 @@ impl PageView {
 
     /// The bar of tools at the bottom, with the options of the current tool
     /// or the actions for the selection above it.
-    fn render_tools(&self, board: &Board, cards: &[BoardNode], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tools(&self, board: &Board, cards: &[BoardNode], compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tool = self.board.tool;
         let tool_button =
             |id: &'static str, icon: Lucide, tip: &'static str, this_tool: Tool, cx: &mut Context<Self>| {
@@ -867,7 +1489,11 @@ impl PageView {
             };
         let tools = self
             .bar(cx)
-            .child(tool_button("tool-select", Lucide::MousePointer2, "Select and move (V)", Tool::Select, cx))
+            .child(tool_button("tool-select", Lucide::MousePointer2, "Select and move (V); Shift adds", Tool::Select, cx))
+            // A finger moves the board anyway; small screens keep the room.
+            .when(!compact, |this| {
+                this.child(tool_button("tool-hand", Lucide::Hand, "Move the board (H, or hold Space)", Tool::Hand, cx))
+            })
             .child(tool_button("tool-note", Lucide::StickyNote, "Note: then click where it goes (N)", Tool::Note, cx))
             .child(
                 Button::new("tool-page")
@@ -914,7 +1540,20 @@ impl PageView {
                     .child(width("pen-thick", "Thick", true, cx)),
             )
         } else {
-            self.render_selection_actions(board, cards, cx)
+            self.render_selection_actions(board, cards, cx).or_else(|| {
+                // Without a keyboard, what was copied is pasted from here.
+                let copied = COPIED.with(|slot| slot.borrow().is_some());
+                (compact && copied && !self.read_only() && tool == Tool::Select).then(|| {
+                    self.bar(cx).child(
+                        Button::new("board-paste")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::ClipboardPaste)
+                            .label("Paste")
+                            .on_click(cx.listener(|this, _, _, cx| this.paste_from_app(cx))),
+                    )
+                })
+            })
         };
 
         v_flex()
@@ -928,16 +1567,91 @@ impl PageView {
             .when(!self.read_only(), |this| this.child(tools))
     }
 
-    /// What can be done with the selected card or connector.
+    /// A row of colour swatches; `chosen` is the colour in use, if one is.
+    fn swatches(
+        &self,
+        id: &'static str,
+        chosen: Option<&str>,
+        pick: impl Fn(&mut Self, &str, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        PEN_COLORS
+            .iter()
+            .enumerate()
+            .map(|(ix, color)| {
+                let pick = pick.clone();
+                div()
+                    .id((id, ix))
+                    .size_5()
+                    .mx_0p5()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if chosen == Some(*color) { cx.theme().primary } else { cx.theme().border })
+                    .bg(ink(color, cx))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| pick(this, color, cx)))
+            })
+            .collect()
+    }
+
+    /// The sides a connector is attached to, to choose from.
+    fn render_sides(&self, edge: &BoardEdge, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let choices = |end: &'static str, current: &str, cx: &mut Context<Self>| {
+            let options: [(&'static str, Option<Lucide>, &'static str); 5] = [
+                ("", None, "Facing the other card"),
+                ("top", Some(Lucide::ArrowUp), "Top"),
+                ("right", Some(Lucide::ArrowRight), "Right"),
+                ("bottom", Some(Lucide::ArrowDown), "Bottom"),
+                ("left", Some(Lucide::ArrowLeft), "Left"),
+            ];
+            let mut row = h_flex()
+                .gap_0p5()
+                .child(div().px_1().text_xs().text_color(muted).child(if end == "from" { "From" } else { "To" }));
+            for (ix, (side, icon, tip)) in options.into_iter().enumerate() {
+                let mut changed = edge.clone();
+                if end == "from" {
+                    changed.from_side = side.to_owned();
+                } else {
+                    changed.to_side = side.to_owned();
+                }
+                let button = Button::new((if end == "from" { "edge-from-side" } else { "edge-to-side" }, ix))
+                    .ghost()
+                    .xsmall()
+                    .selected(current == side)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let edge = changed.clone();
+                        this.change_board(cx, |doc| doc.put_edge(&edge));
+                    }));
+                row = row.child(match icon {
+                    Some(icon) => button.icon(icon),
+                    None => button.label("Auto"),
+                });
+            }
+            row
+        };
+        let from = choices("from", &edge.from_side, cx);
+        let to = choices("to", &edge.to_side, cx);
+        self.bar(cx).flex_wrap().justify_center().child(from).child(div().w(px(1.)).h_4().mx_1().bg(cx.theme().border)).child(to)
+    }
+
+    /// What can be done with what is selected.
     fn render_selection_actions(&self, board: &Board, cards: &[BoardNode], cx: &mut Context<Self>) -> Option<Div> {
         let read_only = self.read_only();
-        let node = match &self.board.selected {
+        let only = self.board.only();
+        let node = match only {
             Some(Selected::Node(id)) => cards.iter().find(|n| &n.id == id).cloned(),
             _ => None,
         };
-        let edge = match &self.board.selected {
+        let edge = match only {
             Some(Selected::Edge(id)) if !read_only => board.edges.iter().find(|e| &e.id == id).cloned(),
             _ => None,
+        };
+        let strokes: Vec<Stroke> = if read_only {
+            Vec::new()
+        } else {
+            board.strokes.iter().filter(|stroke| self.board.stroke_selected(&stroke.id)).cloned().collect()
         };
         let is_body = node.as_ref().is_some_and(|node| self.is_body(node));
         // A card of another page that still exists can be followed to it.
@@ -947,64 +1661,97 @@ impl PageView {
             .and_then(|node| node.page_id.clone())
             .filter(|page_id| self.titles.contains_key(page_id));
         let write = node.clone().filter(|node| !read_only && self.grows(node) && self.board.editing.is_none());
-        let can_delete = !read_only && (edge.is_some() || node.is_some() && !is_body);
-        if open.is_none() && write.is_none() && edge.is_none() && !can_delete {
+        let count = self.board.selected.len();
+        let can_delete = !read_only && count > 0 && !(is_body && count == 1);
+        // Anything selected can at least be copied.
+        if count == 0 {
             return None;
         }
-        Some(
-            self.bar(cx)
-                .when_some(open, |this, page_id| {
-                    this.child(
-                        Button::new("board-open-page")
-                            .ghost()
-                            .small()
-                            .label("Open page")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(PageEvent::Open(page_id.clone())))),
-                    )
-                })
-                .when_some(write, |this, node| {
-                    this.child(Button::new("board-write").ghost().small().label("Edit").on_click(cx.listener(
-                        move |this, _, window, cx| this.start_note_edit(&node, window, cx),
-                    )))
-                })
-                .when_some(edge, |mut this, edge| {
-                    for (ix, color) in PEN_COLORS.iter().enumerate() {
-                        let chosen = edge.color == *color;
-                        let mut recolored = edge.clone();
-                        recolored.color = (*color).to_owned();
-                        this = this.child(
-                            div()
-                                .id(("edge-color", ix))
-                                .size_5()
-                                .mx_0p5()
-                                .rounded_full()
-                                .border_2()
-                                .border_color(if chosen { cx.theme().primary } else { cx.theme().border })
-                                .bg(if color.is_empty() { cx.theme().muted_foreground } else { ink(color, cx) })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let edge = recolored.clone();
-                                    this.change_board(cx, |doc| doc.put_edge(&edge));
-                                })),
-                        );
+        // The drawings selected can be given another colour, all at once.
+        let stroke_colors = (!strokes.is_empty()).then(|| {
+            let first = strokes[0].color.clone();
+            let same = strokes.iter().all(|stroke| stroke.color == first);
+            let recolor = move |this: &mut Self, color: &str, cx: &mut Context<Self>| {
+                let changed: Vec<Stroke> =
+                    strokes.iter().cloned().map(|stroke| Stroke { color: color.to_owned(), ..stroke }).collect();
+                this.change_board(cx, |doc| changed.iter().try_for_each(|stroke| doc.put_stroke(stroke)));
+            };
+            self.swatches("stroke-color", same.then_some(first.as_str()), recolor, cx)
+        });
+        let sides = edge.as_ref().map(|edge| self.render_sides(edge, cx));
+        let actions = self
+            .bar(cx)
+            .when(count > 1, |this| {
+                this.child(div().px_2().text_sm().text_color(cx.theme().muted_foreground).child(format!("{count} selected")))
+            })
+            .when_some(open, |this, page_id| {
+                this.child(
+                    Button::new("board-open-page")
+                        .ghost()
+                        .small()
+                        .label("Open page")
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PageEvent::Open(page_id.clone())))),
+                )
+            })
+            .when_some(write, |this, node| {
+                this.child(Button::new("board-write").ghost().small().label("Edit").on_click(cx.listener(
+                    move |this, _, window, cx| this.start_note_edit(&node, window, cx),
+                )))
+            })
+            .when_some(stroke_colors, |this, swatches| this.children(swatches))
+            .when_some(edge, |this, edge| {
+                let recolor = {
+                    let edge = edge.clone();
+                    move |this: &mut Self, color: &str, cx: &mut Context<Self>| {
+                        let edge = BoardEdge { color: color.to_owned(), ..edge.clone() };
+                        this.change_board(cx, |doc| doc.put_edge(&edge));
                     }
-                    this.child(div().w(px(1.)).h_4().mx_1().bg(cx.theme().border)).child(
-                        Button::new("board-label").ghost().small().label("Label…").on_click(cx.listener(
-                            move |this, _, window, cx| this.prompt_label(edge.clone(), window, cx),
-                        )),
-                    )
-                })
-                .when(can_delete, |this| {
+                };
+                let swatches = self
+                    .swatches("edge-color", Some(edge.color.as_str()), recolor, cx)
+                    .into_iter()
+                    .enumerate()
+                    // The usual connector colour is the muted one, not the text colour.
+                    .map(|(ix, swatch)| if ix == 0 { swatch.bg(cx.theme().muted_foreground) } else { swatch });
+                this.children(swatches).child(div().w(px(1.)).h_4().mx_1().bg(cx.theme().border)).child(
+                    Button::new("board-label").ghost().small().label("Label…").on_click(cx.listener(
+                        move |this, _, window, cx| this.prompt_label(edge.clone(), window, cx),
+                    )),
+                )
+            })
+            .when(count > 0 && self.board.editing.is_none(), |this| {
+                this.child(
+                    Button::new("board-copy")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::Copy)
+                        .tooltip("Copy (Ctrl+C)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_selected(cx);
+                        })),
+                )
+                .when(!read_only, |this| {
                     this.child(
-                        Button::new("board-delete")
+                        Button::new("board-duplicate")
                             .ghost()
                             .small()
-                            .icon(IconName::Delete)
-                            .tooltip("Delete (Del)")
-                            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                            .icon(Lucide::CopyPlus)
+                            .tooltip("Duplicate (Ctrl+D)")
+                            .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected(cx))),
                     )
-                }),
-        )
+                })
+            })
+            .when(can_delete, |this| {
+                this.child(
+                    Button::new("board-delete")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Delete)
+                        .tooltip("Delete (Del)")
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                )
+            });
+        Some(v_flex().items_center().gap_2().children(sides).child(actions))
     }
 
     fn render_zoom(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1046,7 +1793,9 @@ impl PageView {
         let rect = self.node_rect(node);
         let zoom = self.board.zoom;
         let read_only = self.read_only();
-        let selected = self.board.selected == Some(Selected::Node(node.id.clone()));
+        let selected = self.board.node_selected(&node.id);
+        // Its width can be changed, and connectors pulled out of it, when it is all that is selected.
+        let alone = self.board.only() == Some(&Selected::Node(node.id.clone()));
         let editing = self.board.editing.as_deref() == Some(node.id.as_str());
         let (is_body, grows) = (self.is_body(node), self.grows(node));
         let muted = cx.theme().muted_foreground;
@@ -1113,10 +1862,54 @@ impl PageView {
         });
 
         let node_for_down = node.clone();
-        let (from, resized) = (node.id.clone(), node.id.clone());
-        // Per card, so that hovering one card reveals only its own connector dot.
+        let resized = node.id.clone();
+        // Per card, so that hovering one card reveals only its own connector dots.
         let hover_group = SharedString::from(format!("board-node-{}", node.id));
-        let handles = !read_only && matches!(self.board.tool, Tool::Select | Tool::Note) && !editing;
+        let handles = !read_only && matches!(self.board.tool, Tool::Select | Tool::Note) && !editing && !self.board.space;
+        // While a connector is pulled over this card, its dots show where it
+        // can hold on, the one it would take larger.
+        let target_side = match &self.board.drag {
+            Some(Drag::Connect { from, at, .. }) if *from != node.id => {
+                let pointer = self.surface_point(*at);
+                match self.connect_target(from, pointer) {
+                    Some((target, ..)) if target.id == node.id => Some(rect.side_near(pointer, SIDE_REACH)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let dots = SIDES.iter().map(|side| {
+            let ((x, y), _) = rect.side(side).unwrap_or_default();
+            let target = target_side.is_some();
+            let size = if target_side == Some(Some(*side)) { 20. } else { 14. };
+            let from = node.id.clone();
+            let side: &'static str = side;
+            div()
+                .id(SharedString::from(format!("dot-{}-{side}", node.id)))
+                .absolute()
+                .left(px(x - rect.x - size / 2.))
+                .top(px(y - rect.y - size / 2.))
+                .size(px(size))
+                .rounded_full()
+                .border_2()
+                .border_color(cx.theme().background)
+                .bg(cx.theme().primary)
+                .cursor_crosshair()
+                .when(!target, |this| {
+                    this.invisible()
+                        .group_hover(hover_group.clone(), |style| style.visible())
+                        .when(alone, |this| this.visible())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.board.drag = Some(Drag::Connect { from: from.clone(), side, at: event.position });
+                                cx.notify();
+                            }),
+                        )
+                })
+        });
+        let dots: Vec<_> = if handles || target_side.is_some() { dots.collect() } else { Vec::new() };
 
         div()
             .id(SharedString::from(format!("node-{}", node.id)))
@@ -1129,6 +1922,7 @@ impl PageView {
             .rounded(px(10. * zoom))
             .border_1()
             .border_color(if selected { cx.theme().primary } else { cx.theme().border })
+            .when(selected && !alone, |this| this.border_2())
             .bg(theme::card(cx))
             .shadow_sm()
             .when(!editing, |this| this.cursor_pointer())
@@ -1137,8 +1931,8 @@ impl PageView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    if matches!(this.board.tool, Tool::Pen | Tool::Eraser) {
-                        return; // the surface below draws or erases
+                    if matches!(this.board.tool, Tool::Pen | Tool::Eraser) || this.board.panning() {
+                        return; // the surface below draws, erases or moves
                     }
                     cx.stop_propagation();
                     this.board.tool = Tool::Select;
@@ -1148,22 +1942,29 @@ impl PageView {
                     }
                     this.stop_note_edit(cx);
                     window.focus(&this.board.focus, cx);
-                    this.board.selected = Some(Selected::Node(node.id.clone()));
-                    if event.click_count >= 2 {
+                    let add = event.modifiers.shift || event.modifiers.platform;
+                    // Drawings lie over the cards: one under the pointer is what is pressed.
+                    if !this.read_only()
+                        && let Some(id) = this.stroke_at(event.position, EDGE_REACH_MOUSE)
+                    {
+                        this.press_item(Selected::Stroke(id), event.position, add, cx);
+                        return;
+                    }
+                    if event.click_count >= 2 && !add {
+                        this.board.select(Some(Selected::Node(node.id.clone())));
                         if this.grows(node) {
                             this.start_note_edit(node, window, cx);
                         } else if let Some(page_id) = node.page_id.clone().filter(|id| this.titles.contains_key(id)) {
                             cx.emit(PageEvent::Open(page_id));
                         }
-                    } else if !this.read_only() {
-                        this.board.drag =
-                            Some(Drag::Node { id: node.id.clone(), start: event.position, dx: 0., dy: 0. });
+                    } else {
+                        this.press_item(Selected::Node(node.id.clone()), event.position, add, cx);
                     }
                     cx.notify();
                 }),
             )
             // The right edge of a selected note changes its width.
-            .when(handles && selected && grows, |this| {
+            .when(handles && alone && grows, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -1183,32 +1984,8 @@ impl PageView {
                         ),
                 )
             })
-            // The dot a connector is pulled out of.
-            .when(handles, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .right(px(-8.))
-                        .top(px(rect.h / 2. - 8.))
-                        .size(px(16.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(cx.theme().background)
-                        .bg(cx.theme().primary)
-                        .cursor_crosshair()
-                        .invisible()
-                        .group_hover(hover_group, |style| style.visible())
-                        .when(selected, |this| this.visible())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.board.drag = Some(Drag::Connect { from: from.clone(), at: event.position });
-                                cx.notify();
-                            }),
-                        ),
-                )
-            })
+            // The dots connectors are pulled out of, one on each side.
+            .children(dots)
     }
 
     fn render_note_editor(&self, _: &mut Context<Self>) -> AnyElement {
@@ -1228,14 +2005,14 @@ impl PageView {
         let mut chips = Vec::new();
         for edge in &board.edges {
             let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { continue };
-            let selected = self.board.selected == Some(Selected::Edge(edge.id.clone()));
+            let selected = self.board.is_selected(&Selected::Edge(edge.id.clone()));
             // A connector of its own colour keeps it when selected; its label shows the selection.
             let color = match edge.color.as_str() {
                 "" if selected => cx.theme().primary,
                 "" => cx.theme().muted_foreground,
                 own => ink(own, cx),
             };
-            let curve = Curve::between(from, to, color);
+            let curve = Curve::between(from, &edge.from_side, to, &edge.to_side, color);
             curves.push(curve);
 
             // A connector's label sits on its middle. Without one there is a
@@ -1272,7 +2049,7 @@ impl PageView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    if this.board.tool != Tool::Select {
+                                    if this.board.tool != Tool::Select || this.board.space {
                                         return;
                                     }
                                     cx.stop_propagation();
@@ -1281,8 +2058,11 @@ impl PageView {
                                     }
                                     this.stop_note_edit(cx);
                                     window.focus(&this.board.focus, cx);
-                                    this.board.selected = Some(Selected::Edge(edge_for_down.id.clone()));
-                                    if event.click_count >= 2 {
+                                    let add = event.modifiers.shift || event.modifiers.platform;
+                                    this.press_item(Selected::Edge(edge_for_down.id.clone()), event.position, add, cx);
+                                    // A connector moves with its cards, not on its own.
+                                    this.board.drag = None;
+                                    if event.click_count >= 2 && !add {
                                         this.prompt_label(edge_for_down.clone(), window, cx);
                                     }
                                     cx.notify();
@@ -1292,19 +2072,28 @@ impl PageView {
             );
             chips.push(chip);
         }
-        if let Some(Drag::Connect { from, at }) = &self.board.drag
+        if let Some(Drag::Connect { from, side, at }) = &self.board.drag
             && let Some(rect) = rect_of(from)
         {
             let pointer = self.surface_point(*at);
-            let (start, out) = rect.anchor_towards(pointer);
-            curves.push(Curve::new(start, out, pointer, (0., 0.), cx.theme().primary));
+            // Over a side of a card it would join, the end lies on that side already.
+            let (end, into) = match self.connect_target(from, pointer) {
+                Some((_, target, side)) => target.side(side).unwrap_or((pointer, (0., 0.))),
+                None => (pointer, (0., 0.)),
+            };
+            let (start, out) = rect.side(side).unwrap_or_else(|| rect.anchor_towards(end));
+            curves.push(Curve::new(start, out, end, into, cx.theme().primary));
         }
 
         let bounds_cell = self.board.bounds.clone();
         let view = cx.entity().downgrade();
+        #[cfg(target_family = "wasm")]
+        let (focus, paste_view) = (self.board.focus.clone(), view.clone());
         let connectors = canvas(
             move |bounds, _, _| bounds_cell.set(bounds),
-            move |bounds, _, window, _| {
+            move |bounds, _, window, _cx| {
+                #[cfg(target_family = "wasm")]
+                window.handle_input(&focus, BoardPaste(paste_view.clone()), _cx);
                 // A touch is offered here before it becomes a tap or a pan;
                 // taking it makes it a card drag or a pen stroke.
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
@@ -1344,32 +2133,70 @@ impl PageView {
 
         // Drawings lie over the cards, like pen on paper.
         let pan = self.board.pan;
-        let mut lines: Vec<(Vec<(f64, f64)>, f32, Hsla)> =
-            board.strokes.iter().map(|s| (s.points.clone(), s.width as f32, ink(&s.color, cx))).collect();
+        let moving = self.board.moving();
+        // Each line with its width, colour, whether it is selected, and how
+        // far it is being moved on screen.
+        type Line = (Vec<(f64, f64)>, f32, Hsla, bool, (f32, f32));
+        let mut lines: Vec<Line> = board
+            .strokes
+            .iter()
+            .map(|s| {
+                let selected = self.board.stroke_selected(&s.id);
+                (s.points.clone(), s.width as f32, ink(&s.color, cx), selected, if selected { moving } else { (0., 0.) })
+            })
+            .collect();
         if let Some(Drag::Draw { points }) = &self.board.drag {
             let color = ink(PEN_COLORS[self.board.color.min(PEN_COLORS.len() - 1)], cx);
-            lines.push((points.clone(), if self.board.thick { 6. } else { 2.5 }, color));
+            lines.push((points.clone(), if self.board.thick { 6. } else { 2.5 }, color, false, (0., 0.)));
         }
+        let halo = cx.theme().primary.opacity(0.35);
         let drawings = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let origin = bounds.origin;
-                for (points, width, color) in &lines {
+                for (points, width, color, selected, (dx, dy)) in &lines {
                     let on_screen: Vec<Point<Pixels>> = points
                         .iter()
                         .map(|(x, y)| {
-                            point(origin.x + px(*x as f32 * zoom + pan.0), origin.y + px(*y as f32 * zoom + pan.1))
+                            point(
+                                origin.x + px(*x as f32 * zoom + pan.0 + dx),
+                                origin.y + px(*y as f32 * zoom + pan.1 + dy),
+                            )
                         })
                         .collect();
-                    paint_line(&on_screen, px((width * zoom).max(1.)), *color, window);
+                    let width = (width * zoom).max(1.);
+                    // A selected line shows a glow around it.
+                    if *selected {
+                        paint_line(&on_screen, px(width + 8.), halo, window);
+                    }
+                    paint_line(&on_screen, px(width), *color, window);
                 }
             },
         )
         .absolute()
         .size_full();
 
+        // The rectangle being drawn to select what it touches.
+        let area = match &self.board.drag {
+            Some(Drag::Area { start, at, .. }) => {
+                let area = Rect::spanning(self.surface_point(*start), self.surface_point(*at));
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(area.x))
+                        .top(px(area.y))
+                        .w(px(area.w))
+                        .h(px(area.h))
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().primary.opacity(0.08)),
+                )
+            }
+            _ => None,
+        };
+
         let nodes: Vec<AnyElement> = cards.iter().map(|n| self.render_node(n, cx).into_any_element()).collect();
-        let tools = self.render_tools(&board, &cards, cx).into_any_element();
+        let tools = self.render_tools(&board, &cards, compact, cx).into_any_element();
         let zoom_bar = self.render_zoom(compact, cx).into_any_element();
 
         div()
@@ -1380,13 +2207,25 @@ impl PageView {
             .min_h_0()
             .overflow_hidden()
             .bg(theme::canvas(cx))
-            .when(self.board.tool != Tool::Select && !read_only, |this| this.cursor_crosshair())
+            .when(self.board.panning(), |this| {
+                if matches!(self.board.drag, Some(Drag::Pan { .. })) { this.cursor_grabbing() } else { this.cursor_grab() }
+            })
+            .when(!self.board.panning() && !matches!(self.board.tool, Tool::Select) && !read_only, |this| {
+                this.cursor_crosshair()
+            })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.board_key(event, window, cx)))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key == "space" && this.board.space {
+                    this.board.space = false;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.board.focus, cx);
-                    this.surface_pressed(event.position, window, cx);
+                    let add = event.modifiers.shift || event.modifiers.platform;
+                    this.surface_pressed(event.position, add, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.board_pointer_moved(event, cx)))
@@ -1428,6 +2267,7 @@ impl PageView {
             .children(nodes)
             .children(chips)
             .child(drawings)
+            .children(area)
             .when(!self.loaded, |this| {
                 this.child(
                     div()
@@ -1469,12 +2309,46 @@ mod tests {
     fn a_connector_arrives_square_to_its_card() {
         let from = Rect { x: 0., y: 0., w: 100., h: 50. };
         let to = Rect { x: 400., y: 100., w: 100., h: 50. };
-        let curve = Curve::between(from, to, Default::default());
+        let curve = Curve::between(from, "", to, "", Default::default());
         // The other card is mostly to the side: out of the right side, into the left.
         assert!(close(curve.from, (100., 25.)) && close(curve.to, (400., 125.)));
         assert!(close(curve.arrival(), (1., 0.)));
         let middle = curve.middle();
         assert!(middle.0 > 100. && middle.0 < 400. && middle.1 > 25. && middle.1 < 125.);
+    }
+
+    #[test]
+    fn a_connector_keeps_to_the_sides_chosen() {
+        let from = Rect { x: 0., y: 0., w: 100., h: 50. };
+        let to = Rect { x: 400., y: 100., w: 100., h: 50. };
+        // Out of the bottom and into the top, though the cards are side by side.
+        let curve = Curve::between(from, "bottom", to, "top", Default::default());
+        assert!(close(curve.from, (50., 50.)) && close(curve.to, (450., 100.)));
+        assert!(close(curve.arrival(), (0., 1.)));
+        // With only one side chosen, the other end faces that side's middle.
+        let curve = Curve::between(from, "", to, "bottom", Default::default());
+        assert!(close(curve.from, (100., 25.)) && close(curve.to, (450., 150.)));
+    }
+
+    #[test]
+    fn a_pulled_connector_finds_the_side_it_is_dropped_on() {
+        let card = Rect { x: 100., y: 100., w: 200., h: 80. };
+        assert_eq!(card.side_near((298., 142.), 22.), Some("right"));
+        assert_eq!(card.side_near((200., 105.), 22.), Some("top"));
+        // In the middle of the card: no side, so it faces the other card.
+        assert_eq!(card.side_near((200., 140.), 22.), None);
+        // A finger near an edge, but not further in than a third of the card.
+        assert_eq!(card.side_touched((290., 140.), 36.), Some("right"));
+        assert_eq!(card.side_touched((200., 175.), 36.), Some("bottom"));
+        assert_eq!(card.side_touched((200., 140.), 36.), None);
+    }
+
+    #[test]
+    fn a_selection_area_spans_its_corners() {
+        let area = Rect::spanning((300., 200.), (100., 50.));
+        assert_eq!(area, Rect { x: 100., y: 50., w: 200., h: 150. });
+        assert!(area.intersects(Rect { x: 280., y: 10., w: 100., h: 50. }));
+        assert!(!area.intersects(Rect { x: 310., y: 10., w: 100., h: 50. }));
     }
 
     #[test]

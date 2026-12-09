@@ -66,7 +66,7 @@ pub struct BoardNode {
     pub color: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct BoardEdge {
     pub id: Id,
     pub from: Id,
@@ -75,6 +75,13 @@ pub struct BoardEdge {
     /// `#rrggbb`, or empty for the usual connector colour.
     #[serde(default)]
     pub color: String,
+    /// The side of the `from` card the connector leaves: `top`, `right`,
+    /// `bottom` or `left`, or empty for the side facing the other card.
+    #[serde(default)]
+    pub from_side: String,
+    /// The side of the `to` card it arrives at, like `from_side`.
+    #[serde(default)]
+    pub to_side: String,
 }
 
 /// A freehand line drawn on a whiteboard.
@@ -139,6 +146,17 @@ impl History {
 
     pub fn redo(&mut self) -> bool {
         self.0.redo().unwrap_or(false)
+    }
+
+    /// Makes every edit until [`History::group_end`] one step, however many
+    /// commits it takes and however long.
+    pub fn group_start(&mut self) {
+        // It fails only when a group is already open, which then goes on.
+        let _ = self.0.group_start();
+    }
+
+    pub fn group_end(&mut self) {
+        self.0.group_end();
     }
 
     /// Ends the current step: the next edit starts a step of its own,
@@ -271,6 +289,8 @@ impl PageDoc {
                     to: string("to"),
                     label: string("label"),
                     color: string("color"),
+                    from_side: string("from_side"),
+                    to_side: string("to_side"),
                 });
             }
         }
@@ -333,6 +353,8 @@ impl PageDoc {
         set_str(&map, "to", &edge.to)?;
         set_str(&map, "label", &edge.label)?;
         set_str(&map, "color", &edge.color)?;
+        set_str(&map, "from_side", &edge.from_side)?;
+        set_str(&map, "to_side", &edge.to_side)?;
         self.doc.commit();
         Ok(())
     }
@@ -504,7 +526,7 @@ mod tests {
         let a = PageDoc::new();
         a.put_node(&node("n1", 10.0)).unwrap();
         a.put_node(&node("n2", 300.0)).unwrap();
-        a.put_edge(&BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "depends on".into(), color: String::new() })
+        a.put_edge(&BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "depends on".into(), ..Default::default() })
             .unwrap();
         let b = PageDoc::from_bytes(&a.snapshot()).unwrap();
         assert_eq!(a.board(), b.board());
@@ -571,6 +593,23 @@ mod tests {
         history.checkpoint();
         assert!(history.undo());
         assert_eq!(doc.text(), "hello world");
+    }
+
+    #[test]
+    fn a_group_of_edits_is_undone_at_once() {
+        let doc = PageDoc::new();
+        let mut history = doc.history();
+        doc.put_node(&node("n1", 10.0)).unwrap();
+        history.checkpoint();
+        history.group_start();
+        doc.put_node(&node("n2", 20.0)).unwrap();
+        doc.put_node(&node("n3", 30.0)).unwrap();
+        doc.remove_node("n1").unwrap();
+        history.group_end();
+        history.checkpoint();
+        assert!(history.undo());
+        let ids: Vec<Id> = doc.board().nodes.into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec!["n1".to_owned()]);
     }
 
     #[test]

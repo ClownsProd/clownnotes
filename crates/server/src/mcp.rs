@@ -201,6 +201,8 @@ fn tools() -> Vec<Value> {
                 "from": s("Node id or page id the connector starts at."),
                 "to": s("Node id or page id the connector ends at."),
                 "label": s("What the connection means, e.g. \"depends on\"."),
+                "from_side": s("Side of the `from` card it leaves: top, right, bottom or left. Leave out to face the other card."),
+                "to_side": s("Side of the `to` card it arrives at: top, right, bottom or left. Leave out to face the other card."),
             }),
             &["page_id", "from", "to"],
         ),
@@ -349,6 +351,13 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
             let board_page = ops::require_page(state, user, arg(args, "page_id")?)?;
             let (from, to) = (arg(args, "from")?, arg(args, "to")?);
             let label = opt(args, "label").unwrap_or("").to_owned();
+            let side = |key: &str| -> Result<String, AppError> {
+                match opt(args, key).unwrap_or("") {
+                    side @ ("" | "top" | "right" | "bottom" | "left") => Ok(side.to_owned()),
+                    _ => Err(AppError::bad(format!("`{key}` must be top, right, bottom or left"))),
+                }
+            };
+            let (from_side, to_side) = (side("from_side")?, side("to_side")?);
             // Resolve page ids up front; anything else must be a node id.
             let as_page = |reference: &str| same_org(state, user, &board_page, reference).ok().map(|p| p.id);
             let (from_page, to_page) = (as_page(from), as_page(to));
@@ -369,7 +378,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
                 let (Some(from_node), Some(to_node)) = (endpoint(from, &from_page)?, endpoint(to, &to_page)?) else {
                     return Ok(None);
                 };
-                let edge = BoardEdge { id: doc.new_id(), from: from_node, to: to_node, label, color: String::new() };
+                let edge = BoardEdge { id: doc.new_id(), from: from_node, to: to_node, label, from_side, to_side, ..Default::default() };
                 doc.put_edge(&edge)?;
                 Ok(Some(edge))
             })?;

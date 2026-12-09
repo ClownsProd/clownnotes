@@ -982,6 +982,7 @@ impl Render<'_> {
             match element.get("type").and_then(Value::as_str).unwrap_or("") {
                 "connector" => {
                     let (from, to) = (element.get("source"), element.get("target"));
+                    let (from_end, to_end) = (from, to);
                     let end_card = |end: Option<&Value>| -> Option<Id> {
                         let id = end?.get("id")?.as_str()?;
                         cards.get(id).map(|(card, _)| card.clone())
@@ -991,7 +992,8 @@ impl Render<'_> {
                             let label = plain(element.get("text"));
                             // AFFiNE's usual grey is this app's usual connector colour.
                             let color = ink(element.get("stroke")).filter(|c| c != "#929292").unwrap_or_default();
-                            board.edges.push(BoardEdge { id: id.clone(), from, to, label, color });
+                            let (from_side, to_side) = (attached_side(from_end), attached_side(to_end));
+                            board.edges.push(BoardEdge { id: id.clone(), from, to, label, color, from_side, to_side });
                         }
                         continue;
                     }
@@ -1025,8 +1027,7 @@ impl Render<'_> {
                                 id: edge,
                                 from: from.clone(),
                                 to: to.clone(),
-                                label: String::new(),
-                                color: String::new(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -1250,6 +1251,23 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The side of its card an AFFiNE connector end is attached to, from where
+/// on the card it holds on (`position`, as fractions of the card's size).
+/// Empty when it is not on a side's middle, so that it faces the other card.
+fn attached_side(end: Option<&Value>) -> String {
+    let at = end.and_then(|end| end.get("position")).and_then(Value::as_array);
+    let Some((x, y)) = at.and_then(|p| Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?))) else { return String::new() };
+    let middle = |v: f64| (v - 0.5).abs() < 0.05;
+    match () {
+        _ if x <= 0.01 && middle(y) => "left",
+        _ if x >= 0.99 && middle(y) => "right",
+        _ if y <= 0.01 && middle(x) => "top",
+        _ if y >= 0.99 && middle(x) => "bottom",
+        _ => "",
+    }
+    .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1403,6 +1421,9 @@ mod tests {
             (edge.from.as_str(), edge.to.as_str(), edge.label.as_str(), edge.color.as_str()),
             ("side", BODY_NODE, "leads to", "#e5484d")
         );
+        // It holds on to the middle of the shape's right side; its other end
+        // has no place given, so it faces the shape.
+        assert_eq!((edge.from_side.as_str(), edge.to_side.as_str()), ("right", ""));
         // The loose connector is a line from the shape's bottom to its end.
         let line = board.strokes.iter().find(|s| s.id == "c2").unwrap();
         assert_eq!((line.points.clone(), line.color.as_str()), (vec![(1000., 44.), (1000., 600.)], "#0090ff"));

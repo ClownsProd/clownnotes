@@ -348,7 +348,7 @@ mod tests {
                 h: 10.0,
                 color: None,
             })?;
-            doc.put_edge(&BoardEdge { id: "e1".into(), from: "n2".into(), to: "n1".into(), label: "about".into(), color: String::new() })
+            doc.put_edge(&BoardEdge { id: "e1".into(), from: "n2".into(), to: "n1".into(), label: "about".into(), ..Default::default() })
         })
         .unwrap();
         let pushed = updates.try_recv().unwrap();
