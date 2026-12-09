@@ -1,0 +1,171 @@
+# ClownNotes
+
+A self-hosted notes workspace for a team: pages in a real parent/child tree,
+wiki-style links with backlinks, a whiteboard on every page, and an MCP
+endpoint so agents can read the same relations people see.
+
+One Rust codebase builds the server, a desktop app and the browser app. The
+interface is drawn with [GPUI](https://www.gpui.rs) (through `gpui-kit`), so
+desktop and browser run the same code.
+
+## What it does
+
+- **Organizations.** Only the application administrator creates them and
+  decides who is a member. People see the organizations they belong to;
+  administrators see all of them.
+- **Pages.** Every page has a place in a tree (drag to move or reorder), a
+  note written in markdown, and a whiteboard. The note is shown formatted;
+  click a block (a paragraph, a list, a code block) to edit its markdown in
+  place, and it is formatted again as soon as you leave it. Enter starts the
+  next block or the next list item, Shift+Enter breaks a line, and the arrow
+  keys move between blocks. **⋯ → Edit as markdown source** opens the whole
+  note as one text. Deleting moves a page and its sub-pages to the trash, from
+  which they can be restored.
+- **Links.** `[[Page title]]`, `[[Page title|shown text]]` and
+  `[text](page:ID)` link pages. Renaming a page updates the links to it. Each
+  page lists its sub-pages, the pages it links to and the pages linking to it.
+- **Whiteboard.** The page's own note lies on its whiteboard as the first
+  card; editing it there edits the page. Around it go further notes (markdown
+  too), cards for other pages, labelled connectors, and freehand drawing with
+  a pen and an eraser. A connector between two pages is a relation between
+  those pages, shown in both pages' relation lists and returned to agents.
+- **Live editing.** Notes and whiteboards are CRDT documents
+  ([Loro](https://loro.dev)); edits from several people and agents merge
+  without locking, and the page header shows who else has the page open.
+- **Public links.** **Share** gives a page a read-only link that also covers
+  its sub-pages, for people without an account. The link stops working when
+  sharing is switched off or the page is deleted.
+- **Addresses.** In the browser the address follows what is open
+  (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
+  on the same page, Back and Forward work, and a copied address opens that
+  page for anyone who may see it. The desktop app reopens the last page.
+- **Agents (MCP).** `POST /mcp` speaks the Model Context Protocol over HTTP.
+  An agent acts as the person whose API token it presents.
+- **Light and dark.** The look follows the system; the menu at the top of the
+  sidebar has a fixed choice.
+
+There is no billing, no telemetry and no call to any outside service: fonts
+and icons are served by your own server.
+
+The browser app also works on a phone (page list and page take turns on a
+narrow screen; the whiteboard takes touch drags and pinch).
+
+Not built yet: native mobile apps (Android is next; iOS is not planned for
+now), editing that hides the markdown markers while you type inside a block,
+moving or resizing drawings (they can be erased), attachments and images.
+Public links show the page as it was when opened; they do not follow live
+edits until reloaded.
+
+## Run the server
+
+### With Docker
+
+```sh
+docker build -t clownnotes .
+docker run -d --name clownnotes -p 8787:8787 -v clownnotes-data:/data \
+  -e CLOWN_ADMIN_USER=admin -e CLOWN_ADMIN_PASSWORD='choose-a-password' \
+  clownnotes
+```
+
+Open `http://localhost:8787` and sign in. The first build compiles the whole
+interface toolkit to WebAssembly and takes a while.
+
+### From source
+
+You need Rust (stable, picked up from `rust-toolchain.toml`), Python 3, gzip
+and the `wasm-bindgen` CLI in the version pinned in `Cargo.lock`:
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+./scripts/build-web.sh --dist        # browser app into web/pkg
+cargo build --release -p clown-server
+CLOWN_ADMIN_PASSWORD='choose-a-password' ./target/release/clown-server
+```
+
+### Settings
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CLOWN_BIND` | `0.0.0.0:8787` | Address to listen on. |
+| `CLOWN_DATA_DIR` | `./data` | Where `clownnotes.db` (SQLite) lives. Back up this directory. |
+| `CLOWN_WEB_DIR` | `./web` | The built browser app to serve. |
+| `CLOWN_ADMIN_USER` | `admin` | Name of the first administrator. |
+| `CLOWN_ADMIN_PASSWORD` | generated | Its password. Used only when the database has no administrator yet; if unset, a password is generated and printed once in the log. |
+
+The server speaks plain HTTP. Put it behind a reverse proxy that terminates
+TLS (and forwards WebSocket upgrades for `/api/ws`) before exposing it beyond
+a trusted network.
+
+### First steps
+
+1. Sign in as the administrator.
+2. Open the menu at the top of the sidebar → **Administration**.
+3. Add people, create an organization, and add its members.
+
+### The browser app on another host
+
+The server serves the browser app itself, which is all most installations
+need. The contents of `web/` can also be hosted anywhere else as static
+files: opened from a host that is not a ClownNotes server, the app asks for
+the server address when signing in, and public links made there carry it
+(`#/share/<token>?server=<address>`). The server accepts requests from any
+origin; access is by token, not by cookie.
+
+## Desktop app
+
+```sh
+cargo run --release -p clown-app --bin clownnotes
+```
+
+On first start it asks for the server address. On Debian or Ubuntu the build
+needs these packages:
+
+```sh
+sudo apt install -y pkg-config clang libasound2-dev libfontconfig-dev \
+  libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev \
+  libssl-dev libzstd-dev libvulkan1 mesa-vulkan-drivers
+```
+
+The session is kept in `settings.json` in the `clownnotes` folder of your
+configuration directory (`~/.config/clownnotes` on Linux).
+
+## Agents over MCP
+
+1. In the app, open the sidebar menu → **API tokens for agents** and create a
+   token. It is shown once.
+2. Point the agent at `https://your-server/mcp` with the token as a Bearer
+   credential. For Claude Code:
+
+   ```sh
+   claude mcp add --transport http clownnotes https://your-server/mcp \
+     --header "Authorization: Bearer cnp_..."
+   ```
+
+The agent can do what the token's owner can do.
+
+| Tool | Purpose |
+| --- | --- |
+| `list_orgs` | Organizations the token's owner can access. |
+| `get_page_tree` | All pages of an organization with their parents. |
+| `get_page` | A page's body and relations. |
+| `search_pages` | Search titles and bodies. |
+| `get_page_relations` | Ancestors, sub-pages, outgoing and incoming links of a page. |
+| `get_whiteboard` | A page's whiteboard: cards, connectors, and the relations they express, such as `Spec -[implements]-> Roadmap`. |
+| `get_org_graph` | Every page and every relation (parent, link, whiteboard) of an organization. |
+| `create_page`, `update_page`, `move_page`, `delete_page` | Edit pages and the tree. |
+| `whiteboard_add_card`, `whiteboard_connect`, `whiteboard_remove` | Edit a whiteboard. |
+
+## Layout of the code
+
+| Path | Contents |
+| --- | --- |
+| `crates/core` | Shared types, link parsing, tree ordering, the page document (text and whiteboard) and the sync messages. |
+| `crates/server` | HTTP API, WebSocket sync, MCP endpoint, SQLite store. |
+| `crates/app` | The GPUI client; builds as a desktop binary and as WebAssembly. |
+| `web` | The page that hosts the browser app. |
+| `scripts/build-web.sh` | Builds the browser app. |
+| `scripts/smoke.py` | End-to-end check of a running server: `smoke.py URL ADMIN_USER ADMIN_PASSWORD`. |
+
+```sh
+cargo test -p clown-core -p clown-server -p clown-app
+```

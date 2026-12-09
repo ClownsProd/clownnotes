@@ -1,0 +1,124 @@
+//! ClownNotes client: one GPUI application for desktop and the browser.
+
+mod admin;
+mod app;
+mod board;
+mod login;
+mod net;
+mod page;
+mod blocks;
+mod share;
+mod shared;
+mod theme;
+mod trash;
+mod ui;
+mod workspace;
+
+use std::borrow::Cow;
+
+use gpui_kit::*;
+
+fn launch(cx: &mut App) {
+    gpui_kit::init(cx);
+    // The browser has no system fonts, so the same faces are bundled for
+    // every platform and the app looks identical everywhere.
+    cx.text_system()
+        .add_fonts(vec![
+            // One file per weight: the text system picks the nearest face and
+            // cannot vary the weight of a variable font.
+            Cow::Borrowed(include_bytes!("../fonts/Inter-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/Inter-Italic.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/Inter-Medium.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/Inter-SemiBold.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/Inter-Bold.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/JetBrainsMono-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Regular.ttf").as_slice()),
+        ])
+        .expect("bundled fonts load");
+    // In a browser, Ctrl+V has to stay with the browser: it then hands the
+    // clipboard over in its own paste event, which needs no permission.
+    // Handling the key ourselves means asking for the clipboard, and the
+    // browser answers that with a prompt.
+    #[cfg(target_family = "wasm")]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-v", NoAction, Some("Input")),
+        KeyBinding::new("cmd-v", NoAction, Some("Input")),
+    ]);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions { title: Some("ClownNotes".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        theme::apply(window, cx);
+        cx.new(|cx| app::ClownApp::new(window, cx))
+    })
+    .detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+// The desktop build embeds only the kit's most common icons; these are the
+// others the app uses. The browser build fetches any icon by name.
+#[cfg(not(target_family = "wasm"))]
+gpui_kit::assets::icon_assets!(ExtraIcons, [Eraser, Link, MousePointer2, Pencil, StickyNote, Workflow]);
+
+#[cfg(not(target_family = "wasm"))]
+struct AppAssets;
+
+#[cfg(not(target_family = "wasm"))]
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn run_native() {
+    gpui_kit::application().with_assets(AppAssets).run(launch);
+}
+
+#[cfg(target_family = "wasm")]
+mod web_entry {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use wasm_bindgen::prelude::*;
+
+    thread_local! {
+        static APPLICATION: RefCell<Option<ApplicationHandle>> = const { RefCell::new(None) };
+    }
+
+    /// Starts the app. `origin` is the page's origin; icons are fetched from
+    /// `{origin}/assets/icons/`.
+    #[wasm_bindgen]
+    pub fn run(origin: String) -> Result<(), JsValue> {
+        use gpui_kit::web::{CanvasFontFallback, WebBackendPreference, WebPlatform};
+
+        console_error_panic_hook::set_once();
+        let _ = console_log::init_with_level(log::Level::Info);
+        gpui_kit::platform::web_init();
+
+        let platform = Rc::new(WebPlatform::new_with_backend_and_font_fallback(
+            false,
+            WebBackendPreference::Auto,
+            CanvasFontFallback::EmojiAndCjk,
+        ));
+        let http_client = Arc::new(platform.fetch_http_client());
+        let app = Application::with_platform(platform)
+            .with_http_client(http_client)
+            .with_assets(gpui_kit::assets::Assets::new(origin));
+        APPLICATION.with(|slot| *slot.borrow_mut() = Some(app.run_embedded(launch)));
+        Ok(())
+    }
+}

@@ -1,0 +1,9 @@
+.git
+target
+data
+web/pkg
+web/assets
+*.db
+*.db-shm
+*.db-wal
+.env

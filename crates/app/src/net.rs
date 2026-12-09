@@ -1,0 +1,686 @@
+//! Talking to the server: HTTP requests, the sync socket and small settings.
+//!
+//! The two targets differ only in this file. Desktop uses blocking clients on
+//! background threads; the browser uses `fetch`, `WebSocket` and
+//! `localStorage`. Everything above works with the same async API.
+
+use clown_core::{ApiError, Id};
+use clown_core::proto::{ClientMsg, ServerMsg};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use gpui_kit::BackgroundExecutor;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NetError {
+    /// The session is missing or no longer valid; sign in again.
+    Unauthorized,
+    /// Anything else, with a message that can be shown as is.
+    Message(String),
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NetError::Unauthorized => f.write_str("Your session has ended. Sign in again."),
+            NetError::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+pub type NetResult<T> = Result<T, NetError>;
+
+/// A server address plus the session token, cheap to clone into tasks.
+#[derive(Clone)]
+pub struct Api {
+    base: String,
+    token: Option<String>,
+    executor: BackgroundExecutor,
+}
+
+impl Api {
+    pub fn new(base: &str, token: Option<String>, executor: BackgroundExecutor) -> Self {
+        Self { base: base.trim().trim_end_matches('/').to_owned(), token, executor }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub fn with_token(&self, token: Option<String>) -> Self {
+        Self { token, ..self.clone() }
+    }
+
+    /// `ws://` or `wss://` address of the sync endpoint, including the token.
+    pub fn socket_url(&self) -> String {
+        let base = if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            format!("ws://{}", self.base)
+        };
+        format!("{base}/api/ws?token={}", self.token.as_deref().unwrap_or(""))
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> NetResult<T> {
+        self.call("GET", path, None::<&()>).await
+    }
+
+    pub async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> NetResult<T> {
+        self.call("POST", path, Some(body)).await
+    }
+
+    pub async fn patch<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> NetResult<T> {
+        self.call("PATCH", path, Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> NetResult<()> {
+        self.call("DELETE", path, None::<&()>).await
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> NetResult<T> {
+        let url = format!("{}{path}", self.base);
+        let body = match body {
+            Some(body) => Some(serde_json::to_string(body).map_err(|e| NetError::Message(e.to_string()))?),
+            None => None,
+        };
+        let (status, text) = platform::request(&self.executor, method, url, self.token.clone(), body)
+            .await
+            .map_err(|e| NetError::Message(format!("Could not reach the server: {e}")))?;
+        if status == 401 {
+            return Err(NetError::Unauthorized);
+        }
+        if !(200..300).contains(&status) {
+            let message = serde_json::from_str::<ApiError>(&text)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| format!("The server answered with status {status}."));
+            return Err(NetError::Message(capitalize(&message)));
+        }
+        // Endpoints without a result answer with an empty body.
+        let text = if text.trim().is_empty() { "null" } else { text.as_str() };
+        serde_json::from_str(text).map_err(|e| NetError::Message(format!("Unexpected answer from the server: {e}")))
+    }
+}
+
+fn capitalize(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out: String = first.to_uppercase().collect();
+            out.push_str(chars.as_str());
+            if !out.ends_with(['.', '!', '?']) {
+                out.push('.');
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+// ---- Sync socket ----
+
+#[derive(Debug)]
+pub enum SocketEvent {
+    Opened,
+    Message(ServerMsg),
+    /// The connection ended; no further events follow.
+    Closed,
+}
+
+/// The sending half of a sync connection. Dropping it closes the connection.
+pub struct Socket {
+    outgoing: platform::Outgoing,
+}
+
+impl Socket {
+    /// Queues a message; returns false when the connection is gone.
+    pub fn send(&self, msg: &ClientMsg) -> bool {
+        match serde_json::to_string(msg) {
+            Ok(json) => platform::send(&self.outgoing, json),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Opens a sync connection. Events arrive on the returned receiver, ending
+/// with [`SocketEvent::Closed`].
+pub fn connect(url: String) -> (Socket, UnboundedReceiver<SocketEvent>) {
+    let (events, receiver) = unbounded();
+    let outgoing = platform::connect(url, events);
+    (Socket { outgoing }, receiver)
+}
+
+fn deliver(events: &UnboundedSender<SocketEvent>, text: &str) {
+    if let Ok(msg) = serde_json::from_str::<ServerMsg>(text) {
+        let _ = events.unbounded_send(SocketEvent::Message(msg));
+    }
+}
+
+// ---- Settings ----
+
+/// A small value remembered between runs (server address, session token).
+pub fn load_setting(key: &str) -> Option<String> {
+    platform::load_setting(key).filter(|v| !v.is_empty())
+}
+
+pub fn save_setting(key: &str, value: Option<&str>) {
+    platform::save_setting(key, value);
+}
+
+/// The server address to offer before the user has chosen one.
+pub fn default_server() -> String {
+    platform::default_server()
+}
+
+/// What the client shows, as written after the `#` of a browser address:
+/// `#/page/<id>`, `#/page/<id>/board`, `#/admin`,
+/// `#/share/<token>[/<page id>[/board]][?server=<address>]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Route {
+    /// Nothing in particular: the page list.
+    #[default]
+    Home,
+    Page {
+        id: Id,
+        board: bool,
+    },
+    Admin,
+    /// A public link, opened without an account.
+    Share {
+        token: String,
+        page: Option<Id>,
+        board: bool,
+        /// The server to ask, for a client hosted apart from it.
+        server: Option<String>,
+    },
+}
+
+impl Route {
+    pub fn parse(fragment: &str) -> Route {
+        let fragment = fragment.trim_start_matches('#');
+        let (path, query) = fragment.split_once('?').unwrap_or((fragment, ""));
+        let server = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("server="))
+            .filter(|value| !value.is_empty())
+            .map(crate::page::percent_decode);
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        match (parts.next(), parts.next()) {
+            (Some("page"), Some(id)) => Route::Page { id: id.to_owned(), board: parts.next() == Some("board") },
+            (Some("admin"), _) => Route::Admin,
+            (Some("share"), Some(token)) => {
+                let page = parts.next().filter(|part| *part != "board").map(str::to_owned);
+                let board = path.ends_with("/board");
+                Route::Share { token: token.to_owned(), page, board, server }
+            }
+            _ => Route::Home,
+        }
+    }
+
+    /// The fragment for this route, with its `#`; empty for [`Route::Home`].
+    pub fn fragment(&self) -> String {
+        match self {
+            Route::Home => String::new(),
+            Route::Page { id, board } => format!("#/page/{id}{}", if *board { "/board" } else { "" }),
+            Route::Admin => "#/admin".to_owned(),
+            Route::Share { token, page, board, server } => {
+                let mut out = format!("#/share/{token}");
+                if let Some(page) = page {
+                    out.push('/');
+                    out.push_str(page);
+                }
+                if *board {
+                    out.push_str("/board");
+                }
+                if let Some(server) = server {
+                    out.push_str("?server=");
+                    out.push_str(&crate::page::percent_encode(server));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Where the client was started. In the browser this comes from its address;
+/// the desktop app remembers the route it was last on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Launch {
+    /// The origin a browser client was loaded from.
+    pub origin: Option<String>,
+    /// A browser client's own address without its fragment.
+    pub client: Option<String>,
+    pub route: Route,
+}
+
+#[cfg(not(target_family = "wasm"))]
+const SETTING_ROUTE: &str = "route";
+
+pub fn launch() -> Launch {
+    platform::launch()
+}
+
+/// Records what is shown, so that reloading (or restarting the desktop app)
+/// comes back to it. `push` adds a step that Back returns from; otherwise
+/// the current step is rewritten.
+pub fn set_route(route: &Route, push: bool) {
+    platform::set_route(route, push);
+}
+
+/// Routes the user goes to with Back, Forward or by editing the address.
+pub fn route_changes() -> UnboundedReceiver<Route> {
+    platform::route_changes()
+}
+
+/// Loads the client afresh at its current address.
+pub fn reload() {
+    platform::reload();
+}
+
+/// The address that opens a public link in the browser client.
+///
+/// `client` is where the browser client is served from, when that is known;
+/// otherwise the server is taken to serve its own copy, which it normally does.
+pub fn share_link(client: Option<&str>, server: &str, token: &str) -> String {
+    let server = server.trim_end_matches('/');
+    let route = |server: Option<String>| Route::Share { token: token.to_owned(), page: None, board: false, server };
+    match client {
+        // A client hosted elsewhere has to be told which server to ask.
+        Some(client) if !client.starts_with(server) => format!("{client}{}", route(Some(server.to_owned())).fragment()),
+        Some(client) => format!("{client}{}", route(None).fragment()),
+        None => format!("{server}/{}", route(None).fragment()),
+    }
+}
+
+/// The address of a page for someone who can sign in, when the client has one.
+pub fn page_link(client: Option<&str>, server: &str, page: &str) -> String {
+    let route = Route::Page { id: page.to_owned(), board: false }.fragment();
+    match client {
+        Some(client) => format!("{client}{route}"),
+        None => format!("{}/{route}", server.trim_end_matches('/')),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Route, share_link};
+
+    #[test]
+    fn routes_round_trip() {
+        let routes = [
+            Route::Home,
+            Route::Admin,
+            Route::Page { id: "abc123".into(), board: false },
+            Route::Page { id: "abc123".into(), board: true },
+            Route::Share { token: "cnl_1".into(), page: None, board: false, server: None },
+            Route::Share { token: "cnl_1".into(), page: Some("p9".into()), board: true, server: None },
+            Route::Share {
+                token: "cnl_1".into(),
+                page: None,
+                board: true,
+                server: Some("https://api.example.com:8443".into()),
+            },
+        ];
+        for route in routes {
+            assert_eq!(Route::parse(&route.fragment()), route, "{}", route.fragment());
+        }
+        assert_eq!(Route::parse("#/nonsense/1"), Route::Home);
+        assert_eq!(Route::parse("#/page/"), Route::Home);
+    }
+
+    #[test]
+    fn share_links_name_the_server_only_when_needed() {
+        let own = share_link(Some("https://notes.example.com/"), "https://notes.example.com", "cnl_1");
+        assert_eq!(own, "https://notes.example.com/#/share/cnl_1");
+        assert_eq!(share_link(None, "http://10.0.0.5:8787/", "cnl_1"), "http://10.0.0.5:8787/#/share/cnl_1");
+        let apart = share_link(Some("https://app.example.org/notes/"), "https://api.example.com:8443", "cnl_2");
+        assert_eq!(
+            Route::parse(apart.split_once('#').unwrap().1),
+            Route::Share {
+                token: "cnl_2".into(),
+                page: None,
+                board: false,
+                server: Some("https://api.example.com:8443".into())
+            }
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod platform {
+    use std::collections::BTreeMap;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+    use std::time::Duration;
+
+    use futures::channel::mpsc::UnboundedSender;
+    use gpui_kit::BackgroundExecutor;
+    use tungstenite::stream::MaybeTlsStream;
+    use tungstenite::{Error as WsError, Message};
+
+    use super::{SocketEvent, deliver};
+
+    pub type Outgoing = Sender<String>;
+
+    pub async fn request(
+        executor: &BackgroundExecutor,
+        method: &'static str,
+        url: String,
+        token: Option<String>,
+        body: Option<String>,
+    ) -> Result<(u16, String), String> {
+        executor
+            .spawn(async move {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .timeout_global(Some(Duration::from_secs(30)))
+                    .build()
+                    .into();
+                let mut request = ureq::http::Request::builder().method(method).uri(&url);
+                if let Some(token) = &token {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+                if body.is_some() {
+                    request = request.header("Content-Type", "application/json");
+                }
+                let request = request.body(body.unwrap_or_default()).map_err(|e| e.to_string())?;
+                let mut response = agent.run(request).map_err(|e| e.to_string())?;
+                let status = response.status().as_u16();
+                let text = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                Ok((status, text))
+            })
+            .await
+    }
+
+    pub fn send(outgoing: &Outgoing, json: String) -> bool {
+        outgoing.send(json).is_ok()
+    }
+
+    pub fn connect(url: String, events: UnboundedSender<SocketEvent>) -> Outgoing {
+        let (outgoing, queue) = channel::<String>();
+        std::thread::Builder::new()
+            .name("clownnotes-sync".into())
+            .spawn(move || {
+                run(url, &events, queue);
+                let _ = events.unbounded_send(SocketEvent::Closed);
+            })
+            .expect("a thread can be started");
+        outgoing
+    }
+
+    // One thread both reads and writes: reads time out quickly so queued
+    // messages go out promptly.
+    fn run(url: String, events: &UnboundedSender<SocketEvent>, queue: Receiver<String>) {
+        let Ok((mut socket, _)) = tungstenite::connect(url.as_str()) else { return };
+        let poll = Some(Duration::from_millis(25));
+        let timeout_set = match socket.get_mut() {
+            MaybeTlsStream::Plain(stream) => stream.set_read_timeout(poll),
+            MaybeTlsStream::Rustls(stream) => stream.get_mut().set_read_timeout(poll),
+            _ => Ok(()),
+        };
+        if timeout_set.is_err() || events.unbounded_send(SocketEvent::Opened).is_err() {
+            return;
+        }
+        loop {
+            loop {
+                match queue.try_recv() {
+                    Ok(json) => {
+                        if socket.send(Message::Text(json.into())).is_err() {
+                            return;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = socket.close(None);
+                        return;
+                    }
+                }
+            }
+            match socket.read() {
+                Ok(Message::Text(text)) => deliver(events, text.as_str()),
+                Ok(Message::Close(_)) => return,
+                Ok(_) => {}
+                Err(WsError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => return,
+            }
+            if events.is_closed() {
+                return;
+            }
+        }
+    }
+
+    fn settings_path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("clownnotes").join("settings.json"))
+    }
+
+    fn read_settings() -> BTreeMap<String, String> {
+        settings_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_setting(key: &str) -> Option<String> {
+        read_settings().remove(key)
+    }
+
+    pub fn save_setting(key: &str, value: Option<&str>) {
+        let Some(path) = settings_path() else { return };
+        let mut settings = read_settings();
+        match value {
+            Some(value) => settings.insert(key.to_owned(), value.to_owned()),
+            None => settings.remove(key),
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&settings) {
+            // The file holds the session token: keep it private to the user.
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
+                if let Ok(mut file) = file {
+                    let _ = file.write_all(json.as_bytes());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::write(&path, json);
+            }
+        }
+    }
+
+    pub fn default_server() -> String {
+        "http://localhost:8787".to_owned()
+    }
+
+    // The desktop app has no address bar; it reopens where it was closed.
+    pub fn launch() -> super::Launch {
+        let route = load_setting(super::SETTING_ROUTE).map(|saved| super::Route::parse(&saved)).unwrap_or_default();
+        super::Launch { origin: None, client: None, route }
+    }
+
+    pub fn set_route(route: &super::Route, _push: bool) {
+        // A public link is opened from a browser, never resumed.
+        if !matches!(route, super::Route::Share { .. }) {
+            save_setting(super::SETTING_ROUTE, Some(&route.fragment()));
+        }
+    }
+
+    pub fn route_changes() -> futures::channel::mpsc::UnboundedReceiver<super::Route> {
+        // Nothing changes the route from outside the app, so this ends at once.
+        futures::channel::mpsc::unbounded().1
+    }
+
+    pub fn reload() {}
+}
+
+#[cfg(target_family = "wasm")]
+mod platform {
+    use futures::channel::mpsc::{UnboundedSender, unbounded};
+    use futures::{SinkExt, StreamExt};
+    use gloo_net::http::{Method, RequestBuilder};
+    use gloo_net::websocket::Message;
+    use gloo_net::websocket::futures::WebSocket;
+    use gpui_kit::BackgroundExecutor;
+    use wasm_bindgen_futures::spawn_local;
+
+    use super::{SocketEvent, deliver};
+
+    pub type Outgoing = UnboundedSender<String>;
+
+    pub async fn request(
+        _executor: &BackgroundExecutor,
+        method: &'static str,
+        url: String,
+        token: Option<String>,
+        body: Option<String>,
+    ) -> Result<(u16, String), String> {
+        let method = match method {
+            "POST" => Method::POST,
+            "PATCH" => Method::PATCH,
+            "PUT" => Method::PUT,
+            "DELETE" => Method::DELETE,
+            _ => Method::GET,
+        };
+        let mut request = RequestBuilder::new(&url).method(method);
+        if let Some(token) = &token {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        let response = match body {
+            Some(body) => request
+                .header("Content-Type", "application/json")
+                .body(body)
+                .map_err(|e| e.to_string())?
+                .send()
+                .await,
+            None => request.send().await,
+        }
+        .map_err(|e| e.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+        Ok((status, text))
+    }
+
+    pub fn send(outgoing: &Outgoing, json: String) -> bool {
+        outgoing.unbounded_send(json).is_ok()
+    }
+
+    pub fn connect(url: String, events: UnboundedSender<SocketEvent>) -> Outgoing {
+        let (outgoing, mut queue) = unbounded::<String>();
+        let Ok(socket) = WebSocket::open(&url) else {
+            let _ = events.unbounded_send(SocketEvent::Closed);
+            return outgoing;
+        };
+        let (mut sink, mut stream) = socket.split();
+        // The browser queues messages sent while the socket is still connecting.
+        let _ = events.unbounded_send(SocketEvent::Opened);
+        spawn_local(async move {
+            while let Some(json) = queue.next().await {
+                if sink.send(Message::Text(json)).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        spawn_local(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                if let Message::Text(text) = message {
+                    deliver(&events, &text);
+                }
+            }
+            let _ = events.unbounded_send(SocketEvent::Closed);
+        });
+        outgoing
+    }
+
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.local_storage().ok()?
+    }
+
+    pub fn load_setting(key: &str) -> Option<String> {
+        storage()?.get_item(&format!("clownnotes.{key}")).ok()?
+    }
+
+    pub fn save_setting(key: &str, value: Option<&str>) {
+        let Some(storage) = storage() else { return };
+        let key = format!("clownnotes.{key}");
+        let _ = match value {
+            Some(value) => storage.set_item(&key, value),
+            None => storage.remove_item(&key),
+        };
+    }
+
+    // A browser client served by a server uses that server; one hosted
+    // elsewhere has nothing to suggest.
+    pub fn default_server() -> String {
+        String::new()
+    }
+
+    pub fn launch() -> super::Launch {
+        let Some(location) = web_sys::window().map(|window| window.location()) else {
+            return super::Launch::default();
+        };
+        let origin = location.origin().ok().filter(|origin| origin.starts_with("http"));
+        let path = location.pathname().unwrap_or_default();
+        let route = super::Route::parse(&location.hash().unwrap_or_default());
+        super::Launch { client: origin.as_ref().map(|origin| format!("{origin}{path}")), origin, route }
+    }
+
+    pub fn set_route(route: &super::Route, push: bool) {
+        let Some(window) = web_sys::window() else { return };
+        let location = window.location();
+        let fragment = route.fragment();
+        if location.hash().unwrap_or_default() == fragment {
+            return;
+        }
+        // An empty fragment would leave the old one in place; the bare path clears it.
+        let target = if fragment.is_empty() { location.pathname().unwrap_or_else(|_| "/".into()) } else { fragment };
+        let Ok(history) = window.history() else { return };
+        let none = wasm_bindgen::JsValue::NULL;
+        let _ = if push {
+            history.push_state_with_url(&none, "", Some(&target))
+        } else {
+            history.replace_state_with_url(&none, "", Some(&target))
+        };
+    }
+
+    pub fn route_changes() -> futures::channel::mpsc::UnboundedReceiver<super::Route> {
+        use wasm_bindgen::JsCast as _;
+        let (sender, receiver) = unbounded();
+        let Some(window) = web_sys::window() else { return receiver };
+        // Back and Forward fire `popstate`; an address typed or pasted over
+        // the current one fires `hashchange` (and `popstate` in some browsers,
+        // which is harmless: the same route twice changes nothing).
+        for event in ["popstate", "hashchange"] {
+            let sender = sender.clone();
+            let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
+                let _ = sender.unbounded_send(super::Route::parse(&hash));
+            });
+            let _ = window.add_event_listener_with_callback(event, listener.as_ref().unchecked_ref());
+            // The listeners live as long as the page.
+            listener.forget();
+        }
+        receiver
+    }
+
+    pub fn reload() {
+        if let Some(window) = web_sys::window() {
+            let _ = window.location().reload();
+        }
+    }
+}

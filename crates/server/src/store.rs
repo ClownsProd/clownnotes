@@ -1,0 +1,1462 @@
+//! SQLite storage.
+//!
+//! The tree, accounts and the relation indexes live in ordinary tables. Page
+//! content is a CRDT document stored as a snapshot plus the updates received
+//! since; `pages.markdown`, `links` and the `board_*` tables are derived from
+//! it on every change so that search, relations and MCP never open a document.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clown_core::links::{LinkTarget, ParsedLink, normalize_title};
+use clown_core::tree::{MIN_GAP, POSITION_STEP, position_between};
+use clown_core::*;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use sha2::{Digest, Sha256};
+
+use crate::error::{AppError, AppResult};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    hash TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    expires_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS orgs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS org_members (
+    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member',
+    PRIMARY KEY (org_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS pages (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES pages(id) ON DELETE CASCADE,
+    position REAL NOT NULL,
+    title TEXT NOT NULL,
+    title_key TEXT NOT NULL,
+    icon TEXT,
+    markdown TEXT NOT NULL DEFAULT '',
+    relations_sig TEXT NOT NULL DEFAULT '',
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS pages_tree ON pages(org_id, parent_id, position);
+CREATE INDEX IF NOT EXISTS pages_title ON pages(org_id, title_key);
+CREATE TABLE IF NOT EXISTS page_docs (
+    page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+    snapshot BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS page_updates (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS page_updates_page ON page_updates(page_id, seq);
+-- A link written in a note body. `target` is a page id when `by_id` is set,
+-- otherwise a normalized title that is resolved when relations are read, so
+-- creating, renaming or deleting the target never leaves this table stale.
+CREATE TABLE IF NOT EXISTS links (
+    src TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    by_id INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    raw TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS links_src ON links(src);
+CREATE INDEX IF NOT EXISTS links_target ON links(target);
+CREATE TABLE IF NOT EXISTS board_nodes (
+    board_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    page_id TEXT,
+    text TEXT NOT NULL,
+    PRIMARY KEY (board_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS board_nodes_page ON board_nodes(page_id);
+CREATE TABLE IF NOT EXISTS board_edges (
+    board_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    edge_id TEXT NOT NULL,
+    from_node TEXT NOT NULL,
+    to_node TEXT NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (board_id, edge_id)
+);
+-- A public read-only link to a page and everything below it. The token is
+-- kept readable because the page's members need to see the link again.
+CREATE TABLE IF NOT EXISTS shares (
+    token TEXT PRIMARY KEY,
+    page_id TEXT NOT NULL UNIQUE REFERENCES pages(id) ON DELETE CASCADE,
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+);
+";
+
+const PAGE_COLS: &str = "id, org_id, parent_id, position, title, icon, created_at, updated_at";
+const USER_COLS: &str = "id, username, display_name, is_admin, disabled";
+
+/// Sessions created by signing in last this long.
+const SESSION_TTL_MS: i64 = 90 * 24 * 3600 * 1000;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).expect("the operating system provides randomness");
+    buf
+}
+
+/// A 16-character lowercase id carrying 80 random bits.
+pub fn new_id() -> Id {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let bytes: [u8; 10] = random_bytes();
+    let mut bits = 0u32;
+    let mut acc = 0u32;
+    let mut out = String::with_capacity(16);
+    for byte in bytes {
+        acc = acc << 8 | byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[(acc >> bits) as usize & 31] as char);
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn token_hash(token: &str) -> String {
+    hex(Sha256::digest(token.as_bytes()).as_slice())
+}
+
+fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
+    Ok(User {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        display_name: row.get(2)?,
+        is_admin: row.get(3)?,
+        disabled: row.get(4)?,
+    })
+}
+
+fn page_from(row: &Row<'_>) -> rusqlite::Result<PageMeta> {
+    Ok(PageMeta {
+        id: row.get(0)?,
+        org_id: row.get(1)?,
+        parent_id: row.get(2)?,
+        position: row.get(3)?,
+        title: row.get(4)?,
+        icon: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+/// What a signed-in request is acting as.
+pub struct Session {
+    pub user: User,
+    pub token_id: Id,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> AppResult<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> AppResult<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // SQLite's own lower() only folds ASCII; search must fold every script.
+        conn.create_scalar_function(
+            "ulower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ---- Users ----
+
+    pub fn user_count(&self) -> AppResult<i64> {
+        Ok(self.db().query_row("SELECT count(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    pub fn create_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        password_hash: &str,
+        is_admin: bool,
+    ) -> AppResult<User> {
+        let username = username.trim();
+        if username.is_empty() || username.chars().any(char::is_whitespace) {
+            return Err(AppError::bad("a username must be non-empty and contain no spaces"));
+        }
+        let db = self.db();
+        let taken: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
+            [username],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(AppError::bad(format!("the username \"{username}\" is already taken")));
+        }
+        let user = User {
+            id: new_id(),
+            username: username.to_owned(),
+            display_name: Some(display_name.trim()).filter(|n| !n.is_empty()).unwrap_or(username).to_owned(),
+            is_admin,
+            disabled: false,
+        };
+        db.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![user.id, user.username, user.display_name, password_hash, is_admin, now_ms()],
+        )?;
+        Ok(user)
+    }
+
+    pub fn user(&self, id: &str) -> AppResult<User> {
+        self.db()
+            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_from)
+            .optional()?
+            .ok_or(AppError::NotFound("user"))
+    }
+
+    /// The user and their password hash, for signing in.
+    pub fn user_for_login(&self, username: &str) -> AppResult<Option<(User, String)>> {
+        Ok(self
+            .db()
+            .query_row(
+                &format!("SELECT {USER_COLS}, password_hash FROM users WHERE username = ?1"),
+                [username.trim()],
+                |row| Ok((user_from(row)?, row.get(5)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn password_hash(&self, user_id: &str) -> AppResult<String> {
+        self.db()
+            .query_row("SELECT password_hash FROM users WHERE id = ?1", [user_id], |r| r.get(0))
+            .optional()?
+            .ok_or(AppError::NotFound("user"))
+    }
+
+    pub fn list_users(&self) -> AppResult<Vec<User>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY username"))?;
+        let rows = stmt.query_map([], user_from)?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_user(
+        &self,
+        id: &str,
+        display_name: Option<&str>,
+        password_hash: Option<&str>,
+        is_admin: Option<bool>,
+        disabled: Option<bool>,
+    ) -> AppResult<User> {
+        {
+            let db = self.db();
+            if let Some(name) = display_name.map(str::trim).filter(|n| !n.is_empty()) {
+                db.execute("UPDATE users SET display_name = ?2 WHERE id = ?1", params![id, name])?;
+            }
+            if let Some(hash) = password_hash {
+                db.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![id, hash])?;
+                // A changed password signs the account out everywhere.
+                db.execute("DELETE FROM tokens WHERE user_id = ?1 AND kind = 'session'", [id])?;
+            }
+            if let Some(admin) = is_admin {
+                db.execute("UPDATE users SET is_admin = ?2 WHERE id = ?1", params![id, admin])?;
+            }
+            if let Some(disabled) = disabled {
+                db.execute("UPDATE users SET disabled = ?2 WHERE id = ?1", params![id, disabled])?;
+            }
+        }
+        self.user(id)
+    }
+
+    /// Number of administrators who can still sign in.
+    pub fn active_admin_count(&self) -> AppResult<i64> {
+        Ok(self.db().query_row(
+            "SELECT count(*) FROM users WHERE is_admin = 1 AND disabled = 0",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    // ---- Tokens ----
+
+    /// Creates a session (`kind = "session"`) or a personal API token
+    /// (`kind = "api"`). The plain token is returned once and never stored.
+    pub fn create_token(&self, user_id: &str, kind: &str, name: &str) -> AppResult<(String, ApiToken)> {
+        let prefix = if kind == "api" { "cnp_" } else { "cns_" };
+        let plain = format!("{prefix}{}", hex(&random_bytes::<32>()));
+        let now = now_ms();
+        let info = ApiToken { id: new_id(), name: name.trim().to_owned(), created_at: now, last_used_at: None };
+        let expires = (kind == "session").then_some(now + SESSION_TTL_MS);
+        self.db().execute(
+            "INSERT INTO tokens (id, user_id, hash, kind, name, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![info.id, user_id, token_hash(&plain), kind, info.name, now, expires],
+        )?;
+        Ok((plain, info))
+    }
+
+    /// Resolves a bearer token to its user. Expired tokens and disabled users
+    /// are rejected.
+    pub fn authenticate(&self, token: &str) -> AppResult<Session> {
+        let db = self.db();
+        let now = now_ms();
+        let found = db
+            .query_row(
+                "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, t.id, t.expires_at
+                 FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.hash = ?1",
+                [token_hash(token)],
+                |row| Ok((user_from(row)?, row.get::<_, Id>(5)?, row.get::<_, Option<i64>>(6)?)),
+            )
+            .optional()?;
+        let Some((user, token_id, expires_at)) = found else {
+            return Err(AppError::Unauthorized);
+        };
+        if user.disabled || expires_at.is_some_and(|at| at < now) {
+            return Err(AppError::Unauthorized);
+        }
+        db.execute("UPDATE tokens SET last_used_at = ?2 WHERE id = ?1", params![token_id, now])?;
+        Ok(Session { user, token_id })
+    }
+
+    pub fn delete_token(&self, user_id: &str, token_id: &str) -> AppResult<()> {
+        self.db().execute("DELETE FROM tokens WHERE id = ?1 AND user_id = ?2", [token_id, user_id])?;
+        Ok(())
+    }
+
+    pub fn list_api_tokens(&self, user_id: &str) -> AppResult<Vec<ApiToken>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, name, created_at, last_used_at FROM tokens
+             WHERE user_id = ?1 AND kind = 'api' ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map([user_id], |row| {
+                Ok(ApiToken {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: row.get(2)?,
+                    last_used_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- Organizations ----
+
+    pub fn create_org(&self, name: &str) -> AppResult<Org> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad("an organization needs a name"));
+        }
+        let org = Org { id: new_id(), name: name.to_owned() };
+        self.db().execute(
+            "INSERT INTO orgs (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![org.id, org.name, now_ms()],
+        )?;
+        Ok(org)
+    }
+
+    pub fn rename_org(&self, id: &str, name: &str) -> AppResult<Org> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad("an organization needs a name"));
+        }
+        let changed = self.db().execute("UPDATE orgs SET name = ?2 WHERE id = ?1", [id, name])?;
+        if changed == 0 {
+            return Err(AppError::NotFound("organization"));
+        }
+        Ok(Org { id: id.to_owned(), name: name.to_owned() })
+    }
+
+    pub fn delete_org(&self, id: &str) -> AppResult<()> {
+        let changed = self.db().execute("DELETE FROM orgs WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(AppError::NotFound("organization"));
+        }
+        Ok(())
+    }
+
+    /// Organizations the user can open: all of them for an administrator,
+    /// otherwise those the user is a member of.
+    pub fn orgs_for(&self, user: &User) -> AppResult<Vec<Org>> {
+        let db = self.db();
+        let sql = if user.is_admin {
+            "SELECT id, name FROM orgs WHERE ?1 = ?1 ORDER BY name"
+        } else {
+            "SELECT o.id, o.name FROM orgs o JOIN org_members m ON m.org_id = o.id
+             WHERE m.user_id = ?1 ORDER BY o.name"
+        };
+        let mut stmt = db.prepare(sql)?;
+        let rows = stmt
+            .query_map([&user.id], |row| Ok(Org { id: row.get(0)?, name: row.get(1)? }))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn can_access_org(&self, user: &User, org_id: &str) -> AppResult<bool> {
+        let db = self.db();
+        if user.is_admin {
+            return Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM orgs WHERE id = ?1)", [org_id], |r| r.get(0))?);
+        }
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM org_members WHERE org_id = ?1 AND user_id = ?2)",
+            [org_id, &user.id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn org_members(&self, org_id: &str) -> AppResult<Vec<OrgMember>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, m.role
+             FROM org_members m JOIN users u ON u.id = m.user_id
+             WHERE m.org_id = ?1 ORDER BY u.username",
+        )?;
+        let rows = stmt
+            .query_map([org_id], |row| Ok(OrgMember { user: user_from(row)?, role: row.get(5)? }))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_member(&self, org_id: &str, user_id: &str, role: &str) -> AppResult<()> {
+        if role != "owner" && role != "member" {
+            return Err(AppError::bad("a role is either \"owner\" or \"member\""));
+        }
+        let db = self.db();
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orgs WHERE id = ?1) AND EXISTS(SELECT 1 FROM users WHERE id = ?2)",
+            [org_id, user_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(AppError::NotFound("organization or user"));
+        }
+        db.execute(
+            "INSERT INTO org_members (org_id, user_id, role) VALUES (?1, ?2, ?3)
+             ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role",
+            [org_id, user_id, role],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_member(&self, org_id: &str, user_id: &str) -> AppResult<()> {
+        self.db().execute("DELETE FROM org_members WHERE org_id = ?1 AND user_id = ?2", [org_id, user_id])?;
+        Ok(())
+    }
+
+    // ---- Pages ----
+
+    pub fn pages(&self, org_id: &str) -> AppResult<Vec<PageMeta>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {PAGE_COLS} FROM pages WHERE org_id = ?1 AND deleted_at IS NULL
+             ORDER BY parent_id, position"
+        ))?;
+        let rows = stmt.query_map([org_id], page_from)?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// A page that has not been deleted.
+    pub fn page(&self, id: &str) -> AppResult<PageMeta> {
+        Self::page_in(&self.db(), id)?.ok_or(AppError::NotFound("page"))
+    }
+
+    fn page_in(db: &Connection, id: &str) -> AppResult<Option<PageMeta>> {
+        Ok(db
+            .query_row(
+                &format!("SELECT {PAGE_COLS} FROM pages WHERE id = ?1 AND deleted_at IS NULL"),
+                [id],
+                page_from,
+            )
+            .optional()?)
+    }
+
+    // ---- Public links ----
+
+    /// The token of the public link on exactly this page, if it has one.
+    pub fn share_of(&self, page_id: &str) -> AppResult<Option<String>> {
+        Ok(self.db().query_row("SELECT token FROM shares WHERE page_id = ?1", [page_id], |r| r.get(0)).optional()?)
+    }
+
+    /// Creates the page's public link, or returns the one it already has.
+    pub fn create_share(&self, page_id: &str, user_id: &str) -> AppResult<String> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO shares (token, page_id, created_by, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (page_id) DO NOTHING",
+            params![format!("cnl_{}", hex(&random_bytes::<24>())), page_id, user_id, now_ms()],
+        )?;
+        Ok(db.query_row("SELECT token FROM shares WHERE page_id = ?1", [page_id], |r| r.get(0))?)
+    }
+
+    pub fn delete_share(&self, page_id: &str) -> AppResult<()> {
+        self.db().execute("DELETE FROM shares WHERE page_id = ?1", [page_id])?;
+        Ok(())
+    }
+
+    /// Ids of the organization's pages that have a public link of their own.
+    pub fn shared_pages(&self, org_id: &str) -> AppResult<Vec<Id>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT s.page_id FROM shares s JOIN pages p ON p.id = s.page_id
+             WHERE p.org_id = ?1 AND p.deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map([org_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// The page a public link points at. A link to a deleted page is dead.
+    pub fn shared_root(&self, token: &str) -> AppResult<PageMeta> {
+        let db = self.db();
+        let page_id: Option<Id> =
+            db.query_row("SELECT page_id FROM shares WHERE token = ?1", [token], |r| r.get(0)).optional()?;
+        page_id.and_then(|id| Self::page_in(&db, &id).transpose()).transpose()?.ok_or(AppError::NotFound("shared page"))
+    }
+
+    pub fn markdown(&self, page_id: &str) -> AppResult<String> {
+        self.db()
+            .query_row("SELECT markdown FROM pages WHERE id = ?1", [page_id], |r| r.get(0))
+            .optional()?
+            .ok_or(AppError::NotFound("page"))
+    }
+
+    /// Inserts a page as the last child of `parent_id`.
+    pub fn create_page(
+        &self,
+        org_id: &str,
+        parent_id: Option<&str>,
+        title: &str,
+        created_by: &str,
+    ) -> AppResult<PageMeta> {
+        let db = self.db();
+        if let Some(parent_id) = parent_id {
+            let parent = Self::page_in(&db, parent_id)?.ok_or(AppError::NotFound("parent page"))?;
+            if parent.org_id != org_id {
+                return Err(AppError::bad("the parent page belongs to another organization"));
+            }
+        }
+        let last: Option<f64> = db.query_row(
+            "SELECT max(position) FROM pages WHERE org_id = ?1 AND parent_id IS ?2 AND deleted_at IS NULL",
+            params![org_id, parent_id],
+            |r| r.get(0),
+        )?;
+        let now = now_ms();
+        let title = clean_title(title);
+        let page = PageMeta {
+            id: new_id(),
+            org_id: org_id.to_owned(),
+            parent_id: parent_id.map(str::to_owned),
+            position: position_between(last, None),
+            title,
+            icon: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.execute(
+            "INSERT INTO pages (id, org_id, parent_id, position, title, title_key, created_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                page.id,
+                page.org_id,
+                page.parent_id,
+                page.position,
+                page.title,
+                normalize_title(&page.title),
+                created_by,
+                now
+            ],
+        )?;
+        Ok(page)
+    }
+
+    pub fn set_title(&self, page_id: &str, title: &str) -> AppResult<()> {
+        let title = clean_title(title);
+        self.db().execute(
+            "UPDATE pages SET title = ?2, title_key = ?3, updated_at = ?4 WHERE id = ?1",
+            params![page_id, title, normalize_title(&title), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_icon(&self, page_id: &str, icon: Option<&str>) -> AppResult<()> {
+        self.db().execute(
+            "UPDATE pages SET icon = ?2, updated_at = ?3 WHERE id = ?1",
+            params![page_id, icon, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Moves a page under `parent_id` (or to the top level), placing it after
+    /// `after_id`, last when `append` is set, or first otherwise.
+    pub fn move_page(
+        &self,
+        page_id: &str,
+        parent_id: Option<&str>,
+        after_id: Option<&str>,
+        append: bool,
+    ) -> AppResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let page = Self::page_in(&tx, page_id)?.ok_or(AppError::NotFound("page"))?;
+        // A page cannot become its own descendant.
+        let mut cursor = parent_id.map(str::to_owned);
+        while let Some(id) = cursor {
+            if id == page_id {
+                return Err(AppError::bad("a page cannot be moved inside itself or its own sub-pages"));
+            }
+            let ancestor = Self::page_in(&tx, &id)?.ok_or(AppError::NotFound("parent page"))?;
+            if ancestor.org_id != page.org_id {
+                return Err(AppError::bad("the parent page belongs to another organization"));
+            }
+            cursor = ancestor.parent_id;
+        }
+        let siblings: Vec<(Id, f64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, position FROM pages
+                 WHERE org_id = ?1 AND parent_id IS ?2 AND deleted_at IS NULL AND id != ?3
+                 ORDER BY position, id",
+            )?;
+            stmt.query_map(params![page.org_id, parent_id, page_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let index = match after_id {
+            Some(after) => {
+                siblings
+                    .iter()
+                    .position(|(id, _)| id == after)
+                    .ok_or_else(|| AppError::bad("the page to insert after is not a child of that parent"))?
+                    + 1
+            }
+            None if append => siblings.len(),
+            None => 0,
+        };
+        let before = index.checked_sub(1).map(|i| siblings[i].1);
+        let after = siblings.get(index).map(|s| s.1);
+        let now = now_ms();
+        let crowded = matches!((before, after), (Some(b), Some(a)) if a - b < MIN_GAP);
+        let position = if crowded {
+            // No room left between the neighbours: renumber the whole row.
+            let mut order: Vec<&str> = siblings.iter().map(|(id, _)| id.as_str()).collect();
+            order.insert(index, page_id);
+            for (i, id) in order.iter().enumerate() {
+                tx.execute(
+                    "UPDATE pages SET position = ?2 WHERE id = ?1",
+                    params![id, (i + 1) as f64 * POSITION_STEP],
+                )?;
+            }
+            (index + 1) as f64 * POSITION_STEP
+        } else {
+            position_between(before, after)
+        };
+        tx.execute(
+            "UPDATE pages SET parent_id = ?2, position = ?3, updated_at = ?4 WHERE id = ?1",
+            params![page_id, parent_id, position, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves a page and everything under it to the trash.
+    pub fn trash_page(&self, page_id: &str) -> AppResult<()> {
+        self.db().execute(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.deleted_at IS NULL
+             )
+             UPDATE pages SET deleted_at = ?2 WHERE id IN (SELECT id FROM sub) AND deleted_at IS NULL",
+            params![page_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Trashed pages whose parent is not itself in the trash — the entries a
+    /// user can restore; restoring one brings its sub-pages back with it.
+    pub fn trash(&self, org_id: &str) -> AppResult<Vec<TrashedPage>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT p.id, p.title, p.deleted_at FROM pages p
+             LEFT JOIN pages parent ON parent.id = p.parent_id
+             WHERE p.org_id = ?1 AND p.deleted_at IS NOT NULL
+               AND (parent.id IS NULL OR parent.deleted_at IS NULL OR parent.deleted_at != p.deleted_at)
+             ORDER BY p.deleted_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([org_id], |row| {
+                Ok(TrashedPage { id: row.get(0)?, title: row.get(1)?, deleted_at: row.get(2)? })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// The organization of a page whether or not it is in the trash.
+    pub fn org_of_any_page(&self, page_id: &str) -> AppResult<Id> {
+        self.db()
+            .query_row("SELECT org_id FROM pages WHERE id = ?1", [page_id], |r| r.get(0))
+            .optional()?
+            .ok_or(AppError::NotFound("page"))
+    }
+
+    /// Restores a trashed page together with the sub-pages trashed with it.
+    /// If its parent is gone or still trashed, it returns to the top level.
+    pub fn restore_page(&self, page_id: &str) -> AppResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let found: Option<(Option<Id>, Option<i64>)> = tx
+            .query_row("SELECT parent_id, deleted_at FROM pages WHERE id = ?1", [page_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((parent_id, Some(stamp))) = found else {
+            return Err(AppError::NotFound("trashed page"));
+        };
+        let parent_alive = match &parent_id {
+            Some(parent) => Self::page_in(&tx, parent)?.is_some(),
+            None => true,
+        };
+        if !parent_alive {
+            tx.execute("UPDATE pages SET parent_id = NULL WHERE id = ?1", [page_id])?;
+        }
+        tx.execute(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.deleted_at = ?2
+             )
+             UPDATE pages SET deleted_at = NULL WHERE id IN (SELECT id FROM sub)",
+            params![page_id, stamp],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- Documents ----
+
+    /// The stored snapshot (possibly empty) and the updates received after it.
+    pub fn load_doc(&self, page_id: &str) -> AppResult<(Vec<u8>, Vec<Vec<u8>>)> {
+        let db = self.db();
+        let snapshot: Option<Vec<u8>> = db
+            .query_row("SELECT snapshot FROM page_docs WHERE page_id = ?1", [page_id], |r| r.get(0))
+            .optional()?;
+        let mut stmt = db.prepare("SELECT data FROM page_updates WHERE page_id = ?1 ORDER BY seq")?;
+        let updates = stmt.query_map([page_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok((snapshot.unwrap_or_default(), updates))
+    }
+
+    pub fn append_update(&self, page_id: &str, data: &[u8]) -> AppResult<()> {
+        self.db().execute("INSERT INTO page_updates (page_id, data) VALUES (?1, ?2)", params![page_id, data])?;
+        Ok(())
+    }
+
+    /// Replaces the stored snapshot and drops the updates it now contains.
+    pub fn compact_doc(&self, page_id: &str, snapshot: &[u8]) -> AppResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO page_docs (page_id, snapshot) VALUES (?1, ?2)
+             ON CONFLICT (page_id) DO UPDATE SET snapshot = excluded.snapshot",
+            params![page_id, snapshot],
+        )?;
+        tx.execute("DELETE FROM page_updates WHERE page_id = ?1", [page_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stores what was derived from a page's document. Returns whether the
+    /// page's relations (links or whiteboard connections) changed.
+    pub fn set_derived(
+        &self,
+        page_id: &str,
+        markdown: &str,
+        links: &[ParsedLink],
+        board: &Board,
+    ) -> AppResult<bool> {
+        // The signature captures everything relations are built from, so an
+        // edit that leaves it unchanged can skip rewriting the index tables.
+        let mut sig = String::new();
+        for link in links {
+            match &link.target {
+                LinkTarget::Id(id) => sig.push_str(&format!("i:{id}\n")),
+                LinkTarget::Title(title) => sig.push_str(&format!("t:{}\n", normalize_title(title))),
+            }
+        }
+        for node in &board.nodes {
+            sig.push_str(&format!("n:{}:{:?}:{:?}:{}\n", node.id, node.kind, node.page_id, node.text));
+        }
+        for edge in &board.edges {
+            sig.push_str(&format!("e:{}:{}:{}:{}\n", edge.id, edge.from, edge.to, edge.label));
+        }
+
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let previous: Option<(String, String)> = tx
+            .query_row("SELECT markdown, relations_sig FROM pages WHERE id = ?1", [page_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((old_markdown, old_sig)) = previous else {
+            return Err(AppError::NotFound("page"));
+        };
+        if old_markdown != markdown {
+            tx.execute(
+                "UPDATE pages SET markdown = ?2, updated_at = ?3 WHERE id = ?1",
+                params![page_id, markdown, now_ms()],
+            )?;
+        }
+        let changed = old_sig != sig;
+        if changed {
+            tx.execute("UPDATE pages SET relations_sig = ?2 WHERE id = ?1", [page_id, &sig])?;
+            tx.execute("DELETE FROM links WHERE src = ?1", [page_id])?;
+            tx.execute("DELETE FROM board_nodes WHERE board_id = ?1", [page_id])?;
+            tx.execute("DELETE FROM board_edges WHERE board_id = ?1", [page_id])?;
+            let mut seen = HashSet::new();
+            for link in links {
+                let (by_id, target, raw) = match &link.target {
+                    LinkTarget::Id(id) => (true, id.clone(), link.alias.clone().unwrap_or_default()),
+                    LinkTarget::Title(title) => (false, normalize_title(title), title.clone()),
+                };
+                if seen.insert((by_id, target.clone())) {
+                    tx.execute(
+                        "INSERT INTO links (src, by_id, target, raw) VALUES (?1, ?2, ?3, ?4)",
+                        params![page_id, by_id, target, raw],
+                    )?;
+                }
+            }
+            for node in &board.nodes {
+                let kind = if node.kind == NodeKind::Page { "page" } else { "text" };
+                tx.execute(
+                    "INSERT INTO board_nodes (board_id, node_id, kind, page_id, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![page_id, node.id, kind, node.page_id, node.text],
+                )?;
+            }
+            for edge in &board.edges {
+                tx.execute(
+                    "INSERT INTO board_edges (board_id, edge_id, from_node, to_node, label) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![page_id, edge.id, edge.from, edge.to, edge.label],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    // ---- Relations ----
+
+    /// A live page of `org_id`; ids from other organizations resolve to nothing.
+    fn brief_in(db: &Connection, org_id: &str, page_id: &str) -> AppResult<Option<PageBrief>> {
+        Ok(db
+            .query_row(
+                "SELECT id, title FROM pages WHERE id = ?1 AND org_id = ?2 AND deleted_at IS NULL",
+                [page_id, org_id],
+                |r| Ok(PageBrief { id: r.get(0)?, title: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    /// The page a title names: the oldest live page with that title.
+    fn resolve_title_in(db: &Connection, org_id: &str, title_key: &str) -> AppResult<Option<PageBrief>> {
+        Ok(db
+            .query_row(
+                "SELECT id, title FROM pages WHERE org_id = ?1 AND title_key = ?2 AND deleted_at IS NULL
+                 ORDER BY created_at, id LIMIT 1",
+                [org_id, title_key],
+                |r| Ok(PageBrief { id: r.get(0)?, title: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    pub fn resolve_title(&self, org_id: &str, title: &str) -> AppResult<Option<PageBrief>> {
+        Self::resolve_title_in(&self.db(), org_id, &normalize_title(title))
+    }
+
+    /// Ids of pages whose body links to `title` by name.
+    pub fn pages_linking_to_title(&self, org_id: &str, title: &str) -> AppResult<Vec<Id>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT l.src FROM links l JOIN pages p ON p.id = l.src
+             WHERE p.org_id = ?1 AND p.deleted_at IS NULL AND l.by_id = 0 AND l.target = ?2",
+        )?;
+        let rows = stmt.query_map([org_id, &normalize_title(title)], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn relations(&self, page: &PageMeta) -> AppResult<PageRelations> {
+        let db = self.db();
+        let mut rel = PageRelations::default();
+
+        let mut cursor = page.parent_id.clone();
+        while let Some(id) = cursor {
+            let Some(parent) = Self::page_in(&db, &id)? else { break };
+            rel.ancestors.push(PageBrief { id: parent.id, title: parent.title });
+            cursor = parent.parent_id;
+        }
+        rel.ancestors.reverse();
+
+        {
+            let mut stmt = db.prepare(
+                "SELECT id, title FROM pages WHERE parent_id = ?1 AND deleted_at IS NULL ORDER BY position, id",
+            )?;
+            rel.children = stmt
+                .query_map([&page.id], |r| Ok(PageBrief { id: r.get(0)?, title: r.get(1)? }))?
+                .collect::<Result<_, _>>()?;
+        }
+
+        // Links written in this page's body.
+        {
+            let mut stmt = db.prepare("SELECT by_id, target, raw FROM links WHERE src = ?1 ORDER BY rowid")?;
+            let rows: Vec<(bool, String, String)> = stmt
+                .query_map([&page.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut seen = HashSet::new();
+            for (by_id, target, raw) in rows {
+                let resolved = if by_id {
+                    Self::brief_in(&db, &page.org_id, &target)?
+                } else {
+                    Self::resolve_title_in(&db, &page.org_id, &target)?
+                };
+                let key = resolved.as_ref().map_or_else(|| format!("?{target}"), |p| p.id.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                rel.outgoing.push(Relation {
+                    kind: LinkKind::Wikilink,
+                    target_title: resolved.is_none().then_some(raw),
+                    page: resolved,
+                    label: None,
+                    board: None,
+                });
+            }
+        }
+
+        // Links in other pages' bodies that point here.
+        {
+            let title_key = normalize_title(&page.title);
+            let names_this_page =
+                Self::resolve_title_in(&db, &page.org_id, &title_key)?.is_some_and(|p| p.id == page.id);
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT p.id, p.title FROM links l JOIN pages p ON p.id = l.src
+                 WHERE p.org_id = ?1 AND p.deleted_at IS NULL AND p.id != ?2
+                   AND ((l.by_id = 1 AND l.target = ?2) OR (l.by_id = 0 AND ?4 AND l.target = ?3))
+                 ORDER BY p.title",
+            )?;
+            let rows: Vec<PageBrief> = stmt
+                .query_map(params![page.org_id, page.id, title_key, names_this_page], |r| {
+                    Ok(PageBrief { id: r.get(0)?, title: r.get(1)? })
+                })?
+                .collect::<Result<_, _>>()?;
+            rel.incoming.extend(rows.into_iter().map(|source| Relation {
+                kind: LinkKind::Wikilink,
+                page: Some(source),
+                target_title: None,
+                label: None,
+                board: None,
+            }));
+        }
+
+        // Cards on this page's own whiteboard.
+        {
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT page_id FROM board_nodes
+                 WHERE board_id = ?1 AND kind = 'page' AND page_id IS NOT NULL AND page_id != ?1",
+            )?;
+            let ids: Vec<Id> = stmt.query_map([&page.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let this = PageBrief { id: page.id.clone(), title: page.title.clone() };
+            for id in ids {
+                if let Some(card) = Self::brief_in(&db, &page.org_id, &id)? {
+                    rel.outgoing.push(Relation {
+                        kind: LinkKind::BoardCard,
+                        page: Some(card),
+                        target_title: None,
+                        label: None,
+                        board: Some(this.clone()),
+                    });
+                }
+            }
+        }
+
+        // Whiteboards of other pages that show this page as a card.
+        {
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT board_id FROM board_nodes WHERE page_id = ?1 AND kind = 'page' AND board_id != ?1",
+            )?;
+            let ids: Vec<Id> = stmt.query_map([&page.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for id in ids {
+                if let Some(board) = Self::brief_in(&db, &page.org_id, &id)? {
+                    rel.incoming.push(Relation {
+                        kind: LinkKind::BoardCard,
+                        page: Some(board.clone()),
+                        target_title: None,
+                        label: None,
+                        board: Some(board),
+                    });
+                }
+            }
+        }
+
+        // Connectors on any whiteboard that start or end at a card of this page.
+        {
+            let mut stmt = db.prepare(
+                "SELECT e.board_id, e.label, a.page_id, a.text, b.page_id, b.text
+                 FROM board_edges e
+                 JOIN board_nodes a ON a.board_id = e.board_id AND a.node_id = e.from_node
+                 JOIN board_nodes b ON b.board_id = e.board_id AND b.node_id = e.to_node
+                 WHERE a.page_id = ?1 OR b.page_id = ?1
+                 ORDER BY e.board_id, e.edge_id",
+            )?;
+            type EdgeRow = (Id, String, Option<Id>, String, Option<Id>, String);
+            let rows: Vec<EdgeRow> = stmt
+                .query_map([&page.id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (board_id, label, from_page, from_text, to_page, to_text) in rows {
+                let Some(board) = Self::brief_in(&db, &page.org_id, &board_id)? else { continue };
+                let label = Some(label).filter(|l| !l.is_empty());
+                let other_end = |other_page: Option<Id>, other_text: String| -> AppResult<Option<Relation>> {
+                    let other = match &other_page {
+                        Some(id) => Self::brief_in(&db, &page.org_id, id)?,
+                        None => None,
+                    };
+                    if other_page.is_some() && other.is_none() {
+                        return Ok(None); // the other card's page was deleted
+                    }
+                    Ok(Some(Relation {
+                        kind: LinkKind::BoardEdge,
+                        target_title: other.is_none().then_some(other_text),
+                        page: other,
+                        label: label.clone(),
+                        board: Some(board.clone()),
+                    }))
+                };
+                if from_page.as_deref() == Some(page.id.as_str())
+                    && let Some(relation) = other_end(to_page.clone(), to_text)?
+                {
+                    rel.outgoing.push(relation);
+                }
+                if to_page.as_deref() == Some(page.id.as_str())
+                    && let Some(relation) = other_end(from_page, from_text)?
+                {
+                    rel.incoming.push(relation);
+                }
+            }
+        }
+        Ok(rel)
+    }
+
+    /// Every page of an organization and every connection between two pages.
+    pub fn graph(&self, org_id: &str) -> AppResult<OrgGraph> {
+        let pages = self.pages(org_id)?;
+        let live: HashSet<&str> = pages.iter().map(|p| p.id.as_str()).collect();
+        let db = self.db();
+        let mut graph = OrgGraph::default();
+        for page in &pages {
+            graph.pages.push(GraphPage {
+                id: page.id.clone(),
+                title: page.title.clone(),
+                parent_id: page.parent_id.clone(),
+            });
+            if let Some(parent) = &page.parent_id {
+                graph.edges.push(GraphEdge {
+                    from: parent.clone(),
+                    to: page.id.clone(),
+                    kind: "parent".into(),
+                    label: None,
+                    board: None,
+                });
+            }
+        }
+
+        let mut stmt = db.prepare(
+            "SELECT l.src, l.by_id, l.target FROM links l JOIN pages p ON p.id = l.src
+             WHERE p.org_id = ?1 AND p.deleted_at IS NULL ORDER BY l.rowid",
+        )?;
+        let links: Vec<(Id, bool, String)> = stmt
+            .query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut seen = HashSet::new();
+        for (src, by_id, target) in links {
+            let to = if by_id {
+                Some(target).filter(|id| live.contains(id.as_str()))
+            } else {
+                Self::resolve_title_in(&db, org_id, &target)?.map(|p| p.id)
+            };
+            if let Some(to) = to
+                && seen.insert((src.clone(), to.clone()))
+            {
+                graph.edges.push(GraphEdge { from: src, to, kind: "wikilink".into(), label: None, board: None });
+            }
+        }
+
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT n.board_id, n.page_id FROM board_nodes n JOIN pages p ON p.id = n.board_id
+             WHERE p.org_id = ?1 AND p.deleted_at IS NULL AND n.kind = 'page' AND n.page_id IS NOT NULL",
+        )?;
+        let cards: Vec<(Id, Id)> =
+            stmt.query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        for (board, card) in cards {
+            if board != card && live.contains(card.as_str()) {
+                graph.edges.push(GraphEdge {
+                    from: board.clone(),
+                    to: card,
+                    kind: "board_card".into(),
+                    label: None,
+                    board: Some(board),
+                });
+            }
+        }
+
+        let mut stmt = db.prepare(
+            "SELECT e.board_id, a.page_id, b.page_id, e.label
+             FROM board_edges e
+             JOIN pages p ON p.id = e.board_id
+             JOIN board_nodes a ON a.board_id = e.board_id AND a.node_id = e.from_node
+             JOIN board_nodes b ON b.board_id = e.board_id AND b.node_id = e.to_node
+             WHERE p.org_id = ?1 AND p.deleted_at IS NULL AND a.page_id IS NOT NULL AND b.page_id IS NOT NULL
+             ORDER BY e.board_id, e.edge_id",
+        )?;
+        let edges: Vec<(Id, Id, Id, String)> = stmt
+            .query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        for (board, from, to, label) in edges {
+            if live.contains(from.as_str()) && live.contains(to.as_str()) {
+                graph.edges.push(GraphEdge {
+                    from,
+                    to,
+                    kind: "board_edge".into(),
+                    label: Some(label).filter(|l| !l.is_empty()),
+                    board: Some(board),
+                });
+            }
+        }
+        Ok(graph)
+    }
+
+    // ---- Search ----
+
+    pub fn search(&self, org_id: &str, query: &str, limit: usize) -> AppResult<Vec<SearchHit>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, title, markdown FROM pages
+             WHERE org_id = ?1 AND deleted_at IS NULL
+               AND (instr(title_key, ?2) > 0 OR instr(ulower(markdown), ?2) > 0)
+             ORDER BY (instr(title_key, ?2) > 0) DESC, updated_at DESC
+             LIMIT ?3",
+        )?;
+        let rows: Vec<(Id, String, String)> = stmt
+            .query_map(params![org_id, needle, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, title, markdown)| SearchHit {
+                snippet: snippet(&markdown, &needle),
+                page: PageBrief { id, title },
+            })
+            .collect())
+    }
+}
+
+fn clean_title(title: &str) -> String {
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() { "Untitled".to_owned() } else { title }
+}
+
+/// A short excerpt of `text` around the first occurrence of `needle`
+/// (already lowercased), or the start of the text when only the title matched.
+fn snippet(text: &str, needle: &str) -> String {
+    const BEFORE: usize = 40;
+    const LENGTH: usize = 160;
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase().next()).collect();
+    let pattern: Vec<char> = needle.chars().collect();
+    let hit = if pattern.is_empty() || lower.len() < pattern.len() {
+        None
+    } else {
+        lower.windows(pattern.len()).position(|w| w == pattern.as_slice())
+    };
+    let start = hit.map_or(0, |at| at.saturating_sub(BEFORE));
+    let end = (start + LENGTH).min(chars.len());
+    let mut out: String = chars[start..end].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        out.insert(0, '…');
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clown_core::links::parse_links;
+
+    fn setup() -> (Store, User, Org) {
+        let store = Store::in_memory().unwrap();
+        let user = store.create_user("ann", "Ann", "hash", true).unwrap();
+        let org = store.create_org("Acme").unwrap();
+        (store, user, org)
+    }
+
+    fn titles(pages: &[PageMeta]) -> Vec<&str> {
+        let mut sorted: Vec<&PageMeta> = pages.iter().collect();
+        sorted.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+        sorted.into_iter().map(|p| p.title.as_str()).collect()
+    }
+
+    #[test]
+    fn ids_and_tokens() {
+        assert_eq!(new_id().len(), 16);
+        assert_ne!(new_id(), new_id());
+        let (store, user, _) = setup();
+        let (plain, info) = store.create_token(&user.id, "api", "agent").unwrap();
+        assert!(plain.starts_with("cnp_"));
+        assert_eq!(store.authenticate(&plain).unwrap().user.id, user.id);
+        assert!(matches!(store.authenticate("nope"), Err(AppError::Unauthorized)));
+        assert_eq!(store.list_api_tokens(&user.id).unwrap().len(), 1);
+        store.delete_token(&user.id, &info.id).unwrap();
+        assert!(store.authenticate(&plain).is_err());
+        store.update_user(&user.id, None, None, None, Some(true)).unwrap();
+        let (session, _) = store.create_token(&user.id, "session", "").unwrap();
+        assert!(store.authenticate(&session).is_err(), "disabled users cannot sign in");
+    }
+
+    #[test]
+    fn membership_controls_access() {
+        let (store, admin, org) = setup();
+        let bob = store.create_user("bob", "", "hash", false).unwrap();
+        assert!(store.create_user("BOB", "", "hash", false).is_err(), "usernames are case-insensitive");
+        assert!(store.can_access_org(&admin, &org.id).unwrap());
+        assert!(!store.can_access_org(&bob, &org.id).unwrap());
+        assert!(store.orgs_for(&bob).unwrap().is_empty());
+        store.add_member(&org.id, &bob.id, "member").unwrap();
+        assert!(store.can_access_org(&bob, &org.id).unwrap());
+        assert_eq!(store.orgs_for(&bob).unwrap(), vec![org.clone()]);
+        assert_eq!(store.org_members(&org.id).unwrap().len(), 1);
+        store.remove_member(&org.id, &bob.id).unwrap();
+        assert!(!store.can_access_org(&bob, &org.id).unwrap());
+    }
+
+    #[test]
+    fn tree_moves_and_cycles() {
+        let (store, user, org) = setup();
+        let a = store.create_page(&org.id, None, "A", &user.id).unwrap();
+        let b = store.create_page(&org.id, None, "B", &user.id).unwrap();
+        let c = store.create_page(&org.id, None, "C", &user.id).unwrap();
+        assert_eq!(titles(&store.pages(&org.id).unwrap()), ["A", "B", "C"]);
+
+        store.move_page(&c.id, None, None, false).unwrap();
+        assert_eq!(titles(&store.pages(&org.id).unwrap()), ["C", "A", "B"]);
+        store.move_page(&c.id, None, Some(&a.id), false).unwrap();
+        assert_eq!(titles(&store.pages(&org.id).unwrap()), ["A", "C", "B"]);
+        store.move_page(&a.id, None, None, true).unwrap();
+        assert_eq!(titles(&store.pages(&org.id).unwrap()), ["C", "B", "A"]);
+
+        // Repeated inserts into the same gap stay ordered through renumbering.
+        for _ in 0..80 {
+            store.move_page(&a.id, None, Some(&c.id), false).unwrap();
+            store.move_page(&b.id, None, Some(&c.id), false).unwrap();
+        }
+        assert_eq!(titles(&store.pages(&org.id).unwrap()), ["C", "B", "A"]);
+
+        store.move_page(&b.id, Some(&a.id), None, true).unwrap();
+        store.move_page(&c.id, Some(&b.id), None, true).unwrap();
+        assert!(store.move_page(&a.id, Some(&c.id), None, true).is_err(), "no cycles");
+        assert!(store.move_page(&a.id, Some(&a.id), None, true).is_err());
+        let rel = store.relations(&store.page(&c.id).unwrap()).unwrap();
+        assert_eq!(rel.ancestors.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    }
+
+    #[test]
+    fn trash_and_restore_keep_the_subtree() {
+        let (store, user, org) = setup();
+        let a = store.create_page(&org.id, None, "A", &user.id).unwrap();
+        let b = store.create_page(&org.id, Some(&a.id), "B", &user.id).unwrap();
+        let c = store.create_page(&org.id, Some(&b.id), "C", &user.id).unwrap();
+        store.trash_page(&b.id).unwrap();
+        assert_eq!(titles(&store.pages(&org.id).unwrap()), ["A"]);
+        assert!(store.page(&c.id).is_err());
+        let trash = store.trash(&org.id).unwrap();
+        assert_eq!(trash.len(), 1, "only the root of the deleted subtree is listed");
+        assert_eq!(trash[0].id, b.id);
+        store.restore_page(&b.id).unwrap();
+        assert_eq!(store.pages(&org.id).unwrap().len(), 3);
+        assert_eq!(store.page(&c.id).unwrap().parent_id.as_deref(), Some(b.id.as_str()));
+
+        // Restoring under a parent that is still trashed lands at the top level.
+        store.trash_page(&c.id).unwrap();
+        store.trash_page(&a.id).unwrap();
+        store.restore_page(&c.id).unwrap();
+        assert_eq!(store.page(&c.id).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn relations_from_links_and_boards() {
+        let (store, user, org) = setup();
+        let a = store.create_page(&org.id, None, "Alpha", &user.id).unwrap();
+        let b = store.create_page(&org.id, None, "Beta", &user.id).unwrap();
+        let c = store.create_page(&org.id, None, "Gamma", &user.id).unwrap();
+
+        let md = format!("See [[beta]], [[Missing]] and [g](page:{}).", c.id);
+        let changed = store.set_derived(&a.id, &md, &parse_links(&md), &Board::default()).unwrap();
+        assert!(changed);
+        assert!(!store.set_derived(&a.id, &md, &parse_links(&md), &Board::default()).unwrap());
+
+        let rel = store.relations(&a).unwrap();
+        let out: Vec<_> = rel
+            .outgoing
+            .iter()
+            .map(|r| (r.page.as_ref().map(|p| p.title.as_str()), r.target_title.as_deref()))
+            .collect();
+        assert_eq!(out, [(Some("Beta"), None), (None, Some("Missing")), (Some("Gamma"), None)]);
+        assert_eq!(store.relations(&b).unwrap().incoming[0].page.as_ref().unwrap().title, "Alpha");
+        assert_eq!(store.pages_linking_to_title(&org.id, "BETA").unwrap(), vec![a.id.clone()]);
+
+        // A dangling link resolves once a page with that title exists.
+        let missing = store.create_page(&org.id, None, "Missing", &user.id).unwrap();
+        assert_eq!(store.relations(&missing).unwrap().incoming.len(), 1);
+
+        // A whiteboard on Gamma connecting Alpha -> Beta and Alpha -> a text note.
+        let node = |id: &str, page: Option<&PageMeta>, text: &str| BoardNode {
+            id: id.into(),
+            kind: if page.is_some() { NodeKind::Page } else { NodeKind::Text },
+            page_id: page.map(|p| p.id.clone()),
+            text: text.into(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            color: None,
+        };
+        let board = Board {
+            nodes: vec![node("n1", Some(&a), ""), node("n2", Some(&b), ""), node("n3", None, "open question")],
+            edges: vec![
+                BoardEdge { id: "e1".into(), from: "n1".into(), to: "n2".into(), label: "blocks".into() },
+                BoardEdge { id: "e2".into(), from: "n1".into(), to: "n3".into(), label: String::new() },
+            ],
+            strokes: Vec::new(),
+        };
+        assert!(store.set_derived(&c.id, "", &[], &board).unwrap());
+
+        let rel = store.relations(&a).unwrap();
+        let edge = rel.outgoing.iter().find(|r| r.kind == LinkKind::BoardEdge && r.page.is_some()).unwrap();
+        assert_eq!(edge.page.as_ref().unwrap().title, "Beta");
+        assert_eq!(edge.label.as_deref(), Some("blocks"));
+        assert_eq!(edge.board.as_ref().unwrap().title, "Gamma");
+        assert!(rel.outgoing.iter().any(|r| r.target_title.as_deref() == Some("open question")));
+        assert!(rel.incoming.iter().any(|r| r.kind == LinkKind::BoardCard && r.page.as_ref().unwrap().title == "Gamma"));
+        let rel_b = store.relations(&b).unwrap();
+        assert!(rel_b.incoming.iter().any(|r| r.kind == LinkKind::BoardEdge && r.label.as_deref() == Some("blocks")));
+
+        let graph = store.graph(&org.id).unwrap();
+        assert_eq!(graph.pages.len(), 4);
+        let kinds = |k: &str| graph.edges.iter().filter(|e| e.kind == k).count();
+        assert_eq!((kinds("wikilink"), kinds("board_edge"), kinds("board_card")), (3, 1, 2));
+    }
+
+    #[test]
+    fn public_links_follow_their_page() {
+        let (store, admin, org) = setup();
+        let page = store.create_page(&org.id, None, "Handbook", &admin.id).unwrap();
+        assert_eq!(store.share_of(&page.id).unwrap(), None);
+        let token = store.create_share(&page.id, &admin.id).unwrap();
+        // Asking again gives the same link instead of a second one.
+        assert_eq!(store.create_share(&page.id, &admin.id).unwrap(), token);
+        assert_eq!(store.shared_root(&token).unwrap().id, page.id);
+        assert_eq!(store.shared_pages(&org.id).unwrap(), vec![page.id.clone()]);
+        assert!(store.shared_root("cnl_unknown").is_err());
+        // A deleted page is not served; restoring it revives the link.
+        store.trash_page(&page.id).unwrap();
+        assert!(store.shared_root(&token).is_err());
+        store.restore_page(&page.id).unwrap();
+        assert_eq!(store.shared_root(&token).unwrap().id, page.id);
+        store.delete_share(&page.id).unwrap();
+        assert!(store.shared_root(&token).is_err());
+    }
+
+    #[test]
+    fn search_folds_case_in_any_script() {
+        let (store, user, org) = setup();
+        let a = store.create_page(&org.id, None, "Roadmap", &user.id).unwrap();
+        let b = store.create_page(&org.id, None, "Заметки", &user.id).unwrap();
+        store.set_derived(&a.id, "Ship the Whiteboard in Q3", &[], &Board::default()).unwrap();
+        store.set_derived(&b.id, "Про ДОСКУ и связи", &[], &Board::default()).unwrap();
+        assert_eq!(store.search(&org.id, "whiteboard", 10).unwrap()[0].page.id, a.id);
+        let hits = store.search(&org.id, "доску", 10).unwrap();
+        assert_eq!(hits[0].page.id, b.id);
+        assert!(hits[0].snippet.contains("ДОСКУ"));
+        assert_eq!(store.search(&org.id, "ЗАМЕТ", 10).unwrap().len(), 1);
+        assert!(store.search(&org.id, "  ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn documents_persist_and_compact() {
+        let (store, user, org) = setup();
+        let page = store.create_page(&org.id, None, "Doc", &user.id).unwrap();
+        store.append_update(&page.id, b"one").unwrap();
+        store.append_update(&page.id, b"two").unwrap();
+        let (snapshot, updates) = store.load_doc(&page.id).unwrap();
+        assert!(snapshot.is_empty());
+        assert_eq!(updates, vec![b"one".to_vec(), b"two".to_vec()]);
+        store.compact_doc(&page.id, b"snap").unwrap();
+        assert_eq!(store.load_doc(&page.id).unwrap(), (b"snap".to_vec(), vec![]));
+    }
+}

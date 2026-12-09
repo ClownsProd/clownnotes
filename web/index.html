@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClownNotes</title>
+<style>
+*{box-sizing:border-box}
+html,body{width:100%;height:100%;margin:0;color-scheme:light dark}
+body{overflow:hidden;font-family:system-ui;background:#fff}
+body>canvas{position:fixed;inset:0;display:block;width:100%;height:100%}
+#loading{position:fixed;inset:0;display:grid;place-items:center;color:#737373;pointer-events:none}
+@media(prefers-color-scheme:dark){body{background:#0e0e0e}#loading{color:#a3a3a3}}
+</style>
+</head>
+<body>
+<div id="loading">Loading ClownNotes…</div>
+<script type="module">
+const loading = document.getElementById('loading');
+try {
+  const wasm = await import('./pkg/clown_app.js');
+  await wasm.default();
+  wasm.run(window.location.origin);
+  loading?.remove();
+} catch (error) {
+  console.error('ClownNotes failed to start:', error);
+  if (loading) loading.textContent = `Failed to start: ${error?.message || error}`;
+}
+</script>
+</body>
+</html>

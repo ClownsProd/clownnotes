@@ -1,0 +1,141 @@
+//! ClownNotes server: REST API, realtime sync, MCP endpoint and the web app's files.
+//!
+//! Configuration is read from the environment:
+//!
+//! - `CLOWN_BIND` — address to listen on (default `0.0.0.0:8787`).
+//! - `CLOWN_DATA_DIR` — where the database lives (default `./data`).
+//! - `CLOWN_WEB_DIR` — the built web app to serve (default `./web`).
+//! - `CLOWN_ADMIN_USER`, `CLOWN_ADMIN_PASSWORD` — the first administrator,
+//!   created only while there are no users. Without them a random password is
+//!   generated and printed once.
+
+mod api;
+mod auth;
+mod error;
+mod hub;
+mod mcp;
+mod ops;
+mod store;
+mod ws;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::post;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::hub::Hub;
+use crate::store::Store;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub hub: Arc<Hub>,
+}
+
+pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
+    let mut router = Router::new()
+        .nest("/api", api::router())
+        .route("/mcp", post(mcp::handler).get(mcp::no_stream));
+    if let Some(dir) = web_dir {
+        let index = ServeFile::new(dir.join("index.html"));
+        router = router.fallback_service(ServeDir::new(dir).precompressed_gzip().fallback(index));
+    }
+    // A client served from somewhere else (a static host, a desktop webview)
+    // may talk to this server. That is safe to allow from any origin because
+    // nothing here is authorised by cookies: every request carries its token.
+    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    router.layer(cors).layer(TraceLayer::new_for_http()).with_state(state)
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn bootstrap_admin(store: &Store) -> anyhow::Result<()> {
+    if store.user_count().map_err(|e| anyhow::anyhow!("{e:?}"))? > 0 {
+        return Ok(());
+    }
+    let username = env("CLOWN_ADMIN_USER").unwrap_or_else(|| "admin".to_owned());
+    let (password, generated) = match env("CLOWN_ADMIN_PASSWORD") {
+        Some(password) => (password, false),
+        None => (store::new_id(), true),
+    };
+    let hash = auth::hash_password(&password).map_err(|e| anyhow::anyhow!(e.message()))?;
+    store.create_user(&username, "Administrator", &hash, true).map_err(|e| anyhow::anyhow!(e.message()))?;
+    if generated {
+        // Printed once, on first start only; it is not stored anywhere readable.
+        eprintln!("\n  Created the first administrator.\n    username: {username}\n    password: {password}\n  Sign in and change it.\n");
+    } else {
+        tracing::info!("created the first administrator \"{username}\"");
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+
+    let data_dir = PathBuf::from(env("CLOWN_DATA_DIR").unwrap_or_else(|| "data".to_owned()));
+    std::fs::create_dir_all(&data_dir)?;
+    let store = Arc::new(Store::open(&data_dir.join("clownnotes.db")).map_err(|e| anyhow::anyhow!("{e:?}"))?);
+    bootstrap_admin(&store)?;
+
+    let hub = Arc::new(Hub::new(store.clone()));
+    tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let hub = hub.clone();
+                let _ = tokio::task::spawn_blocking(move || hub.flush()).await;
+            }
+        }
+    });
+
+    let web_dir = PathBuf::from(env("CLOWN_WEB_DIR").unwrap_or_else(|| "web".to_owned()));
+    let web_dir = if web_dir.join("index.html").is_file() {
+        Some(web_dir)
+    } else {
+        tracing::warn!("no web app at {}; serving the API only", web_dir.display());
+        None
+    };
+
+    let addr: SocketAddr = env("CLOWN_BIND").unwrap_or_else(|| "0.0.0.0:8787".to_owned()).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("listening on http://{addr}");
+    let state = AppState { store, hub: hub.clone() };
+    axum::serve(listener, app(state, web_dir))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    hub.flush();
+    Ok(())
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM (what `docker stop` sends).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

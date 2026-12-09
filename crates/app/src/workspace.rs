@@ -1,0 +1,1027 @@
+//! The signed-in screen: organization switcher, page tree and the open page.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
+use clown_core::tree::{self, TreeRow};
+use clown_core::*;
+use futures::StreamExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::NotificationType;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::admin::AdminView;
+use crate::net::{self, Api, NetError, Route, Socket, SocketEvent};
+use crate::page::{Mode, PageEvent, PageView};
+use crate::theme;
+use crate::ui::{self, PagePicker, Picked};
+
+const SETTING_ORG: &str = "org";
+const SIDEBAR_WIDTH: f32 = 272.;
+
+/// Emitted when the session ends, by choice or because the server rejected it.
+pub struct SignedOut {
+    pub notice: Option<String>,
+}
+
+enum Main {
+    Empty,
+    Page(Entity<PageView>),
+    Admin(Entity<AdminView>),
+}
+
+/// A page being dragged in the sidebar.
+#[derive(Clone)]
+struct DraggedPage {
+    id: Id,
+    title: SharedString,
+}
+
+impl Render for DraggedPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .text_sm()
+            .child(self.title.clone())
+    }
+}
+
+pub struct Workspace {
+    api: Api,
+    me: User,
+    orgs: Vec<Org>,
+    org: Option<Org>,
+    pages: Vec<PageMeta>,
+    /// Pages that have a public link of their own.
+    shared: HashSet<Id>,
+    expanded: HashSet<Id>,
+    main: Main,
+    /// Where the address asked to go, until the pages needed for it are here.
+    wanted: Option<Route>,
+    /// On a narrow window: whether the page list is shown instead of what is open.
+    navigation_open: bool,
+    /// The dialog for choosing a page's new parent, while it is open.
+    picker: Option<(Entity<PagePicker>, Subscription)>,
+    socket: Option<Socket>,
+    connected: bool,
+    search: Entity<InputState>,
+    hits: Option<Vec<SearchHit>>,
+    _page_events: Option<Subscription>,
+    _admin_events: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
+    _socket_task: Option<Task<()>>,
+    _search_task: Option<Task<()>>,
+}
+
+impl EventEmitter<SignedOut> for Workspace {}
+
+impl Workspace {
+    pub fn new(api: Api, me: MeResponse, route: Route, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let remembered = net::load_setting(SETTING_ORG);
+        let org = me
+            .orgs
+            .iter()
+            .find(|org| Some(&org.id) == remembered.as_ref())
+            .or_else(|| me.orgs.first())
+            .cloned();
+        // Remembered from the first sign-in on, so that an organization
+        // created later does not become the one the app opens with.
+        if let Some(org) = &org {
+            net::save_setting(SETTING_ORG, Some(&org.id));
+        }
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search pages"));
+        let _subscriptions = vec![cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.run_search(window, cx);
+            }
+        })];
+        let mut this = Self {
+            api,
+            me: me.user,
+            orgs: me.orgs,
+            org,
+            pages: Vec::new(),
+            shared: HashSet::new(),
+            expanded: HashSet::new(),
+            main: Main::Empty,
+            wanted: Some(route).filter(|route| *route != Route::Home),
+            navigation_open: false,
+            picker: None,
+            socket: None,
+            connected: false,
+            search,
+            hits: None,
+            _page_events: None,
+            _admin_events: None,
+            _subscriptions,
+            _socket_task: None,
+            _search_task: None,
+        };
+        this.connect(window, cx);
+        this.reload_pages(window, cx);
+        if this.org.is_none() {
+            // No pages will arrive to wait for.
+            this.follow_wanted(window, cx);
+        }
+        this
+    }
+
+    // ---- The address ----
+
+    /// The route of what is on screen.
+    fn route(&self, cx: &App) -> Route {
+        match &self.main {
+            Main::Empty => Route::Home,
+            Main::Admin(_) => Route::Admin,
+            Main::Page(view) => {
+                let view = view.read(cx);
+                Route::Page { id: view.page.id.clone(), board: view.is_board() }
+            }
+        }
+    }
+
+    /// Puts what is on screen into the address. `push` makes it a step that
+    /// Back returns from; otherwise it replaces the current one.
+    fn record(&self, push: bool, cx: &App) {
+        if self.wanted.is_none() {
+            net::set_route(&self.route(cx), push);
+        }
+    }
+
+    /// Goes where the browser's address now points: Back, Forward, or an
+    /// address typed in. The address is already right, so nothing is recorded.
+    pub fn go_to(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        if route == self.route(cx) {
+            return;
+        }
+        self.wanted = Some(route);
+        self.follow_wanted(window, cx);
+    }
+
+    /// Opens what the address asked for, once the current pages are known.
+    fn follow_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(route) = self.wanted.take() else { return };
+        match route {
+            Route::Home | Route::Share { .. } => self.main_to_empty(cx),
+            Route::Admin if self.me.is_admin => self.show_admin(window, cx),
+            Route::Admin => self.record(false, cx),
+            Route::Page { id, board } => {
+                let mode = if board { Mode::Board } else { Mode::Page };
+                if self.show_page(&id, mode, window, cx) {
+                    return;
+                }
+                // Not in this organization: it may be in another of the user's.
+                let api = self.api.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let found = api.get::<PageMeta>(&format!("/api/pages/{id}")).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let org = found.ok().and_then(|page| this.orgs.iter().find(|org| org.id == page.org_id).cloned());
+                        match org {
+                            Some(org) if this.org.as_ref().map(|o| &o.id) != Some(&org.id) => {
+                                this.wanted = Some(Route::Page { id, board });
+                                this.enter_org(org, window, cx);
+                            }
+                            _ => {
+                                window.push_notification(
+                                    (NotificationType::Warning, "That page does not exist any more, or you cannot open it."),
+                                    cx,
+                                );
+                                this.record(false, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    // ---- Errors ----
+
+    fn fail(&mut self, error: NetError, window: &mut Window, cx: &mut Context<Self>) {
+        if error == NetError::Unauthorized {
+            cx.emit(SignedOut { notice: Some(error.to_string()) });
+        } else {
+            window.push_notification((NotificationType::Error, SharedString::from(error.to_string())), cx);
+        }
+    }
+
+    // ---- Sync connection ----
+
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (socket, mut events) = net::connect(self.api.socket_url());
+        self.socket = Some(socket);
+        self._socket_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let closed = matches!(event, SocketEvent::Closed);
+                if this.update_in(cx, |this, window, cx| this.on_socket(event, window, cx)).is_err() {
+                    return;
+                }
+                if closed {
+                    break;
+                }
+            }
+            // Try again shortly; the page tree and open page resynchronise on connect.
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update_in(cx, |this, window, cx| this.connect(window, cx));
+        }));
+    }
+
+    fn send(&self, msg: ClientMsg) {
+        if let Some(socket) = &self.socket {
+            socket.send(&msg);
+        }
+    }
+
+    fn on_socket(&mut self, event: SocketEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SocketEvent::Opened => {
+                let was_connected = std::mem::replace(&mut self.connected, true);
+                if let Some(org) = &self.org {
+                    self.send(ClientMsg::WatchOrg { org: org.id.clone() });
+                }
+                if let Main::Page(view) = &self.main {
+                    self.send(ClientMsg::Subscribe { page: view.read(cx).page.id.clone() });
+                }
+                if !was_connected {
+                    // Anything announced while disconnected was missed.
+                    self.reload_pages(window, cx);
+                }
+            }
+            SocketEvent::Closed => {
+                self.connected = false;
+                self.socket = None;
+            }
+            SocketEvent::Message(msg) => match msg {
+                ServerMsg::Snapshot { page, data } => self.deliver(&page, &data, true, window, cx),
+                ServerMsg::Update { page, data } => self.deliver(&page, &data, false, window, cx),
+                ServerMsg::TreeChanged { org } => {
+                    if self.org.as_ref().is_some_and(|current| current.id == org) {
+                        self.reload_pages(window, cx);
+                    }
+                }
+                ServerMsg::RelationsChanged { .. } => {
+                    if let Main::Page(view) = &self.main {
+                        view.update(cx, |view, cx| view.reload_relations(cx));
+                    }
+                }
+                ServerMsg::Presence { page, viewers } => {
+                    if let Main::Page(view) = &self.main {
+                        let others: Vec<Viewer> = viewers.into_iter().filter(|viewer| viewer.id != self.me.id).collect();
+                        view.update(cx, |view, cx| {
+                            if view.page.id == page {
+                                view.set_viewers(others, cx);
+                            }
+                        });
+                    }
+                }
+                ServerMsg::Error { message } => log::warn!("sync: {message}"),
+                ServerMsg::Pong => {}
+            },
+        }
+        cx.notify();
+    }
+
+    fn deliver(&mut self, page: &str, data: &str, snapshot: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Main::Page(view) = &self.main else { return };
+        let Some(bytes) = b64_decode(data) else { return };
+        view.update(cx, |view, cx| {
+            if view.page.id == page {
+                view.apply_remote(&bytes, snapshot, window, cx);
+            }
+        });
+    }
+
+    // ---- Organizations ----
+
+    fn select_org(&mut self, org: Org, window: &mut Window, cx: &mut Context<Self>) {
+        self.main_to_empty(cx);
+        self.record(true, cx);
+        self.enter_org(org, window, cx);
+    }
+
+    /// Makes `org` the current organization without leaving the screen that is open.
+    fn enter_org(&mut self, org: Org, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_page(cx);
+        net::save_setting(SETTING_ORG, Some(&org.id));
+        self.send(ClientMsg::WatchOrg { org: org.id.clone() });
+        self.org = Some(org);
+        self.pages.clear();
+        self.shared.clear();
+        self.expanded.clear();
+        self.reload_pages(window, cx);
+    }
+
+    /// Fetches the organizations again, e.g. after the administrator changed them.
+    fn reload_orgs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let me = api.get::<MeResponse>("/api/me").await;
+            let _ = this.update_in(cx, |this, window, cx| match me {
+                Ok(me) => {
+                    this.me = me.user;
+                    this.orgs = me.orgs;
+                    let current = this.org.as_ref().and_then(|org| this.orgs.iter().find(|o| o.id == org.id)).cloned();
+                    match (current, this.orgs.first().cloned()) {
+                        (Some(org), _) => this.org = Some(org),
+                        // The current organization is gone (or there was none):
+                        // fall back to the first one, staying on the open screen.
+                        (None, Some(first)) => this.enter_org(first, window, cx),
+                        (None, None) => {
+                            this.org = None;
+                            this.pages.clear();
+                            this.close_page(cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    // ---- Page tree ----
+
+    fn reload_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let pages = api.get::<Vec<PageMeta>>(&format!("/api/orgs/{}/pages", org.id)).await;
+            let shared = api.get::<Vec<Id>>(&format!("/api/orgs/{}/shares", org.id)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.org.as_ref().map(|o| &o.id) != Some(&org.id) {
+                    return; // the user switched organizations meanwhile
+                }
+                match pages.and_then(|pages| Ok((pages, shared?))) {
+                    Ok((pages, shared)) => {
+                        this.shared = shared.into_iter().collect();
+                        this.set_pages(pages, window, cx);
+                    }
+                    Err(error) => this.fail(error, window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_pages(&mut self, pages: Vec<PageMeta>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pages = pages;
+        if let Main::Page(view) = &self.main {
+            let open_id = view.read(cx).page.id.clone();
+            match self.pages.iter().find(|p| p.id == open_id).cloned() {
+                Some(meta) => {
+                    let pages = self.pages.clone();
+                    view.update(cx, |view, cx| view.set_tree(meta, &pages, window, cx));
+                }
+                // The open page was deleted, here or by someone else.
+                None => {
+                    self.close_page(cx);
+                    self.record(false, cx);
+                }
+            }
+        }
+        self.follow_wanted(window, cx);
+        cx.notify();
+    }
+
+    fn main_to_empty(&mut self, cx: &mut Context<Self>) {
+        self.close_page(cx);
+        self.main = Main::Empty;
+        self._admin_events = None;
+    }
+
+    /// Closes the open page, if any. The administration screen stays open.
+    fn close_page(&mut self, cx: &mut Context<Self>) {
+        if let Main::Page(view) = &self.main {
+            self.send(ClientMsg::Unsubscribe { page: view.read(cx).page.id.clone() });
+            self.main = Main::Empty;
+            self._page_events = None;
+        }
+        cx.notify();
+    }
+
+    /// Opens a page because the user asked for it here.
+    pub fn open_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let already_open = matches!(&self.main, Main::Page(view) if view.read(cx).page.id == id);
+        if self.show_page(id, Mode::Page, window, cx) && !already_open {
+            self.record(true, cx);
+        }
+    }
+
+    /// Shows a page of the current organization. Returns whether there is one.
+    fn show_page(&mut self, id: &str, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Main::Page(view) = &self.main
+            && view.read(cx).page.id == id
+        {
+            self.navigation_open = false;
+            // Back and Forward also move between a page and its whiteboard.
+            let view = view.clone();
+            if view.read(cx).is_board() != (mode == Mode::Board) {
+                view.update(cx, |view, cx| view.set_mode(mode, window, cx));
+            }
+            cx.notify();
+            return true;
+        }
+        let Some(meta) = self.pages.iter().find(|p| p.id == id).cloned() else { return false };
+        self.navigation_open = false;
+        self.main_to_empty(cx);
+        for ancestor in tree::ancestors(&self.pages, id) {
+            self.expanded.insert(ancestor.id.clone());
+        }
+        let (api, pages) = (self.api.clone(), self.pages.clone());
+        let view = cx.new(|cx| PageView::new(api, meta, &pages, mode, window, cx));
+        self._page_events = Some(cx.subscribe_in(&view, window, Self::on_page_event));
+        self.send(ClientMsg::Subscribe { page: id.to_owned() });
+        self.main = Main::Page(view);
+        self.hits = None;
+        cx.notify();
+        true
+    }
+
+    fn on_page_event(&mut self, view: &Entity<PageView>, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PageEvent::Outgoing(update) => {
+                let page = view.read(cx).page.id.clone();
+                self.send(ClientMsg::Update { page, data: b64_encode(update) });
+            }
+            PageEvent::Open(id) => self.open_page(&id.clone(), window, cx),
+            PageEvent::OpenTitle(title) => {
+                let wanted = links::normalize_title(title);
+                match self.pages.iter().find(|p| links::normalize_title(&p.title) == wanted).map(|p| p.id.clone()) {
+                    Some(id) => self.open_page(&id, window, cx),
+                    // A link to a page that does not exist yet creates it next to this one.
+                    None => {
+                        let parent = view.read(cx).page.parent_id.clone();
+                        self.create_page(parent, Some(title.clone()), window, cx);
+                    }
+                }
+            }
+            PageEvent::ShowNavigation => {
+                self.navigation_open = true;
+                cx.notify();
+            }
+            PageEvent::ModeChanged => self.record(true, cx),
+            PageEvent::Failed(error) => self.fail(error.clone(), window, cx),
+        }
+    }
+
+    /// Asks which page `id` should become a sub-page of, and moves it there.
+    fn choose_parent(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        // A page cannot go below itself or anything below it.
+        let below = tree::subtree_ids(&self.pages, &id);
+        let candidates: Vec<(Id, String)> =
+            self.pages.iter().filter(|p| !below.contains(&p.id)).map(|p| (p.id.clone(), p.title.clone())).collect();
+        let picker = cx.new(|cx| PagePicker::new(candidates, window, cx));
+        let subscription = cx.subscribe_in(&picker, window, move |this, _, Picked(parent): &Picked, window, cx| {
+            let request = MovePageRequest { parent_id: Some(parent.clone()), after_id: None, append: true };
+            this.move_page(id.clone(), request, window, cx);
+            this.picker = None;
+            window.close_dialog(cx);
+        });
+        self.picker = Some((picker.clone(), subscription));
+        window.open_dialog(cx, move |dialog, window, _| {
+            dialog.title("Move under…").width(ui::dialog_width(480., window)).child(picker.clone())
+        });
+    }
+
+    /// The actions for one page of the tree, for its right-click menu and
+    /// for the menu button a touch screen gets instead.
+    fn row_menu(menu: PopupMenu, view: &Entity<Self>, id: &Id, nested: bool, window: &mut Window) -> PopupMenu {
+        let item = |label: &'static str, id: &Id, act: fn(&mut Self, Id, &mut Window, &mut Context<Self>)| {
+            let id = id.clone();
+            PopupMenuItem::new(label)
+                .on_click(window.listener_for(view, move |this, _, window, cx| act(this, id.clone(), window, cx)))
+        };
+        menu.item(item("New sub-page", id, |this, id, window, cx| this.create_page(Some(id), None, window, cx)))
+            .item(item("Move under…", id, Self::choose_parent))
+            .when(nested, |menu| {
+                menu.item(item("Move to top level", id, |this, id, window, cx| {
+                    let request = MovePageRequest { parent_id: None, after_id: None, append: true };
+                    this.move_page(id, request, window, cx);
+                }))
+            })
+            .item(item("Share…", id, |this, id, window, cx| {
+                if let Some(page) = this.pages.iter().find(|p| p.id == id).cloned() {
+                    crate::share::open_share_dialog(this.api.clone(), page, window, cx);
+                }
+            }))
+            .separator()
+            .item(item("Delete…", id, Self::confirm_delete))
+    }
+
+    fn create_page(&mut self, parent: Option<Id>, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        let api = self.api.clone();
+        if let Some(parent) = &parent {
+            self.expanded.insert(parent.clone());
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let request = CreatePageRequest { parent_id: parent, title, markdown: None };
+            let created = api.post::<PageMeta>(&format!("/api/orgs/{}/pages", org.id), &request).await;
+            let _ = this.update_in(cx, |this, window, cx| match created {
+                Ok(page) => {
+                    let id = page.id.clone();
+                    if !this.pages.iter().any(|p| p.id == id) {
+                        this.pages.push(page);
+                    }
+                    this.open_page(&id, window, cx);
+                    if let Main::Page(view) = &this.main {
+                        view.update(cx, |view, cx| view.focus_title(window, cx));
+                    }
+                }
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_delete(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.pages.iter().find(|p| p.id == id) else { return };
+        let below = tree::subtree_ids(&self.pages, &id).len() - 1;
+        let title = page.title.clone();
+        let detail = match below {
+            0 => "It moves to the trash and can be restored from there.".to_owned(),
+            1 => "Its sub-page moves to the trash with it. Both can be restored from there.".to_owned(),
+            n => format!("Its {n} sub-pages move to the trash with it. All can be restored from there."),
+        };
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, id) = (view.clone(), id.clone());
+            alert
+                .confirm()
+                .title(format!("Delete “{title}”?"))
+                .description(detail.clone())
+                .ok_text("Delete")
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.delete_page(id.clone(), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn delete_page(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = api.delete(&format!("/api/pages/{id}")).await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok(()) => this.reload_pages(window, cx),
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn move_page(&mut self, id: Id, request: MovePageRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if request.parent_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if let Some(parent) = &request.parent_id {
+            self.expanded.insert(parent.clone());
+        }
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = api.post::<PageMeta>(&format!("/api/pages/{id}/move"), &request).await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok(_) => this.reload_pages(window, cx),
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    // ---- Search ----
+
+    fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_owned();
+        let Some(org) = self.org.clone() else { return };
+        if query.is_empty() {
+            self.hits = None;
+            self._search_task = None;
+            cx.notify();
+            return;
+        }
+        let api = self.api.clone();
+        // Replacing the task cancels the previous, now outdated, search.
+        self._search_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let path = format!("/api/orgs/{}/search?q={}", org.id, crate::page::percent_encode(&query));
+            let hits = api.get::<Vec<SearchHit>>(&path).await;
+            let _ = this.update_in(cx, |this, window, cx| match hits {
+                Ok(hits) => {
+                    this.hits = Some(hits);
+                    cx.notify();
+                }
+                Err(error) => this.fail(error, window, cx),
+            });
+        }));
+    }
+
+    // ---- Account ----
+
+    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            // Best effort: the local session is dropped either way.
+            let _ = api.post::<()>("/api/auth/logout", &()).await;
+            let _ = this.update(cx, |_, cx| cx.emit(SignedOut { notice: None }));
+        })
+        .detach();
+    }
+
+    fn open_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_open = matches!(self.main, Main::Admin(_));
+        self.show_admin(window, cx);
+        if !already_open {
+            self.record(true, cx);
+        }
+    }
+
+    fn show_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation_open = false;
+        self.close_page(cx);
+        let api = self.api.clone();
+        let me = self.me.clone();
+        let view = cx.new(|cx| AdminView::new(api, me, window, cx));
+        self._admin_events = Some(cx.subscribe_in(&view, window, |this, _, event: &crate::admin::AdminEvent, window, cx| match event {
+            crate::admin::AdminEvent::OrgsChanged => this.reload_orgs(window, cx),
+            crate::admin::AdminEvent::ShowNavigation => {
+                this.navigation_open = true;
+                cx.notify();
+            }
+            crate::admin::AdminEvent::Failed(error) => this.fail(error.clone(), window, cx),
+        }));
+        self.main = Main::Admin(view);
+        cx.notify();
+    }
+
+    // ---- Rendering ----
+
+    fn render_sidebar(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let org_name: SharedString =
+            self.org.as_ref().map_or_else(|| "No organization".into(), |org| org.name.clone().into());
+        let orgs = self.orgs.clone();
+        let is_admin = self.me.is_admin;
+        let has_org = self.org.is_some();
+
+        let org_switcher = Button::new("org-switcher")
+            .ghost()
+            .label(org_name)
+            .icon(IconName::ChevronsUpDown)
+            .dropdown_menu({
+                let view = view.clone();
+                move |mut menu, window, _| {
+                    for org in &orgs {
+                        let org = org.clone();
+                        menu = menu.item(PopupMenuItem::new(org.name.clone()).on_click(window.listener_for(
+                            &view,
+                            move |this, _, window, cx| this.select_org(org.clone(), window, cx),
+                        )));
+                    }
+                    if !orgs.is_empty() {
+                        menu = menu.separator();
+                    }
+                    if is_admin {
+                        menu = menu.item(PopupMenuItem::new("Administration").on_click(
+                            window.listener_for(&view, |this, _, window, cx| this.open_admin(window, cx)),
+                        ));
+                    }
+                    if has_org {
+                        menu = menu.item(PopupMenuItem::new("Trash").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| {
+                                if let Some(org) = this.org.clone() {
+                                    crate::trash::open_trash_dialog(this.api.clone(), org, window, cx);
+                                }
+                            },
+                        )));
+                    }
+                    let chosen = theme::choice();
+                    for choice in theme::Choice::ALL {
+                        menu = menu.item(
+                            PopupMenuItem::new(choice.label())
+                                .checked(choice == chosen)
+                                .on_click(move |_, window, cx| theme::choose(choice, window, cx)),
+                        );
+                    }
+                    menu = menu.separator();
+                    menu.item(PopupMenuItem::new("API tokens for agents").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
+                    )))
+                    .item(PopupMenuItem::new("Change password").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| crate::admin::open_password_dialog(this.api.clone(), window, cx),
+                    )))
+                    .item(
+                        PopupMenuItem::new("Sign out")
+                            .on_click(window.listener_for(&view, |this, _, window, cx| this.sign_out(window, cx))),
+                    )
+                }
+            });
+
+        let list = if let Some(hits) = &self.hits {
+            self.render_hits(hits, cx).into_any_element()
+        } else {
+            self.render_tree(compact, cx).into_any_element()
+        };
+        // On a narrow window the list covers what is open; this returns to it.
+        let can_close = compact && !matches!(self.main, Main::Empty);
+
+        v_flex()
+            .h_full()
+            .when(compact, |this| this.w_full())
+            .when(!compact, |this| {
+                this.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1().border_color(cx.theme().sidebar_border)
+            })
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_1()
+                    .justify_between()
+                    .child(div().flex_1().min_w_0().child(org_switcher))
+                    .when(self.org.is_some(), |this| {
+                        this.child(
+                            Button::new("new-page")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Plus)
+                                .tooltip("New page")
+                                .on_click(cx.listener(|this, _, window, cx| this.create_page(None, None, window, cx))),
+                        )
+                    })
+                    .when(can_close, |this| {
+                        this.child(Button::new("close-navigation").ghost().small().icon(IconName::Close).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.navigation_open = false;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
+            .when(self.org.is_some(), |this| {
+                this.child(div().px_2().pb_2().child(
+                    Input::new(&self.search).small().cleanable(true).prefix(Icon::new(IconName::Search).small()),
+                ))
+            })
+            .child(list)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().size_2().rounded_full().bg(if self.connected {
+                        cx.theme().success
+                    } else {
+                        cx.theme().warning
+                    }))
+                    .child(if self.connected { "Synced" } else { "Reconnecting…" })
+                    .child(div().flex_1())
+                    .child(self.me.display_name.clone()),
+            )
+    }
+
+    fn render_hits(&self, hits: &[SearchHit], cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().id("search-hits").flex_1().min_h_0().px_2().gap_1().overflow_y_scrollbar();
+        if hits.is_empty() {
+            list = list.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No pages match."));
+        }
+        for hit in hits {
+            let id = hit.page.id.clone();
+            list = list.child(
+                v_flex()
+                    .id(SharedString::from(format!("hit-{id}")))
+                    .p_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().sidebar_accent))
+                    .child(div().text_sm().font_medium().child(hit.page.title.clone()))
+                    .when(!hit.snippet.is_empty(), |this| {
+                        this.child(
+                            div().text_xs().text_color(cx.theme().muted_foreground).line_clamp(2).child(hit.snippet.clone()),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_page(&id, window, cx))),
+            );
+        }
+        list
+    }
+
+    fn render_tree(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = match &self.main {
+            Main::Page(view) => Some(view.read(cx).page.id.clone()),
+            _ => None,
+        };
+        let rows = tree::flatten(&self.pages, |id| self.expanded.contains(id));
+        let siblings = tree::children_map(&self.pages);
+        let mut list = v_flex().id("page-tree").flex_1().min_h_0().px_2().overflow_y_scrollbar();
+
+        if self.org.is_none() {
+            let hint = if self.me.is_admin {
+                "Create an organization under Administration to get started."
+            } else {
+                "You are not a member of any organization yet. Ask an administrator to add you."
+            };
+            return list.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child(hint));
+        }
+        if rows.is_empty() {
+            list = list.child(
+                div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No pages yet. Create the first one with +."),
+            );
+        }
+        for row in &rows {
+            // The sibling this row follows, for dropping "just above this row".
+            let previous = siblings
+                .get(&row.page.parent_id.as_deref())
+                .and_then(|group| {
+                    let at = group.iter().position(|p| p.id == row.page.id)?;
+                    at.checked_sub(1).map(|i| group[i].id.clone())
+                });
+            let selected = selected.as_deref() == Some(row.page.id.as_str());
+            list = list.child(self.render_row(row, selected, previous, compact, cx));
+        }
+        // Dropping below the list moves a page to the end of the top level.
+        list.child(
+            div()
+                .id("tree-end")
+                .flex_1()
+                .min_h(px(48.))
+                .drag_over::<DraggedPage>(|style, _, _, cx| style.border_t_2().border_color(cx.theme().drag_border))
+                .on_drop(cx.listener(|this, dragged: &DraggedPage, window, cx| {
+                    let request = MovePageRequest { parent_id: None, after_id: None, append: true };
+                    this.move_page(dragged.id.clone(), request, window, cx);
+                })),
+        )
+    }
+
+    fn render_row(
+        &self,
+        row: &TreeRow<'_>,
+        selected: bool,
+        previous: Option<Id>,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let nested = row.page.parent_id.is_some();
+        let is_shared = self.shared.contains(&row.page.id);
+        let id = row.page.id.clone();
+        let parent = row.page.parent_id.clone();
+        let title: SharedString = row.page.title.clone().into();
+        let expanded = self.expanded.contains(&id);
+        let view = cx.entity();
+
+        let toggle = if row.has_children {
+            let id = id.clone();
+            Button::new(SharedString::from(format!("toggle-{id}")))
+                .ghost()
+                .xsmall()
+                .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.expanded.remove(&id) {
+                        this.expanded.insert(id.clone());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div().w(px(20.)).flex_shrink_0().into_any_element()
+        };
+
+        let item = h_flex()
+            .id(SharedString::from(format!("page-{id}")))
+            .group("page-row")
+            // Taller where rows are pressed with a finger.
+            .h(px(if compact { 40. } else { 30. }))
+            .pl(px(4. + row.depth as f32 * 16.))
+            .pr_1()
+            .gap_1()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .when(selected, |this| this.bg(cx.theme().sidebar_accent).font_medium())
+            .hover(|style| style.bg(cx.theme().sidebar_accent))
+            .child(toggle)
+            .child(Icon::new(IconName::FileText).small().flex_shrink_0().text_color(cx.theme().muted_foreground))
+            .child(div().flex_1().min_w_0().pl_1().truncate().child(title.clone()))
+            .when(is_shared, |this| {
+                this.child(
+                    Icon::new(IconName::Globe).xsmall().flex_shrink_0().text_color(cx.theme().muted_foreground),
+                )
+            })
+            // Hovering reveals the shortcut for a sub-page. A touch screen
+            // has no hover and no right click, so there the whole menu sits
+            // behind a button that is always shown.
+            .when(!compact, |this| {
+                this.child(div().invisible().group_hover("page-row", |style| style.visible()).child({
+                    let id = id.clone();
+                    Button::new(SharedString::from(format!("add-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip("New sub-page")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.create_page(Some(id.clone()), None, window, cx);
+                        }))
+                }))
+            })
+            .when(compact, |this| {
+                let (view, id) = (view.clone(), id.clone());
+                this.child(
+                    Button::new(SharedString::from(format!("menu-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(IconName::EllipsisVertical)
+                        .dropdown_menu(move |menu, window, _| Self::row_menu(menu, &view, &id, nested, window)),
+                )
+            })
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, window, cx| this.open_page(&id, window, cx)
+            }))
+            .on_drag(DraggedPage { id: id.clone(), title }, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            // Dropping on a row makes the dragged page its last sub-page.
+            .drag_over::<DraggedPage>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener({
+                let id = id.clone();
+                move |this, dragged: &DraggedPage, window, cx| {
+                    let request = MovePageRequest { parent_id: Some(id.clone()), after_id: None, append: true };
+                    this.move_page(dragged.id.clone(), request, window, cx);
+                }
+            }))
+            .context_menu({
+                let id = id.clone();
+                move |menu, window, _| Self::row_menu(menu, &view, &id, nested, window)
+            });
+
+        // A thin strip over the row's top edge: dropping there places the
+        // dragged page as a sibling just above this row.
+        let insert_above = div()
+            .id(SharedString::from(format!("above-{id}")))
+            .absolute()
+            .top(px(-2.))
+            .left_0()
+            .right_0()
+            .h(px(6.))
+            .drag_over::<DraggedPage>(|style, _, _, cx| style.border_t_2().border_color(cx.theme().drag_border))
+            .on_drop(cx.listener(move |this, dragged: &DraggedPage, window, cx| {
+                if previous.as_deref() == Some(dragged.id.as_str()) {
+                    return; // already directly above
+                }
+                let request = MovePageRequest { parent_id: parent.clone(), after_id: previous.clone(), append: false };
+                this.move_page(dragged.id.clone(), request, window, cx);
+            }));
+
+        div().relative().child(item).child(insert_above)
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = ui::is_compact(window);
+        let nothing_open = matches!(self.main, Main::Empty);
+        if compact && (self.navigation_open || nothing_open) {
+            // The page list is the whole screen until something is opened from it.
+            return self.render_sidebar(true, cx).into_any_element();
+        }
+        let main = match &self.main {
+            Main::Page(view) => view.clone().into_any_element(),
+            Main::Admin(view) => view.clone().into_any_element(),
+            Main::Empty => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(IconName::FileText).size_8())
+                .child(if self.org.is_some() { "Select a page, or create one with +." } else { "No organization selected." })
+                .into_any_element(),
+        };
+        h_flex()
+            .size_full()
+            .when(!compact, |this| this.child(self.render_sidebar(false, cx)))
+            .child(div().flex_1().min_w_0().h_full().child(main))
+            .into_any_element()
+    }
+}

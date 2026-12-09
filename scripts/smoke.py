@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""End-to-end check of a running ClownNotes server over REST and MCP.
+
+Usage: smoke.py BASE_URL ADMIN_USER ADMIN_PASSWORD
+Creates its own organization and users, so it is safe to run repeatedly.
+"""
+import json
+import sys
+import urllib.error
+import urllib.request
+import uuid
+
+base, admin_user, admin_password = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
+failures = []
+
+
+def call(method, path, body=None, token=None, expect=200):
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(base + path, data=data, method=method)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status, raw = error.code, error.read()
+    if status != expect:
+        raise AssertionError(f"{method} {path}: expected {expect}, got {status}: {raw[:300]!r}")
+    return json.loads(raw) if raw else None
+
+
+def check(name, condition, detail=""):
+    print(("ok   " if condition else "FAIL ") + name + (f"  {detail}" if detail and not condition else ""))
+    if not condition:
+        failures.append(name)
+
+
+rpc_id = 0
+
+
+def mcp(token, method, params=None, expect=200):
+    global rpc_id
+    rpc_id += 1
+    return call("POST", "/mcp", {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params or {}}, token, expect)
+
+
+def tool(token, name, **arguments):
+    result = mcp(token, "tools/call", {"name": name, "arguments": arguments})["result"]
+    text = result["content"][0]["text"]
+    return result["isError"], text
+
+
+suffix = uuid.uuid4().hex[:6]
+admin = call("POST", "/api/auth/login", {"username": admin_user, "password": admin_password})["token"]
+call("POST", "/api/auth/login", {"username": admin_user, "password": "definitely wrong"}, expect=400)
+call("GET", "/api/me", expect=401)
+
+# Accounts and organizations: only the administrator creates them.
+org = call("POST", "/api/admin/orgs", {"name": f"Smoke {suffix}"}, admin)
+other_org = call("POST", "/api/admin/orgs", {"name": f"Other {suffix}"}, admin)
+member = call("POST", "/api/admin/users", {"username": f"member-{suffix}", "password": "member-pass-1"}, admin)
+outsider = call("POST", "/api/admin/users", {"username": f"outsider-{suffix}", "password": "outsider-pass-1"}, admin)
+call("POST", f"/api/admin/orgs/{org['id']}/members", {"user_id": member["id"]}, admin)
+user = call("POST", "/api/auth/login", {"username": member["username"], "password": "member-pass-1"})["token"]
+stranger = call("POST", "/api/auth/login", {"username": outsider["username"], "password": "outsider-pass-1"})["token"]
+call("POST", "/api/admin/orgs", {"name": "nope"}, user, expect=403)
+call("GET", "/api/admin/users", token=user, expect=403)
+me = call("GET", "/api/me", token=user)
+check("member sees only their organization", [o["id"] for o in me["orgs"]] == [org["id"]])
+call("GET", f"/api/orgs/{org['id']}/pages", token=stranger, expect=403)
+
+# The page tree.
+pages_url = f"/api/orgs/{org['id']}/pages"
+project = call("POST", pages_url, {"title": "Project"}, user)
+spec = call("POST", pages_url, {"title": "Spec", "parent_id": project["id"], "markdown": "Built on [[Roadmap]] and [[Ghost]]."}, user)
+roadmap = call("POST", pages_url, {"title": "Roadmap", "parent_id": project["id"]}, user)
+notes = call("POST", pages_url, {"title": "Notes"}, user)
+call("GET", f"/api/pages/{spec['id']}", token=stranger, expect=403)
+call("POST", f"/api/pages/{project['id']}/move", {"parent_id": spec["id"], "append": True}, user, expect=400)
+call("POST", f"/api/pages/{notes['id']}/move", {"parent_id": spec["id"], "append": True}, user)
+detail = call("GET", f"/api/pages/{notes['id']}", token=user)
+check("moved page has the full ancestor chain", [a["title"] for a in detail["relations"]["ancestors"]] == ["Project", "Spec"])
+tree = call("GET", pages_url, token=user)
+check("tree lists every page", len(tree) == 4)
+
+# Links and backlinks.
+detail = call("GET", f"/api/pages/{spec['id']}", token=user)
+out = detail["relations"]["outgoing"]
+check("wikilink resolves to the page", any(r["page"] and r["page"]["id"] == roadmap["id"] for r in out))
+check("missing link target is reported", any(r["page"] is None and r["target_title"] == "Ghost" for r in out))
+back = call("GET", f"/api/pages/{roadmap['id']}/relations", token=user)["incoming"]
+check("backlink is found", [r["page"]["title"] for r in back] == ["Spec"])
+call("PATCH", f"/api/pages/{roadmap['id']}", {"title": "Roadmap 2027"}, user)
+detail = call("GET", f"/api/pages/{spec['id']}", token=user)
+check("renaming a page rewrites links to it", "[[Roadmap 2027]]" in detail["markdown"], detail["markdown"])
+hits = call("GET", f"/api/orgs/{org['id']}/search?q=roadmap", token=user)
+check("search finds title and body matches", {h["page"]["title"] for h in hits} == {"Roadmap 2027", "Spec"})
+
+# Trash and restore.
+call("DELETE", f"/api/pages/{spec['id']}", token=user)
+check("deleting a page removes its sub-pages", len(call("GET", pages_url, token=user)) == 2)
+trash = call("GET", f"/api/orgs/{org['id']}/trash", token=user)
+check("trash lists the deleted root", [t["id"] for t in trash] == [spec["id"]])
+call("POST", f"/api/pages/{spec['id']}/restore", token=user)
+check("restore brings the subtree back", len(call("GET", pages_url, token=user)) == 4)
+
+# MCP with a personal API token.
+api = call("POST", "/api/tokens", {"name": "smoke agent"}, user)["token"]
+call("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, expect=401)
+init = mcp(api, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}})["result"]
+check("MCP initialize echoes the protocol version", init["protocolVersion"] == "2025-06-18" and "tools" in init["capabilities"])
+call("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, api, expect=202)
+names = [t["name"] for t in mcp(api, "tools/list")["result"]["tools"]]
+check("MCP lists its tools", "get_whiteboard" in names and "get_page_relations" in names, str(names))
+error, text = tool(api, "list_orgs")
+check("MCP list_orgs is scoped to the user", not error and [o["id"] for o in json.loads(text)] == [org["id"]])
+error, text = tool(api, "get_page_tree", org_id=org["id"])
+check("MCP outline shows the hierarchy", "- Project" in text and "\n  - Spec" in text and "\n    - Notes" in text, text)
+error, _ = tool(api, "get_page_tree", org_id=other_org["id"])
+check("MCP refuses another organization", error)
+error, text = tool(api, "create_page", org_id=org["id"], title="Risks", parent_id=project["id"], markdown="Tracked in [[Spec]].")
+risks = json.loads(text)
+error, text = tool(api, "whiteboard_connect", page_id=project["id"], **{"from": spec["id"], "to": roadmap["id"]}, label="implements")
+check("MCP connects two pages on a whiteboard", not error, text)
+error, text = tool(api, "whiteboard_add_card", page_id=project["id"], text="Is the scope right?")
+note_id = json.loads(text)["node_id"]
+error, text = tool(api, "whiteboard_connect", page_id=project["id"], **{"from": note_id, "to": risks["id"]}, label="question for")
+check("MCP connects a text note to a page", not error, text)
+error, text = tool(api, "whiteboard_connect", page_id=project["id"], **{"from": "nope", "to": risks["id"]})
+check("MCP rejects an unknown endpoint", error)
+error, text = tool(api, "get_whiteboard", page_id=project["id"])
+board = json.loads(text)
+check("MCP whiteboard has cards and connectors", len(board["nodes"]) == 4 and len(board["edges"]) == 2, text)
+check("MCP whiteboard relations are readable", "Spec -[implements]-> Roadmap 2027" in board["relations"], str(board["relations"]))
+error, text = tool(api, "get_page_relations", page_id=roadmap["id"])
+incoming = json.loads(text)["relations"]["incoming"]
+check(
+    "MCP relations include the whiteboard connection",
+    any(r["kind"] == "board_edge" and r.get("label") == "implements" and r["on_whiteboard_of"]["title"] == "Project" for r in incoming),
+    text,
+)
+error, text = tool(api, "get_org_graph", org_id=org["id"])
+graph = json.loads(text)
+kinds = {e["kind"] for e in graph["edges"]}
+check("MCP graph has every kind of connection", kinds == {"parent", "wikilink", "board_card", "board_edge"}, str(kinds))
+error, text = tool(api, "update_page", page_id=risks["id"], append_markdown="Second line.")
+error, text = tool(api, "get_page", page_id=risks["id"])
+page = json.loads(text)
+check("MCP append keeps the existing body", page["markdown"] == "Tracked in [[Spec]].\nSecond line." and page["path"] == ["Project"], text)
+board = call("GET", f"/api/pages/{project['id']}/board", token=user)
+check("REST board matches MCP edits", len(board["nodes"]) == 4 and len(board["edges"]) == 2)
+
+# Public links: a page and its sub-pages, readable without an account.
+call("GET", f"/api/pages/{spec['id']}/share", expect=401)
+call("POST", f"/api/pages/{spec['id']}/share", {}, stranger, expect=403)
+share = call("POST", f"/api/pages/{spec['id']}/share", {}, user)
+check("sharing gives a link that covers the sub-pages", share["token"].startswith("cnl_") and share["page_count"] == 2, str(share))
+shared = call("GET", f"/api/public/{share['token']}")
+check("a public link lists the page and its sub-pages only", {p["title"] for p in shared["pages"]} == {"Spec", "Notes"}, str(shared))
+check("a public page comes with its document", bool(call("GET", f"/api/public/{share['token']}/pages/{spec['id']}")["snapshot"]))
+call("GET", f"/api/public/{share['token']}/pages/{roadmap['id']}", expect=404)
+call("DELETE", f"/api/pages/{spec['id']}/share", token=user)
+call("GET", f"/api/public/{share['token']}", expect=404)
+check("the server names itself for clients hosted elsewhere", call("GET", "/api/info")["name"] == "clownnotes")
+
+# Clean up what this run created.
+call("DELETE", f"/api/admin/orgs/{org['id']}", token=admin)
+call("DELETE", f"/api/admin/orgs/{other_org['id']}", token=admin)
+for account in (member, outsider):
+    call("PATCH", f"/api/admin/users/{account['id']}", {"disabled": True}, admin)
+call("GET", "/api/me", token=user, expect=401)
+
+print(f"\n{len(failures)} failed" if failures else "\nall checks passed")
+sys.exit(1 if failures else 0)

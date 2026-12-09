@@ -1,0 +1,300 @@
+//! Live page documents.
+//!
+//! The hub keeps the CRDT document of every page that is open somewhere,
+//! merges updates into it, persists them, re-derives the search text and the
+//! relation indexes, and fans updates out to the other subscribers.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use clown_core::doc::DocError;
+use clown_core::links::parse_links;
+use clown_core::proto::ServerMsg;
+use clown_core::{Id, PageDoc, PageMeta, Viewer};
+use tokio::sync::broadcast;
+
+use crate::error::AppResult;
+use crate::store::Store;
+
+/// Stored updates are folded into a snapshot once this many have accumulated.
+const COMPACT_AFTER: usize = 200;
+
+/// Origin id used for changes made by the server itself (REST and MCP edits).
+pub const SERVER_ORIGIN: u64 = 0;
+
+#[derive(Clone)]
+pub struct DocUpdate {
+    /// The connection that produced the update; it is not echoed back there.
+    pub origin: u64,
+    pub data: Arc<Vec<u8>>,
+}
+
+/// A notice for every client watching an organization.
+#[derive(Clone)]
+pub struct OrgEvent {
+    pub org_id: Id,
+    pub msg: ServerMsg,
+}
+
+pub struct Live {
+    pub page_id: Id,
+    pub org_id: Id,
+    doc: Mutex<PageDoc>,
+    pub updates: broadcast::Sender<DocUpdate>,
+    /// Updates stored since the last snapshot.
+    pending: AtomicUsize,
+}
+
+/// Who has a page open, announced whenever that changes.
+#[derive(Clone)]
+pub struct PresenceEvent {
+    pub page_id: Id,
+    pub viewers: Vec<Viewer>,
+}
+
+pub struct Hub {
+    store: Arc<Store>,
+    docs: Mutex<HashMap<Id, Arc<Live>>>,
+    pub events: broadcast::Sender<OrgEvent>,
+    /// Per page, the connections that have it open and whose they are.
+    viewers: Mutex<HashMap<Id, Vec<(u64, Viewer)>>>,
+    pub presence: broadcast::Sender<PresenceEvent>,
+}
+
+fn distinct(list: &[(u64, Viewer)]) -> Vec<Viewer> {
+    let mut viewers: Vec<Viewer> = Vec::new();
+    for (_, viewer) in list {
+        if !viewers.iter().any(|v| v.id == viewer.id) {
+            viewers.push(viewer.clone());
+        }
+    }
+    viewers
+}
+
+impl Hub {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            docs: Mutex::new(HashMap::new()),
+            events: broadcast::channel(1024).0,
+            viewers: Mutex::new(HashMap::new()),
+            presence: broadcast::channel(256).0,
+        }
+    }
+
+    /// Records that a connection opened a page and tells everyone on it.
+    pub fn join(&self, page_id: &str, connection: u64, viewer: Viewer) {
+        self.change_viewers(page_id, |list| {
+            list.retain(|(c, _)| *c != connection);
+            list.push((connection, viewer));
+        });
+    }
+
+    /// Records that a connection closed a page and tells everyone on it.
+    pub fn leave(&self, page_id: &str, connection: u64) {
+        self.change_viewers(page_id, |list| list.retain(|(c, _)| *c != connection));
+    }
+
+    /// The people on a page, each once however many windows they have open.
+    pub fn viewers(&self, page_id: &str) -> Vec<Viewer> {
+        let all = self.viewers.lock().unwrap_or_else(|p| p.into_inner());
+        distinct(all.get(page_id).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    fn change_viewers(&self, page_id: &str, change: impl FnOnce(&mut Vec<(u64, Viewer)>)) {
+        let viewers = {
+            let mut all = self.viewers.lock().unwrap_or_else(|p| p.into_inner());
+            let list = all.entry(page_id.to_owned()).or_default();
+            change(list);
+            let viewers = distinct(list);
+            if list.is_empty() {
+                all.remove(page_id);
+            }
+            viewers
+        };
+        let _ = self.presence.send(PresenceEvent { page_id: page_id.to_owned(), viewers });
+    }
+
+    pub fn notify(&self, org_id: &str, msg: ServerMsg) {
+        // Sending fails only when nobody is connected, which is fine.
+        let _ = self.events.send(OrgEvent { org_id: org_id.to_owned(), msg });
+    }
+
+    /// The live document of a page, loaded from storage on first use.
+    pub fn open(&self, page: &PageMeta) -> AppResult<Arc<Live>> {
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = docs.get(&page.id) {
+            return Ok(live.clone());
+        }
+        let (snapshot, updates) = self.store.load_doc(&page.id)?;
+        let doc = PageDoc::from_bytes(&snapshot)?;
+        for update in &updates {
+            // A stored update that no longer imports must not make the page
+            // unopenable; everything that does import is kept.
+            if let Err(e) = doc.import(update) {
+                tracing::error!("page {}: skipping a stored update that failed to import: {e}", page.id);
+            }
+        }
+        let live = Arc::new(Live {
+            page_id: page.id.clone(),
+            org_id: page.org_id.clone(),
+            doc: Mutex::new(doc),
+            updates: broadcast::channel(256).0,
+            pending: AtomicUsize::new(updates.len()),
+        });
+        docs.insert(page.id.clone(), live.clone());
+        Ok(live)
+    }
+
+    /// Merges an update received from a client.
+    pub fn apply_remote(&self, live: &Live, data: Vec<u8>, origin: u64) -> AppResult<()> {
+        let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
+        doc.import(&data)?;
+        self.after_change(live, &doc, data, origin)
+    }
+
+    /// Changes a page's document on the server and distributes the result.
+    pub fn edit<T>(
+        &self,
+        page: &PageMeta,
+        change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
+    ) -> AppResult<T> {
+        let live = self.open(page)?;
+        let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
+        let before = doc.version();
+        let out = change(&doc)?;
+        let update = doc.updates_since(&before);
+        if !update.is_empty() {
+            self.after_change(&live, &doc, update, SERVER_ORIGIN)?;
+        }
+        Ok(out)
+    }
+
+    /// Reads from a page's document.
+    pub fn read<T>(&self, page: &PageMeta, read: impl FnOnce(&PageDoc) -> T) -> AppResult<T> {
+        let live = self.open(page)?;
+        let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(read(&doc))
+    }
+
+    pub fn snapshot(&self, live: &Live) -> Vec<u8> {
+        live.doc.lock().unwrap_or_else(|p| p.into_inner()).snapshot()
+    }
+
+    // Runs with the document locked, so storage order matches merge order.
+    fn after_change(&self, live: &Live, doc: &PageDoc, update: Vec<u8>, origin: u64) -> AppResult<()> {
+        self.store.append_update(&live.page_id, &update)?;
+        let markdown = doc.text();
+        let relations_changed =
+            self.store.set_derived(&live.page_id, &markdown, &parse_links(&markdown), &doc.board())?;
+        let _ = live.updates.send(DocUpdate { origin, data: Arc::new(update) });
+        if relations_changed {
+            self.notify(&live.org_id, ServerMsg::RelationsChanged { page: live.page_id.clone() });
+        }
+        if live.pending.fetch_add(1, Ordering::Relaxed) + 1 >= COMPACT_AFTER {
+            self.store.compact_doc(&live.page_id, &doc.snapshot())?;
+            live.pending.store(0, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Snapshots documents with stored updates and forgets the ones nobody
+    /// has open. Called periodically and at shutdown.
+    pub fn flush(&self) {
+        let lives: Vec<Arc<Live>> =
+            self.docs.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        for live in &lives {
+            if live.pending.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
+            match self.store.compact_doc(&live.page_id, &doc.snapshot()) {
+                Ok(()) => live.pending.store(0, Ordering::Relaxed),
+                Err(e) => tracing::error!("page {}: snapshot failed: {e:?}", live.page_id),
+            }
+        }
+        drop(lives);
+        self.docs.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, live| {
+            // The map holds one reference; any other belongs to a connection
+            // or a request that is using the document right now.
+            Arc::strong_count(live) > 1 || live.pending.load(Ordering::Relaxed) > 0
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clown_core::{BoardEdge, BoardNode, LinkKind, NodeKind};
+
+    #[test]
+    fn edits_persist_reindex_and_survive_a_restart() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let user = store.create_user("ann", "", "hash", true).unwrap();
+        let org = store.create_org("Acme").unwrap();
+        let a = store.create_page(&org.id, None, "Alpha", &user.id).unwrap();
+        let b = store.create_page(&org.id, None, "Beta", &user.id).unwrap();
+
+        let hub = Hub::new(store.clone());
+        let mut events = hub.events.subscribe();
+        let live = hub.open(&a).unwrap();
+        let mut updates = live.updates.subscribe();
+
+        // A client edits its own replica and sends the update.
+        let client = PageDoc::from_bytes(&hub.snapshot(&live)).unwrap();
+        let base = client.version();
+        client.set_text("Linked to [[Beta]]").unwrap();
+        hub.apply_remote(&live, client.updates_since(&base), 7).unwrap();
+        assert_eq!(updates.try_recv().unwrap().origin, 7);
+        assert!(matches!(events.try_recv().unwrap().msg, ServerMsg::RelationsChanged { .. }));
+        assert_eq!(store.markdown(&a.id).unwrap(), "Linked to [[Beta]]");
+        assert_eq!(store.relations(&b).unwrap().incoming.len(), 1);
+
+        // A server-side edit reaches the client as an update it can merge.
+        hub.edit(&a, |doc| {
+            doc.put_node(&BoardNode {
+                id: "n1".into(),
+                kind: NodeKind::Page,
+                page_id: Some(b.id.clone()),
+                text: String::new(),
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                color: None,
+            })?;
+            doc.put_node(&BoardNode {
+                id: "n2".into(),
+                kind: NodeKind::Text,
+                page_id: None,
+                text: "idea".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                color: None,
+            })?;
+            doc.put_edge(&BoardEdge { id: "e1".into(), from: "n2".into(), to: "n1".into(), label: "about".into() })
+        })
+        .unwrap();
+        let pushed = updates.try_recv().unwrap();
+        assert_eq!(pushed.origin, SERVER_ORIGIN);
+        client.import(&pushed.data).unwrap();
+        assert_eq!(client.board().edges.len(), 1);
+        let incoming = store.relations(&b).unwrap().incoming;
+        assert!(incoming.iter().any(|r| r.kind == LinkKind::BoardEdge && r.target_title.as_deref() == Some("idea")));
+
+        // An edit that changes nothing produces no update.
+        hub.edit(&a, |doc| doc.set_text("Linked to [[Beta]]").map(|_| ())).unwrap();
+        assert!(updates.try_recv().is_err());
+
+        // Everything is still there after the documents are dropped from memory.
+        drop((live, updates));
+        hub.flush();
+        assert!(hub.docs.lock().unwrap().is_empty());
+        let reopened = Hub::new(store.clone());
+        let text = reopened.read(&a, |doc| (doc.text(), doc.board().nodes.len())).unwrap();
+        assert_eq!(text, ("Linked to [[Beta]]".to_owned(), 2));
+    }
+}
