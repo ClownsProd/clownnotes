@@ -33,6 +33,9 @@ const MIN_W: f64 = 180.;
 const UNMEASURED_H: f32 = 120.;
 const MIN_ZOOM: f32 = 0.2;
 const MAX_ZOOM: f32 = 3.;
+/// How far from a connector, on screen, a click or a tap still selects it.
+const EDGE_REACH_MOUSE: f32 = 8.;
+const EDGE_REACH_TOUCH: f32 = 22.;
 /// How far in from a selected card's right edge a touch still counts as
 /// being on its connector dot.
 const TOUCH_DOT_REACH: f32 = 36.;
@@ -189,6 +192,24 @@ impl Curve {
         (at(self.from.0, self.c1.0, self.c2.0, self.to.0), at(self.from.1, self.c1.1, self.c2.1, self.to.1))
     }
 
+    fn point(&self, t: f32) -> (f32, f32) {
+        let u = 1. - t;
+        let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+        (
+            a * self.from.0 + b * self.c1.0 + c * self.c2.0 + d * self.to.0,
+            a * self.from.1 + b * self.c1.1 + c * self.c2.1 + d * self.to.1,
+        )
+    }
+
+    /// Whether `at` is within `reach` of the curve.
+    fn passes_near(&self, at: (f32, f32), reach: f32) -> bool {
+        let points: Vec<(f64, f64)> = (0..=32)
+            .map(|step| self.point(step as f32 / 32.))
+            .map(|(x, y)| (x as f64, y as f64))
+            .collect();
+        near_line(&points, (at.0 as f64, at.1 as f64), reach as f64)
+    }
+
     /// The direction the curve arrives in, as a unit vector.
     fn arrival(&self) -> (f32, f32) {
         let (mut dx, mut dy) = (self.to.0 - self.c2.0, self.to.1 - self.c2.1);
@@ -299,6 +320,31 @@ impl PageView {
     }
 
     /// Pointer position relative to the surface's corner.
+    /// The connector at a point on screen, the topmost when several are.
+    /// With `line` false only its label (or dot) counts, which sits above
+    /// the cards; its line runs beneath them.
+    fn edge_at(&self, position: Point<Pixels>, reach: f32, line: bool) -> Option<Id> {
+        let at = self.surface_point(position);
+        let zoom = self.board.zoom;
+        let (board, cards) = self.board_cards();
+        let rect_of = |id: &str| cards.iter().find(|n| n.id == id).map(|n| self.node_rect(n));
+        board
+            .edges
+            .iter()
+            .rev()
+            .find(|edge| {
+                let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else { return false };
+                let curve = Curve::between(from, to, Hsla::default());
+                let middle = curve.middle();
+                // Roughly the label's size, as it is drawn on the middle.
+                let half_width = (edge.label.chars().count().max(1) as f32 * 3.5 + 8.).min(80.) * zoom;
+                let on_label = (at.0 - middle.0).abs() <= half_width.max(reach)
+                    && (at.1 - middle.1).abs() <= (11. * zoom).max(reach);
+                on_label || line && curve.passes_near(at, reach)
+            })
+            .map(|edge| edge.id.clone())
+    }
+
     fn surface_point(&self, position: Point<Pixels>) -> (f32, f32) {
         let origin = self.board.bounds.get().origin;
         (f(position.x - origin.x), f(position.y - origin.y))
@@ -530,7 +576,11 @@ impl PageView {
                 Drag::Erase
             }
             _ => {
-                self.board.selected = None;
+                self.board.selected = if self.board.tool == Tool::Select && !self.read_only() {
+                    self.edge_at(position, EDGE_REACH_MOUSE, true).map(Selected::Edge)
+                } else {
+                    None
+                };
                 Drag::Pan { start: position, pan: self.board.pan, middle: false }
             }
         });
@@ -673,7 +723,12 @@ impl PageView {
                 let (_, cards) = self.board_cards();
                 let hit = cards.iter().rev().find(|node| self.node_rect(node).contains(at)).cloned();
                 let drawing = matches!(self.board.tool, Tool::Pen | Tool::Eraser) && !self.read_only();
-                if hit.is_none() && !drawing && self.board.tool != Tool::Note {
+                // A connector's label is above the cards: a tap on it selects
+                // the connector when the touch ends, as on the empty surface.
+                let on_label = self.board.tool == Tool::Select
+                    && !self.read_only()
+                    && self.edge_at(start, EDGE_REACH_TOUCH / 2., false).is_some();
+                if (hit.is_none() || on_label) && !drawing && self.board.tool != Tool::Note {
                     // The surface pans in every direction at once; the
                     // platform's own panning keeps to one axis.
                     self.board.drag = Some(Drag::Pan { start, pan: self.board.pan, middle: false });
@@ -712,11 +767,17 @@ impl PageView {
             }
             TouchPhase::Ended => {
                 let Some(drag) = &self.board.drag else { return false };
-                // A tap on the empty surface lets go of the selection.
+                // A tap on a connector selects it; on the empty surface it
+                // lets go of the selection.
                 if let Drag::Pan { start, .. } = drag
                     && (f(event.position.x - start.x).abs() + f(event.position.y - start.y).abs()) < 8.
                 {
-                    self.board.selected = None;
+                    let start = *start;
+                    self.board.selected = if self.board.tool == Tool::Select && !self.read_only() {
+                        self.edge_at(start, EDGE_REACH_TOUCH, true).map(Selected::Edge)
+                    } else {
+                        None
+                    };
                     self.stop_note_edit(cx);
                 }
                 self.board_pointer_released(event.position, cx);
@@ -1384,6 +1445,16 @@ mod tests {
         assert!(close(curve.arrival(), (1., 0.)));
         let middle = curve.middle();
         assert!(middle.0 > 100. && middle.0 < 400. && middle.1 > 25. && middle.1 < 125.);
+    }
+
+    #[test]
+    fn a_curve_is_found_along_its_length() {
+        let curve = Curve::new((0., 0.), (1., 0.), (200., 0.), (-1., 0.), gpui_kit::Hsla::default());
+        assert!(curve.passes_near((100., 5.), 8.));
+        assert!(curve.passes_near((10., -6.), 8.));
+        assert!(!curve.passes_near((100., 30.), 8.));
+        assert_eq!(curve.point(0.), (0., 0.));
+        assert_eq!(curve.point(1.), (200., 0.));
     }
 
     #[test]
