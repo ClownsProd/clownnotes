@@ -6,7 +6,7 @@ mod board;
 mod login;
 mod net;
 mod page;
-mod blocks;
+mod rich;
 mod share;
 mod shared;
 mod theme;
@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 fn launch(cx: &mut App) {
     gpui_kit::init(cx);
+    rich::bind_keys(cx);
     // The browser has no system fonts, so the same faces are bundled for
     // every platform and the app looks identical everywhere.
     cx.text_system()
@@ -59,7 +60,14 @@ fn launch(cx: &mut App) {
 // The desktop build embeds only the kit's most common icons; these are the
 // others the app uses. The browser build fetches any icon by name.
 #[cfg(not(target_family = "wasm"))]
-gpui_kit::assets::icon_assets!(ExtraIcons, [Eraser, Link, MousePointer2, Pencil, StickyNote, Workflow]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Bold, Check, ChevronDown, Code, Eraser, ExternalLink, FileText, Heading1, Heading2, Heading3, Heading4, Heading5,
+        Heading6, Italic, Link, List, ListOrdered, ListTodo, Minus, MousePointer2, Pencil, Pilcrow, SquareCode,
+        StickyNote, Strikethrough, TextQuote, Underline, Unlink, Workflow
+    ]
+);
 
 #[cfg(not(target_family = "wasm"))]
 struct AppAssets;

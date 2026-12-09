@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use loro::{Container, ExportMode, LoroDoc, LoroMap, LoroValue, UpdateOptions, ValueOrContainer};
+use loro::{Container, ExportMode, LoroDoc, LoroMap, LoroValue, UndoManager, UpdateOptions, ValueOrContainer};
 pub use loro::VersionVector;
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,36 @@ fn decode_points(text: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Edits this close together are undone as one step, so that undo takes
+/// back a burst of typing rather than a letter.
+const MERGE_MS: i64 = 700;
+
+/// Undo and redo over a [`PageDoc`]: its note and its whiteboard alike.
+pub struct History(UndoManager);
+
+impl History {
+    /// Call after each edit: later edits close to it join its step.
+    pub fn edited(&mut self) {
+        self.0.set_merge_interval(MERGE_MS);
+    }
+
+    /// Returns whether anything was undone.
+    pub fn undo(&mut self) -> bool {
+        self.0.undo().unwrap_or(false)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.0.redo().unwrap_or(false)
+    }
+
+    /// Ends the current step: the next edit starts a step of its own,
+    /// however soon it comes.
+    pub fn checkpoint(&mut self) {
+        // Loro merges by time alone; a zero interval merges nothing.
+        self.0.set_merge_interval(0);
+    }
+}
+
 #[derive(Debug)]
 pub struct DocError(pub String);
 
@@ -177,6 +207,15 @@ impl PageDoc {
             return Vec::new();
         }
         self.doc.export(ExportMode::updates(since)).unwrap_or_default()
+    }
+
+    /// Undo and redo for the edits made through this replica. Edits merged
+    /// in from others are never undone by it.
+    pub fn history(&self) -> History {
+        let mut manager = UndoManager::new(&self.doc);
+        manager.set_merge_interval(MERGE_MS);
+        manager.set_max_undo_steps(300);
+        History(manager)
     }
 
     // ---- Note body ----
@@ -452,6 +491,31 @@ mod tests {
         assert_eq!((strokes[0].color.as_str(), strokes[0].width), ("#e5484d", 4.));
         a.remove_stroke("s1").unwrap();
         assert_eq!(a.board().strokes.len(), 1);
+    }
+
+    #[test]
+    fn undo_reverts_local_edits_only() {
+        let doc = PageDoc::new();
+        let mut history = doc.history();
+        doc.set_text("hello").unwrap();
+        history.checkpoint();
+        doc.put_node(&node("n1", 10.0)).unwrap();
+        history.checkpoint();
+        assert!(history.undo());
+        assert!(doc.board().nodes.is_empty());
+        assert_eq!(doc.text(), "hello");
+        assert!(history.redo());
+        assert_eq!(doc.board().nodes.len(), 1);
+
+        // An edit from someone else arrives; undoing this replica's edit keeps it.
+        let other = PageDoc::from_bytes(&doc.snapshot()).unwrap();
+        other.set_text("hello world").unwrap();
+        doc.import(&other.updates_since(&doc.version())).unwrap();
+        history.checkpoint();
+        doc.set_text("hello world!").unwrap();
+        history.checkpoint();
+        assert!(history.undo());
+        assert_eq!(doc.text(), "hello world");
     }
 
     #[test]

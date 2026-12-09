@@ -291,7 +291,7 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
             let page_id = arg(args, "page_id")?;
             let page = ops::require_page(state, user, page_id)?;
             if let Some(title) = opt(args, "title") {
-                ops::update_page(state, user, page_id, UpdatePageRequest { title: Some(title.to_owned()), icon: None })?;
+                ops::update_page(state, user, page_id, UpdatePageRequest { title: Some(title.to_owned()), icon: None, whiteboard: None })?;
             }
             let replace = args.get("markdown").and_then(Value::as_str);
             let append = args.get("append_markdown").and_then(Value::as_str);

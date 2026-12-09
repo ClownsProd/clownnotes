@@ -148,7 +148,9 @@ impl Workspace {
             Main::Admin(_) => Route::Admin,
             Main::Page(view) => {
                 let view = view.read(cx);
-                Route::Page { id: view.page.id.clone(), board: view.is_board() }
+                // The page's usual mode needs no mention in the address.
+                let board = (view.is_board() != view.page.whiteboard).then_some(view.is_board());
+                Route::Page { id: view.page.id.clone(), board }
             }
         }
     }
@@ -179,8 +181,7 @@ impl Workspace {
             Route::Admin if self.me.is_admin => self.show_admin(window, cx),
             Route::Admin => self.record(false, cx),
             Route::Page { id, board } => {
-                let mode = if board { Mode::Board } else { Mode::Page };
-                if self.show_page(&id, mode, window, cx) {
+                if self.show_page(&id, board, window, cx) {
                     return;
                 }
                 // Not in this organization: it may be in another of the user's.
@@ -417,16 +418,19 @@ impl Workspace {
     /// Opens a page because the user asked for it here.
     pub fn open_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let already_open = matches!(&self.main, Main::Page(view) if view.read(cx).page.id == id);
-        if self.show_page(id, Mode::Page, window, cx) && !already_open {
+        if self.show_page(id, None, window, cx) && !already_open {
             self.record(true, cx);
         }
     }
 
-    /// Shows a page of the current organization. Returns whether there is one.
-    fn show_page(&mut self, id: &str, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Shows a page of the current organization, on its whiteboard or its
+    /// note, or else in the mode it opens in. Returns whether there is one.
+    fn show_page(&mut self, id: &str, board: Option<bool>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mode_for = |whiteboard: bool| if board.unwrap_or(whiteboard) { Mode::Board } else { Mode::Page };
         if let Main::Page(view) = &self.main
             && view.read(cx).page.id == id
         {
+            let mode = mode_for(view.read(cx).page.whiteboard);
             self.navigation_open = false;
             // Back and Forward also move between a page and its whiteboard.
             let view = view.clone();
@@ -437,6 +441,7 @@ impl Workspace {
             return true;
         }
         let Some(meta) = self.pages.iter().find(|p| p.id == id).cloned() else { return false };
+        let mode = mode_for(meta.whiteboard);
         self.navigation_open = false;
         self.main_to_empty(cx);
         for ancestor in tree::ancestors(&self.pages, id) {
@@ -922,7 +927,17 @@ impl Workspace {
             .when(selected, |this| this.bg(cx.theme().sidebar_accent).font_medium())
             .hover(|style| style.bg(cx.theme().sidebar_accent))
             .child(toggle)
-            .child(Icon::new(IconName::FileText).small().flex_shrink_0().text_color(cx.theme().muted_foreground))
+            .child(
+                // Pages that open on their whiteboard show it.
+                if row.page.whiteboard {
+                    Icon::new(gpui_kit::assets::IconName::Workflow)
+                } else {
+                    Icon::new(IconName::FileText)
+                }
+                .small()
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground),
+            )
             .child(div().flex_1().min_w_0().pl_1().truncate().child(title.clone()))
             .when(is_shared, |this| {
                 this.child(

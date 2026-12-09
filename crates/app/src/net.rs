@@ -183,8 +183,11 @@ pub fn default_server() -> String {
 }
 
 /// What the client shows, as written after the `#` of a browser address:
-/// `#/page/<id>`, `#/page/<id>/board`, `#/admin`,
-/// `#/share/<token>[/<page id>[/board]][?server=<address>]`.
+/// `#/page/<id>`, `#/page/<id>/board`, `#/page/<id>/doc`, `#/admin`,
+/// `#/share/<token>[/<page id>[/board|/doc]][?server=<address>]`.
+///
+/// A page's mode is `Some(true)` for its whiteboard, `Some(false)` for its
+/// note, and `None` for whichever the page opens on by default.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Route {
     /// Nothing in particular: the page list.
@@ -192,14 +195,14 @@ pub enum Route {
     Home,
     Page {
         id: Id,
-        board: bool,
+        board: Option<bool>,
     },
     Admin,
     /// A public link, opened without an account.
     Share {
         token: String,
         page: Option<Id>,
-        board: bool,
+        board: Option<bool>,
         /// The server to ask, for a client hosted apart from it.
         server: Option<String>,
     },
@@ -214,13 +217,19 @@ impl Route {
             .find_map(|pair| pair.strip_prefix("server="))
             .filter(|value| !value.is_empty())
             .map(crate::page::percent_decode);
+        let mode = |part: Option<&str>| match part {
+            Some("board") => Some(true),
+            Some("doc") => Some(false),
+            _ => None,
+        };
         let mut parts = path.split('/').filter(|part| !part.is_empty());
         match (parts.next(), parts.next()) {
-            (Some("page"), Some(id)) => Route::Page { id: id.to_owned(), board: parts.next() == Some("board") },
+            (Some("page"), Some(id)) => Route::Page { id: id.to_owned(), board: mode(parts.next()) },
             (Some("admin"), _) => Route::Admin,
             (Some("share"), Some(token)) => {
-                let page = parts.next().filter(|part| *part != "board").map(str::to_owned);
-                let board = path.ends_with("/board");
+                let rest: Vec<&str> = parts.collect();
+                let page = rest.first().filter(|part| mode(Some(part)).is_none()).map(|part| part.to_string());
+                let board = mode(rest.last().copied());
                 Route::Share { token: token.to_owned(), page, board, server }
             }
             _ => Route::Home,
@@ -231,7 +240,7 @@ impl Route {
     pub fn fragment(&self) -> String {
         match self {
             Route::Home => String::new(),
-            Route::Page { id, board } => format!("#/page/{id}{}", if *board { "/board" } else { "" }),
+            Route::Page { id, board } => format!("#/page/{id}{}", mode_suffix(*board)),
             Route::Admin => "#/admin".to_owned(),
             Route::Share { token, page, board, server } => {
                 let mut out = format!("#/share/{token}");
@@ -239,9 +248,7 @@ impl Route {
                     out.push('/');
                     out.push_str(page);
                 }
-                if *board {
-                    out.push_str("/board");
-                }
+                out.push_str(mode_suffix(*board));
                 if let Some(server) = server {
                     out.push_str("?server=");
                     out.push_str(&crate::page::percent_encode(server));
@@ -249,6 +256,14 @@ impl Route {
                 out
             }
         }
+    }
+}
+
+fn mode_suffix(board: Option<bool>) -> &'static str {
+    match board {
+        Some(true) => "/board",
+        Some(false) => "/doc",
+        None => "",
     }
 }
 
@@ -293,7 +308,7 @@ pub fn reload() {
 /// otherwise the server is taken to serve its own copy, which it normally does.
 pub fn share_link(client: Option<&str>, server: &str, token: &str) -> String {
     let server = server.trim_end_matches('/');
-    let route = |server: Option<String>| Route::Share { token: token.to_owned(), page: None, board: false, server };
+    let route = |server: Option<String>| Route::Share { token: token.to_owned(), page: None, board: None, server };
     match client {
         // A client hosted elsewhere has to be told which server to ask.
         Some(client) if !client.starts_with(server) => format!("{client}{}", route(Some(server.to_owned())).fragment()),
@@ -304,7 +319,7 @@ pub fn share_link(client: Option<&str>, server: &str, token: &str) -> String {
 
 /// The address of a page for someone who can sign in, when the client has one.
 pub fn page_link(client: Option<&str>, server: &str, page: &str) -> String {
-    let route = Route::Page { id: page.to_owned(), board: false }.fragment();
+    let route = Route::Page { id: page.to_owned(), board: None }.fragment();
     match client {
         Some(client) => format!("{client}{route}"),
         None => format!("{}/{route}", server.trim_end_matches('/')),
@@ -320,14 +335,16 @@ mod tests {
         let routes = [
             Route::Home,
             Route::Admin,
-            Route::Page { id: "abc123".into(), board: false },
-            Route::Page { id: "abc123".into(), board: true },
-            Route::Share { token: "cnl_1".into(), page: None, board: false, server: None },
-            Route::Share { token: "cnl_1".into(), page: Some("p9".into()), board: true, server: None },
+            Route::Page { id: "abc123".into(), board: None },
+            Route::Page { id: "abc123".into(), board: Some(true) },
+            Route::Page { id: "abc123".into(), board: Some(false) },
+            Route::Share { token: "cnl_1".into(), page: None, board: None, server: None },
+            Route::Share { token: "cnl_1".into(), page: Some("p9".into()), board: Some(true), server: None },
+            Route::Share { token: "cnl_1".into(), page: Some("p9".into()), board: Some(false), server: None },
             Route::Share {
                 token: "cnl_1".into(),
                 page: None,
-                board: true,
+                board: Some(true),
                 server: Some("https://api.example.com:8443".into()),
             },
         ];
@@ -349,7 +366,7 @@ mod tests {
             Route::Share {
                 token: "cnl_2".into(),
                 page: None,
-                board: false,
+                board: None,
                 server: Some("https://api.example.com:8443".into())
             }
         );

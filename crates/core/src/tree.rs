@@ -114,6 +114,7 @@ mod tests {
 
     fn page(id: &str, parent: Option<&str>, position: f64) -> PageMeta {
         PageMeta {
+            whiteboard: false,
             id: id.into(),
             org_id: "o".into(),
             parent_id: parent.map(Into::into),

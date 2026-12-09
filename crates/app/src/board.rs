@@ -13,14 +13,14 @@ use clown_core::doc::{BODY_NODE, Stroke};
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::input::{Escape, Textarea};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::page::{PageEvent, PageView, remap_selection};
+use crate::page::{PageEvent, PageView};
+use crate::rich::{self, Caret};
 use crate::theme;
 use crate::ui::{self, PagePicker, Picked, Scaled};
 
@@ -59,8 +59,9 @@ enum Tool {
 }
 
 enum Drag {
-    /// Moving the whole surface.
-    Pan { start: Point<Pixels>, pan: (f32, f32) },
+    /// Moving the whole surface, with the left button or a finger, or with
+    /// the middle button over anything.
+    Pan { start: Point<Pixels>, pan: (f32, f32), middle: bool },
     /// Moving a card; the document is updated when the button is released.
     Node { id: Id, start: Point<Pixels>, dx: f32, dy: f32 },
     /// Changing a card's width.
@@ -322,10 +323,13 @@ impl PageView {
         if self.read_only() {
             return;
         }
+        // Each change to the board is undone on its own.
+        self.undo_checkpoint();
         if let Err(error) = change(&self.doc) {
             log::error!("whiteboard change failed: {error}");
         }
         self.flush(cx);
+        self.undo_checkpoint();
         cx.notify();
     }
 
@@ -425,10 +429,10 @@ impl PageView {
         let end = text.len();
         self.board.editing = Some(node.id.clone());
         self.board.selected = Some(Selected::Node(node.id.clone()));
-        self.note_editor.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
-            state.set_selected_range(end..end, cx);
-            state.focus(window, cx);
+        let _ = end;
+        self.note_editor.update(cx, |editor, cx| {
+            editor.set_markdown(&text, Caret::Keep, cx);
+            editor.focus_end(window, cx);
         });
         cx.notify();
     }
@@ -436,14 +440,20 @@ impl PageView {
     /// The note editor changed: write its text to the card it belongs to.
     pub(crate) fn on_note_edit(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.board.editing.clone() else { return };
-        let value = self.note_editor.read(cx).value().to_string();
+        let value = self.note_editor.read(cx).markdown().to_owned();
         let (_, cards) = self.board_cards();
         let Some(mut node) = cards.into_iter().find(|node| node.id == id) else { return };
         if self.is_body(&node) {
             self.set_body(&value, cx);
-        } else if node.text != value {
+        } else if node.text != value && !self.read_only() {
+            // Typing in a note is undone in bursts, like typing in the page.
             node.text = value;
-            self.change_board(cx, |doc| doc.put_node(&node));
+            if let Err(error) = self.doc.put_node(&node) {
+                log::error!("could not record an edit: {error}");
+            }
+            self.flush(cx);
+            self.undo_edited();
+            cx.notify();
         }
     }
 
@@ -467,27 +477,15 @@ impl PageView {
     /// After a change from elsewhere: keeps the note editor showing the
     /// card's current text. `before` is the note's text before the change.
     pub(crate) fn sync_note_editor(&mut self, before: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = (before, window);
         let Some(id) = self.board.editing.clone() else { return };
         let (_, cards) = self.board_cards();
         let Some(node) = cards.into_iter().find(|node| node.id == id) else {
             self.board.editing = None; // deleted by someone else
             return;
         };
-        let current = self.note_editor.read(cx).value().to_string();
-        let (text, caret) = if self.is_body(&node) {
-            let text = self.doc.text();
-            let caret = remap_selection(self.note_editor.read(cx).selected_range(), before, &text);
-            (text, caret)
-        } else {
-            let caret = remap_selection(self.note_editor.read(cx).selected_range(), &current, &node.text);
-            (node.text, caret)
-        };
-        if text != current {
-            self.note_editor.update(cx, |state, cx| {
-                state.set_value(text, window, cx);
-                state.set_selected_range(caret, cx);
-            });
-        }
+        let text = if self.is_body(&node) { self.doc.text() } else { node.text };
+        self.note_editor.update(cx, |editor, cx| editor.set_markdown(&text, Caret::Keep, cx));
     }
 
     // ---- Zoom ----
@@ -533,7 +531,7 @@ impl PageView {
             }
             _ => {
                 self.board.selected = None;
-                Drag::Pan { start: position, pan: self.board.pan }
+                Drag::Pan { start: position, pan: self.board.pan, middle: false }
             }
         });
         cx.notify();
@@ -543,7 +541,7 @@ impl PageView {
         let at = self.board_point(position);
         let zoom = self.board.zoom as f64;
         match self.board.drag.as_mut() {
-            Some(Drag::Pan { start, pan }) => {
+            Some(Drag::Pan { start, pan, .. }) => {
                 self.board.pan = (pan.0 + f(position.x - start.x), pan.1 + f(position.y - start.y));
             }
             Some(Drag::Node { start, dx, dy, .. }) => {
@@ -571,7 +569,12 @@ impl PageView {
         if self.board.drag.is_none() {
             return;
         }
-        if event.pressed_button != Some(MouseButton::Left) {
+        let button = if matches!(self.board.drag, Some(Drag::Pan { middle: true, .. })) {
+            MouseButton::Middle
+        } else {
+            MouseButton::Left
+        };
+        if event.pressed_button != Some(button) {
             // The button was released outside the surface.
             self.board_pointer_released(event.position, cx);
             return;
@@ -663,10 +666,23 @@ impl PageView {
             TouchPhase::Started => {
                 let start = event.start_position;
                 let on_bar = self.board.bars.borrow().iter().any(|bar| bar.contains(&start));
-                if self.read_only() || on_bar || !self.board.bounds.get().contains(&start) {
+                if on_bar || !self.board.bounds.get().contains(&start) {
                     return false;
                 }
-                if matches!(self.board.tool, Tool::Pen | Tool::Eraser) {
+                let at = self.surface_point(start);
+                let (_, cards) = self.board_cards();
+                let hit = cards.iter().rev().find(|node| self.node_rect(node).contains(at)).cloned();
+                let drawing = matches!(self.board.tool, Tool::Pen | Tool::Eraser) && !self.read_only();
+                if hit.is_none() && !drawing && self.board.tool != Tool::Note {
+                    // The surface pans in every direction at once; the
+                    // platform's own panning keeps to one axis.
+                    self.board.drag = Some(Drag::Pan { start, pan: self.board.pan, middle: false });
+                    return true;
+                }
+                if self.read_only() {
+                    return false;
+                }
+                if drawing {
                     self.surface_pressed(start, window, cx);
                     return true;
                 }
@@ -676,11 +692,7 @@ impl PageView {
                 if self.board.editing.is_some() {
                     return false; // the touch belongs to the text being written
                 }
-                let at = self.surface_point(start);
-                let (_, cards) = self.board_cards();
-                let Some(node) = cards.iter().rev().find(|node| self.node_rect(node).contains(at)) else {
-                    return false;
-                };
+                let Some(node) = hit.as_ref() else { return false };
                 let rect = self.node_rect(node);
                 // The dot is small; a finger gets the card's whole right end.
                 let on_dot = self.board.selected == Some(Selected::Node(node.id.clone()))
@@ -693,14 +705,19 @@ impl PageView {
                 self.board.selected = Some(Selected::Node(node.id.clone()));
             }
             TouchPhase::Moved => {
-                if matches!(self.board.drag, None | Some(Drag::Pan { .. })) {
+                if self.board.drag.is_none() {
                     return false;
                 }
                 self.drag_to(event.position, cx);
             }
             TouchPhase::Ended => {
-                if self.board.drag.is_none() {
-                    return false;
+                let Some(drag) = &self.board.drag else { return false };
+                // A tap on the empty surface lets go of the selection.
+                if let Drag::Pan { start, .. } = drag
+                    && (f(event.position.x - start.x).abs() + f(event.position.y - start.y).abs()) < 8.
+                {
+                    self.board.selected = None;
+                    self.stop_note_edit(cx);
                 }
                 self.board_pointer_released(event.position, cx);
             }
@@ -721,7 +738,20 @@ impl PageView {
             }
             return;
         }
-        if self.read_only() || event.keystroke.modifiers.modified() {
+        if self.read_only() {
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        if (modifiers.control || modifiers.platform) && !modifiers.alt {
+            match (key, modifiers.shift) {
+                ("z", false) => self.undo(false, window, cx),
+                ("z", true) | ("y", false) => self.undo(true, window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.modified() {
             return;
         }
         match key {
@@ -935,7 +965,6 @@ impl PageView {
         let selected = self.board.selected == Some(Selected::Node(node.id.clone()));
         let editing = self.board.editing.as_deref() == Some(node.id.as_str());
         let (is_body, grows) = (self.is_body(node), self.grows(node));
-        let key = node.id.clone();
         let muted = cx.theme().muted_foreground;
 
         // Everything inside is sized in rems, which `Scaled` ties to the zoom.
@@ -953,8 +982,7 @@ impl PageView {
                         .child(if read_only { "" } else { "Double-click to write." })
                         .into_any_element()
                 } else {
-                    self.render_markdown(SharedString::from(format!("card-{key}")), &text, false, cx)
-                        .into_any_element()
+                    rich::render_static(&text, cx)
                 })
         } else if node.kind == NodeKind::Text {
             v_flex().p(rems(1.)).child(if editing {
@@ -962,8 +990,7 @@ impl PageView {
             } else if node.text.trim().is_empty() {
                 div().text_color(muted).child("Empty note").into_any_element()
             } else {
-                self.render_markdown(SharedString::from(format!("card-{key}")), &node.text, false, cx)
-                    .into_any_element()
+                rich::render_static(&node.text, cx)
             })
         } else {
             let (title, missing) = match node.page_id.as_ref().and_then(|id| self.titles.get(id)) {
@@ -1021,14 +1048,6 @@ impl PageView {
             .bg(theme::card(cx))
             .shadow_sm()
             .when(!editing, |this| this.cursor_pointer())
-            .when(editing, |this| {
-                // The text field would only drop its focus.
-                this.capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    cx.stop_propagation();
-                    this.stop_note_edit(cx);
-                    window.focus(&this.board.focus, cx);
-                }))
-            })
             .child(Scaled::new(zoom, content.size_full().text_size(rems(0.95)).line_height(rems(1.5))))
             .children(measure)
             .on_mouse_down(
@@ -1109,12 +1128,7 @@ impl PageView {
     }
 
     fn render_note_editor(&self, _: &mut Context<Self>) -> AnyElement {
-        Textarea::new(&self.note_editor)
-            .appearance(false)
-            .px_0()
-            .text_size(rems(0.95))
-            .line_height(rems(1.5))
-            .into_any_element()
+        self.note_editor.clone().into_any_element()
     }
 
     pub(crate) fn render_board(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1287,8 +1301,18 @@ impl PageView {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.board_pointer_moved(event, cx)))
             // Captured for the whole window, so a drag also ends when the
             // button is released over a card or outside the surface.
+            // The middle button pans from anywhere, over cards too.
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Middle && this.board.bounds.get().contains(&event.position) {
+                    cx.stop_propagation();
+                    this.board.drag = Some(Drag::Pan { start: event.position, pan: this.board.pan, middle: true });
+                    cx.notify();
+                }
+            }))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left && this.board.drag.is_some() {
+                let middle = matches!(this.board.drag, Some(Drag::Pan { middle: true, .. }));
+                let button = if middle { MouseButton::Middle } else { MouseButton::Left };
+                if event.button == button && this.board.drag.is_some() {
                     this.board_pointer_released(event.position, cx);
                 }
             }))

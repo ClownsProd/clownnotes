@@ -37,6 +37,9 @@ pub struct PageMeta {
     pub position: f64,
     pub title: String,
     pub icon: Option<String>,
+    /// Whether the page opens on its whiteboard rather than its note.
+    #[serde(default)]
+    pub whiteboard: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -169,6 +172,9 @@ pub struct UpdatePageRequest {
     pub title: Option<String>,
     /// `Some("")` clears the icon.
     pub icon: Option<String>,
+    /// Whether the page opens on its whiteboard.
+    #[serde(default)]
+    pub whiteboard: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

@@ -24,7 +24,7 @@ pub struct SharedView {
     /// The server named in the link, kept in the address as pages are opened.
     server: Option<String>,
     /// The page and view the address asked for, until the pages have arrived.
-    wanted: Option<(Id, bool)>,
+    wanted: Option<(Id, Option<bool>)>,
     /// The pages of the link; `None` until they have arrived.
     tree: Option<SharedTree>,
     /// Why the link could not be opened.
@@ -41,7 +41,7 @@ impl SharedView {
     pub fn new(api: Api, route: Route, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (token, page, board, server) = match route {
             Route::Share { token, page, board, server } => (token, page, board, server),
-            _ => (String::new(), None, false, None),
+            _ => (String::new(), None, None, None),
         };
         let mut this = Self {
             api,
@@ -83,7 +83,7 @@ impl SharedView {
         let route = Route::Share {
             token: self.token.clone(),
             page: (!is_root).then(|| view.page.id.clone()),
-            board: view.is_board(),
+            board: (view.is_board() != view.page.whiteboard).then_some(view.is_board()),
             server: self.server.clone(),
         };
         net::set_route(&route, push);
@@ -103,13 +103,14 @@ impl SharedView {
                 match outcome {
                     Ok(tree) => {
                         // Keep the reader where they are if that page is still shared.
-                        let open = this.page.as_ref().map(|view| (view.read(cx).page.id.clone(), view.read(cx).is_board()));
+                        let open =
+                            this.page.as_ref().map(|view| (view.read(cx).page.id.clone(), Some(view.read(cx).is_board())));
                         let (target, board) = this
                             .wanted
                             .take()
                             .or(open)
                             .filter(|(id, _)| tree.pages.iter().any(|p| &p.id == id))
-                            .unwrap_or((tree.root_id.clone(), false));
+                            .unwrap_or((tree.root_id.clone(), None));
                         this.expanded.insert(tree.root_id.clone());
                         this.tree = Some(tree);
                         this.error = None;
@@ -134,18 +135,20 @@ impl SharedView {
     fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let already_open = self.page.as_ref().is_some_and(|view| view.read(cx).page.id == id);
         // Following a card on a whiteboard keeps showing whiteboards.
-        let board = self.page.as_ref().is_some_and(|view| view.read(cx).is_board());
+        let board = self.page.as_ref().is_some_and(|view| view.read(cx).is_board()).then_some(true);
         self.show(id, board, window, cx);
         if !already_open {
             self.record(true, cx);
         }
     }
 
-    fn show(&mut self, id: &str, board: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows a page on its whiteboard or its note, or else in the mode it opens in.
+    fn show(&mut self, id: &str, board: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         self.navigation_open = false;
         cx.notify();
         let Some(tree) = &self.tree else { return };
         if let Some(view) = self.page.clone().filter(|view| view.read(cx).page.id == id) {
+            let board = board.unwrap_or(view.read(cx).page.whiteboard);
             if view.read(cx).is_board() != board {
                 let mode = if board { Mode::Board } else { Mode::Page };
                 view.update(cx, |view, cx| view.set_mode(mode, window, cx));
@@ -153,6 +156,7 @@ impl SharedView {
             return;
         }
         let Some(meta) = tree.pages.iter().find(|p| p.id == id).cloned() else { return };
+        let board = board.unwrap_or(meta.whiteboard);
         for ancestor in tree::ancestors(&tree.pages, id) {
             self.expanded.insert(ancestor.id.clone());
         }
@@ -226,7 +230,16 @@ impl SharedView {
             .when(selected, |this| this.bg(cx.theme().sidebar_accent).font_medium())
             .hover(|style| style.bg(cx.theme().sidebar_accent))
             .child(toggle)
-            .child(Icon::new(IconName::FileText).small().flex_shrink_0().text_color(cx.theme().muted_foreground))
+            .child(
+                if row.page.whiteboard {
+                    Icon::new(gpui_kit::assets::IconName::Workflow)
+                } else {
+                    Icon::new(IconName::FileText)
+                }
+                .small()
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground),
+            )
             .child(div().flex_1().min_w_0().pl_1().truncate().child(row.page.title.clone()))
             .on_click(cx.listener(move |this, _, window, cx| this.open(&id, window, cx)))
     }

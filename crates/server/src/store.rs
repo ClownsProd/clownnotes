@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS shares (
 );
 ";
 
-const PAGE_COLS: &str = "id, org_id, parent_id, position, title, icon, created_at, updated_at";
+const PAGE_COLS: &str = "id, org_id, parent_id, position, title, icon, created_at, updated_at, whiteboard";
 const USER_COLS: &str = "id, username, display_name, is_admin, disabled";
 
 /// Sessions created by signing in last this long.
@@ -177,6 +177,7 @@ fn page_from(row: &Row<'_>) -> rusqlite::Result<PageMeta> {
         icon: row.get(5)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        whiteboard: row.get::<_, i64>(8)? != 0,
     })
 }
 
@@ -213,6 +214,13 @@ impl Store {
             |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
         )?;
         conn.execute_batch(SCHEMA)?;
+        // Columns added after the first release.
+        let has_whiteboard: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('pages') WHERE name = 'whiteboard'")?
+            .exists([])?;
+        if !has_whiteboard {
+            conn.execute_batch("ALTER TABLE pages ADD COLUMN whiteboard INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -604,6 +612,7 @@ impl Store {
             position: position_between(last, None),
             title,
             icon: None,
+            whiteboard: false,
             created_at: now,
             updated_at: now,
         };
@@ -629,6 +638,14 @@ impl Store {
         self.db().execute(
             "UPDATE pages SET title = ?2, title_key = ?3, updated_at = ?4 WHERE id = ?1",
             params![page_id, title, normalize_title(&title), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_whiteboard(&self, page_id: &str, whiteboard: bool) -> AppResult<()> {
+        self.db().execute(
+            "UPDATE pages SET whiteboard = ?2, updated_at = ?3 WHERE id = ?1",
+            params![page_id, whiteboard as i64, now_ms()],
         )?;
         Ok(())
     }

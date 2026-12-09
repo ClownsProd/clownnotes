@@ -40,6 +40,9 @@ pub fn create_page(state: &AppState, user: &User, org_id: &str, req: CreatePageR
 
 pub fn update_page(state: &AppState, user: &User, page_id: &str, req: UpdatePageRequest) -> AppResult<PageMeta> {
     let page = require_page(state, user, page_id)?;
+    if let Some(whiteboard) = req.whiteboard {
+        state.store.set_whiteboard(page_id, whiteboard)?;
+    }
     if let Some(icon) = &req.icon {
         state.store.set_icon(page_id, Some(icon.trim()).filter(|i| !i.is_empty()))?;
     }

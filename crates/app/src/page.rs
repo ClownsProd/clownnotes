@@ -1,24 +1,19 @@
 //! One open page: its title, its note and its whiteboard.
 //!
-//! The note is markdown. In page mode it is shown formatted, block by block;
-//! clicking a block turns that block into an editor for its markdown, and
-//! leaving it shows it formatted again. Source mode edits the whole text.
+//! The note is markdown. In page mode it is shown and edited formatted, the
+//! way it reads; source mode edits the markdown text itself.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use clown_core::doc::VersionVector;
-use clown_core::links::{LinkTarget, PAGE_SCHEME, parse_links};
+use clown_core::doc::{History, VersionVector};
+use clown_core::links::PAGE_SCHEME;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{
-    Backspace, Editor, EditorState, Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea,
-    TextareaState,
-};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -26,10 +21,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::blocks;
 use crate::board::BoardUi;
 use crate::net::{self, Api, NetError};
-use crate::ui;
+use crate::rich::{Caret, RichEditor, RichEvent};
+use crate::ui::{self, PagePicker, Picked};
 
 /// From this window width on, the relations panel is shown beside the note
 /// unless it was closed.
@@ -73,23 +68,6 @@ pub enum Mode {
     Board,
 }
 
-/// Keys the page gives a meaning of its own while a block is being edited.
-#[derive(Clone, Copy)]
-enum BlockKey {
-    Up,
-    Down,
-    Backspace,
-    Enter,
-    Escape,
-}
-
-/// The part of the note that is open in the block editor, as a byte range of
-/// the document's text.
-struct BlockEdit {
-    start: usize,
-    end: usize,
-}
-
 pub struct PageView {
     pub(crate) api: Api,
     pub page: PageMeta,
@@ -102,13 +80,18 @@ pub struct PageView {
     title: Entity<InputState>,
     /// The title of a rename that is under way.
     renaming_to: Option<String>,
+    /// Undo and redo of this page's edits, note and whiteboard alike.
+    history: History,
     /// The whole note, for source mode.
     editor: Entity<EditorState>,
-    /// The one block being edited in page mode.
-    block_editor: Entity<TextareaState>,
-    block: Option<BlockEdit>,
-    /// The note or page body being edited on the whiteboard.
-    pub(crate) note_editor: Entity<TextareaState>,
+    /// The note, formatted, in page mode.
+    note: Entity<RichEditor>,
+    /// The card being written in on the whiteboard.
+    pub(crate) note_editor: Entity<RichEditor>,
+    /// The scroll position of the note in page mode.
+    note_scroll: ScrollHandle,
+    /// The dialog choosing a page to link to, while it is open.
+    link_picker: Option<(Entity<PagePicker>, Subscription)>,
     mode: Mode,
     relations: PageRelations,
     pub(crate) board: BoardUi,
@@ -173,14 +156,13 @@ impl PageView {
                 .soft_wrap(true)
                 .placeholder("Markdown. Link to another page with [[Its title]].")
         });
-        let block_editor = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 2000)
-                .soft_wrap(true)
-                .placeholder("Markdown: # heading, - list, **bold**, [[Page title]]")
-        });
-        let note_editor =
-            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 2000).soft_wrap(true).placeholder("Write here…"));
+        let note = cx.new(|cx| RichEditor::new(window, cx));
+        let note_editor = cx.new(|cx| RichEditor::new(window, cx));
+        let read_only = shared.is_some();
+        for editor in [&note, &note_editor] {
+            editor.update(cx, |editor, cx| editor.set_read_only(read_only, cx));
+        }
+        note_editor.update(cx, |editor, _| editor.empty_text = "Write here…".into());
         let _subscriptions = vec![
             cx.subscribe_in(&title, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Blur => this.commit_title(window, cx),
@@ -196,29 +178,18 @@ impl PageView {
                     this.set_body(&text, cx);
                 }
             }),
-            cx.subscribe_in(&block_editor, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.on_block_edit(window, cx),
-                InputEvent::Blur => {
-                    // Focus may be moving to the same editor on another block.
-                    if !this.block_editor.read(cx).focus_handle(cx).is_focused(window) {
-                        this.end_block_edit(cx);
-                    }
-                }
-                _ => {}
+            cx.subscribe_in(&note, window, |this, editor, event: &RichEvent, window, cx| {
+                this.on_rich_event(editor.clone(), event, window, cx)
             }),
-            cx.subscribe_in(&note_editor, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.on_note_edit(cx),
-                InputEvent::Blur => {
-                    if !this.note_editor.read(cx).focus_handle(cx).is_focused(window) {
-                        this.stop_note_edit(cx);
-                    }
-                }
-                _ => {}
+            cx.subscribe_in(&note_editor, window, |this, editor, event: &RichEvent, window, cx| {
+                this.on_rich_event(editor.clone(), event, window, cx)
             }),
         ];
         let doc = PageDoc::new();
+        let history = doc.history();
         Self {
             api,
+            history,
             sent: doc.version(),
             doc,
             loaded: false,
@@ -227,9 +198,10 @@ impl PageView {
             title,
             renaming_to: None,
             editor,
-            block_editor,
-            block: None,
+            note,
             note_editor,
+            link_picker: None,
+            note_scroll: ScrollHandle::new(),
             mode,
             relations: PageRelations::default(),
             board: BoardUi::new(ui::is_compact(window), cx.focus_handle()),
@@ -254,7 +226,6 @@ impl PageView {
             return;
         }
         let board_changed = (self.mode == Mode::Board) != (mode == Mode::Board);
-        self.end_block_edit(cx);
         self.stop_note_edit(cx);
         self.mode = mode;
         if mode == Mode::Source {
@@ -315,7 +286,7 @@ impl PageView {
         let api = self.api.clone();
         let id = self.page.id.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let request = UpdatePageRequest { title: Some(title), icon: None };
+            let request = UpdatePageRequest { title: Some(title), ..Default::default() };
             let outcome = api.patch::<PageMeta>(&format!("/api/pages/{id}"), &request).await;
             let _ = this.update(cx, |this, cx| {
                 this.renaming_to = None;
@@ -324,6 +295,37 @@ impl PageView {
                     Ok(page) => this.page.title = page.title,
                     Err(error) => cx.emit(PageEvent::Failed(error)),
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Sets whether the page opens on its whiteboard or on its note.
+    fn set_default_mode(&mut self, whiteboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let id = self.page.id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let request = UpdatePageRequest { whiteboard: Some(whiteboard), ..Default::default() };
+            let outcome = api.patch::<PageMeta>(&format!("/api/pages/{id}"), &request).await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok(page) => {
+                    this.page.whiteboard = page.whiteboard;
+                    window.push_notification(
+                        (
+                            NotificationType::Success,
+                            if page.whiteboard {
+                                "This page now opens on its whiteboard."
+                            } else {
+                                "This page now opens on its note."
+                            },
+                        ),
+                        cx,
+                    );
+                    // The address leaves out the mode a page opens in.
+                    cx.emit(PageEvent::ModeChanged);
+                    cx.notify();
+                }
+                Err(error) => cx.emit(PageEvent::Failed(error)),
             });
         })
         .detach();
@@ -348,6 +350,10 @@ impl PageView {
         match self.doc.set_text(text) {
             Ok(true) => {
                 self.flush(cx);
+                self.history.edited();
+                // The formatted note follows edits made in the other views.
+                let text = self.doc.text();
+                self.note.update(cx, |note, cx| note.set_markdown(&text, Caret::Keep, cx));
                 cx.notify();
             }
             Ok(false) => {}
@@ -386,21 +392,7 @@ impl PageView {
                     state.set_selected_range(selection, cx);
                 });
             }
-            if let Some(edit) = &mut self.block {
-                let caret = self.block_editor.read(cx).selected_range();
-                let caret = remap_selection(edit.start + caret.start..edit.start + caret.end, &before, &text);
-                let range = remap_selection(edit.start..edit.end, &before, &text);
-                (edit.start, edit.end) = (range.start, range.end);
-                let value = text[range.clone()].to_owned();
-                let caret = caret.start.clamp(range.start, range.end) - range.start
-                    ..caret.end.clamp(range.start, range.end) - range.start;
-                self.block_editor.update(cx, |state, cx| {
-                    if state.value().as_ref() != value {
-                        state.set_value(value, window, cx);
-                        state.set_selected_range(caret, cx);
-                    }
-                });
-            }
+            self.note.update(cx, |note, cx| note.set_markdown(&text, Caret::Keep, cx));
         }
         self.sync_note_editor(&before, window, cx);
         cx.notify();
@@ -447,206 +439,98 @@ impl PageView {
         .detach();
     }
 
-    // ---- Editing a block of the note ----
+    // ---- Editing ----
 
-    /// Opens `range` of the note in the block editor, with the caret at
-    /// `caret` (a byte offset into the block) or at its end.
-    fn edit_block(
-        &mut self,
-        mut range: Range<usize>,
-        caret: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_rich_event(&mut self, editor: Entity<RichEditor>, event: &RichEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let on_board = editor == self.note_editor;
+        match event {
+            RichEvent::Changed => {
+                if on_board {
+                    self.on_note_edit(cx);
+                } else {
+                    let text = editor.read(cx).markdown().to_owned();
+                    self.set_body(&text, cx);
+                }
+            }
+            RichEvent::Undo => self.undo(false, window, cx),
+            RichEvent::Redo => self.undo(true, window, cx),
+            RichEvent::OpenLink(url) => self.open_link(url, cx),
+            RichEvent::PickPage => self.pick_page_link(editor, window, cx),
+            RichEvent::Blur => {
+                if on_board && !editor.read(cx).is_focused(window) && self.link_picker.is_none() {
+                    self.stop_note_edit(cx);
+                }
+            }
+            RichEvent::ExitUp => {
+                if !on_board && !self.read_only() {
+                    self.title.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+    }
+
+    /// Makes the next edit a step of its own for undo.
+    pub(crate) fn undo_checkpoint(&mut self) {
+        self.history.checkpoint();
+    }
+
+    /// Records that an edit was made here, for undo.
+    pub(crate) fn undo_edited(&mut self) {
+        self.history.edited();
+    }
+
+    /// Undoes (or redoes) the last edit made here, in the note or on the whiteboard.
+    pub(crate) fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only() || !self.loaded {
             return;
         }
-        if let Some(open) = &self.block {
-            // Closing the block that is open can remove it, if it was left
-            // empty, which moves everything below it.
-            let below = range.start >= open.end;
-            let length = self.doc.text().len();
-            self.end_block_edit(cx);
-            let removed = length - self.doc.text().len();
-            if below {
-                range = range.start - removed..range.end - removed;
+        let before = self.doc.text();
+        let done = if redo { self.history.redo() } else { self.history.undo() };
+        if !done {
+            return;
+        }
+        self.flush(cx);
+        let text = self.doc.text();
+        if text != before {
+            self.note.update(cx, |note, cx| note.set_markdown(&text, Caret::AtChange, cx));
+            if self.mode == Mode::Source {
+                self.editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
             }
         }
-        let text = self.doc.text();
-        let Some(source) = text.get(range.clone()).map(str::to_owned) else { return };
-        let caret = caret.unwrap_or(source.len()).min(source.len());
-        self.block = Some(BlockEdit { start: range.start, end: range.end });
-        self.block_editor.update(cx, |state, cx| {
-            state.set_value(source, window, cx);
-            state.set_selected_range(caret..caret, cx);
-            state.focus(window, cx);
-        });
+        self.sync_note_editor(&before, window, cx);
         cx.notify();
     }
 
-    /// Starts a new block after everything else.
-    fn edit_new_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_block_edit(cx);
-        let text = self.doc.text();
-        let kept = text.trim_end();
-        let start = if kept.is_empty() {
-            self.set_body("", cx);
-            0
+    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Some(id) = url.strip_prefix(PAGE_SCHEME) {
+            cx.emit(PageEvent::Open(id.to_owned()));
+        } else if let Some(title) = url.strip_prefix(WIKI_SCHEME) {
+            cx.emit(PageEvent::OpenTitle(title.to_owned()));
         } else {
-            // A blank line separates the new block from the one above.
-            let separated = format!("{kept}\n\n");
-            self.set_body(&separated, cx);
-            separated.len()
-        };
-        self.edit_block(start..start, None, window, cx);
+            cx.open_url(url);
+        }
+    }
+
+    /// Asks which page to link to, then puts the link in at the caret.
+    fn pick_page_link(&mut self, editor: Entity<RichEditor>, window: &mut Window, cx: &mut Context<Self>) {
+        let pages: Vec<(Id, String)> = self.titles.iter().map(|(id, title)| (id.clone(), title.clone())).collect();
+        let picker = cx.new(|cx| PagePicker::new(pages, window, cx));
+        let subscription = cx.subscribe_in(&picker, window, move |this, _, Picked(id): &Picked, window, cx| {
+            let title = this.titles.get(id).cloned().unwrap_or_else(|| UNTITLED.to_owned());
+            this.link_picker = None;
+            window.close_dialog(cx);
+            let target = format!("{PAGE_SCHEME}{id}");
+            editor.update(cx, |editor, cx| editor.insert_page_link(&title, &target, window, cx));
+        });
+        self.link_picker = Some((picker.clone(), subscription));
+        window.open_dialog(cx, move |dialog, window, _| {
+            dialog.title("Link to page").width(ui::dialog_width(480., window)).child(picker.clone())
+        });
     }
 
     fn edit_first_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != Mode::Page {
-            return;
-        }
-        match blocks::split(&self.doc.text()).first() {
-            Some(first) => self.edit_block(first.clone(), Some(0), window, cx),
-            None => self.edit_new_block(window, cx),
-        }
-    }
-
-    fn on_block_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = &mut self.block else { return };
-        let value = self.block_editor.read(cx).value().to_string();
-        let text = self.doc.text();
-        let (Some(before), Some(after)) = (text.get(..edit.start), text.get(edit.end..)) else { return };
-        let changed = format!("{before}{value}{after}");
-        let start = edit.start;
-        edit.end = start + value.len();
-        self.set_body(&changed, cx);
-
-        // A blank line ends a block. What is above the caret's block is shown
-        // formatted at once, and the editor keeps only the block being written.
-        let caret = self.block_editor.read(cx).selected_range();
-        let parts = blocks::split(&value);
-        let Some(last) = parts.last() else { return };
-        let keep_from = if caret == (value.len()..value.len()) && value.ends_with("\n\n") && last.end + 2 <= value.len()
-        {
-            value.len() // a new, still empty block
-        } else if parts.len() > 1 && caret.start >= last.start {
-            last.start
-        } else {
-            return;
-        };
-        if let Some(edit) = &mut self.block {
-            edit.start = start + keep_from;
-        }
-        let caret = caret.start - keep_from..caret.end - keep_from;
-        self.block_editor.update(cx, |state, cx| {
-            state.set_value(value[keep_from..].to_owned(), window, cx);
-            state.set_selected_range(caret, cx);
-        });
-        cx.notify();
-    }
-
-    /// Closes the block editor; the block is shown formatted again.
-    fn end_block_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = self.block.take() else { return };
-        let text = self.doc.text();
-        // A block that was opened and left empty leaves nothing behind, and
-        // no more than one blank line between its neighbours.
-        if edit.start == edit.end
-            && let (Some(before), Some(after)) = (text.get(..edit.start), text.get(edit.start..))
-        {
-            let (before, after) = (before.trim_end(), after.trim_start_matches(['\n', '\r']));
-            let tidy = match (before.is_empty(), after.trim().is_empty()) {
-                (_, true) => before.to_owned(),
-                (true, false) => after.to_owned(),
-                (false, false) => format!("{before}\n\n{after}"),
-            };
-            self.set_body(&tidy, cx);
-        }
-        cx.notify();
-    }
-
-    /// A key pressed in the block being edited that may mean more than it
-    /// does inside one text field. Returns whether it was used here.
-    fn block_key(&mut self, key: BlockKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(edit) = &self.block else { return false };
-        let (start, end) = (edit.start, edit.end);
-        let selection = self.block_editor.read(cx).selected_range();
-        let value = self.block_editor.read(cx).value().to_string();
-        let text = self.doc.text();
-        let all = blocks::split(&text);
-        let previous = all.iter().rev().find(|block| block.end <= start && block.start < start).cloned();
-        let next = all.iter().find(|block| block.start >= end && block.start > start).cloned();
-        let at_start = selection == (0..0);
-        // Up from the first line and Down from the last leave the block.
-        let collapsed = selection.start == selection.end;
-        let on_first_line = collapsed && !value[..selection.start.min(value.len())].contains('\n');
-        let on_last_line = collapsed && !value[selection.end.min(value.len())..].contains('\n');
-        match key {
-            BlockKey::Escape => {
-                self.end_block_edit(cx);
-                window.blur(cx);
-                true
-            }
-            BlockKey::Up if on_first_line => match previous {
-                Some(previous) => {
-                    self.edit_block(previous, None, window, cx);
-                    true
-                }
-                None => false,
-            },
-            BlockKey::Down if on_last_line => match next {
-                Some(next) => {
-                    self.edit_block(next, Some(0), window, cx);
-                    true
-                }
-                None => false,
-            },
-            // At the very start, Backspace joins this block onto the one above.
-            BlockKey::Backspace if at_start => match previous {
-                Some(previous) => {
-                    let joined = format!("{}{}", &text[..previous.end], &text[start..]);
-                    let caret = previous.end - previous.start;
-                    self.block = None;
-                    self.set_body(&joined, cx);
-                    self.edit_block(previous.start..previous.end + (end - start), Some(caret), window, cx);
-                    true
-                }
-                None => false,
-            },
-            // Enter starts the next block, or the next item of a list. Inside
-            // code, tables and quotes it is a plain line break, as is Shift+Enter.
-            BlockKey::Enter if selection.start == selection.end && !blocks::is_columnar(&value) => {
-                let caret = selection.start;
-                let line_start = value[..caret].rfind('\n').map_or(0, |at| at + 1);
-                let rest_of_line = value[caret..].split('\n').next().unwrap_or("");
-                let line = &value[line_start..caret];
-                if value.trim().is_empty() {
-                    return true; // nothing to end yet
-                }
-                if line.trim_start().starts_with('>') {
-                    return false;
-                }
-                let insert = match blocks::next_list_marker(line) {
-                    // Splitting an item in the middle stays a plain line break.
-                    Some(_) if !rest_of_line.trim().is_empty() => return false,
-                    Some((marker, false)) => format!("\n{marker}"),
-                    // An empty item ends the list: its marker makes way for a new block.
-                    Some((_, true)) => {
-                        self.block_editor.update(cx, |state, cx| state.set_selected_range(line_start..caret, cx));
-                        if line_start == 0 { String::new() } else { "\n".to_owned() }
-                    }
-                    None => "\n\n".to_owned(),
-                };
-                self.block_editor.update(cx, |state, cx| state.replace(insert, window, cx));
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn on_block_key(&mut self, key: BlockKey, window: &mut Window, cx: &mut Context<Self>) {
-        if self.block_key(key, window, cx) {
-            cx.stop_propagation();
+        if self.mode == Mode::Page && self.loaded && !self.read_only() {
+            self.note.update(cx, |note, cx| note.focus_start(window, cx));
         }
     }
 
@@ -716,6 +600,7 @@ impl PageView {
         let relations_shown = self.relations_shown(window);
         let view = cx.entity();
         let source = self.mode == Mode::Source;
+        let whiteboard = self.page.whiteboard;
         let link = net::page_link(net::launch().client.as_deref(), self.api.base(), &self.page.id);
         h_flex()
             .h(px(48.))
@@ -752,6 +637,13 @@ impl PageView {
                                     .on_click(window.listener_for(&view, move |this, _, window, cx| {
                                         this.set_mode(if source { Mode::Page } else { Mode::Source }, window, cx);
                                     })),
+                            )
+                            .item(
+                                PopupMenuItem::new("Open as whiteboard by default").checked(whiteboard).on_click(
+                                    window.listener_for(&view, move |this, _, window, cx| {
+                                        this.set_default_mode(!whiteboard, window, cx);
+                                    }),
+                                ),
                             )
                             .item(PopupMenuItem::new("Copy link to this page").on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
@@ -807,31 +699,6 @@ impl PageView {
         row
     }
 
-    /// Formatted markdown whose links open pages.
-    pub(crate) fn render_markdown(
-        &self,
-        id: impl Into<ElementId>,
-        source: &str,
-        selectable: bool,
-        cx: &mut Context<Self>,
-    ) -> TextView {
-        let view = cx.entity().downgrade();
-        // Sized in rems like the rest, so that code follows the whiteboard's zoom.
-        let style = TextViewStyle::default().code_block(StyleRefinement::default().text_size(rems(0.85)));
-        TextView::markdown(id, rendered_markdown(source)).style(style).selectable(selectable).on_link_click(move |url, _, _, cx| {
-            let url = url.to_string();
-            let _ = view.update(cx, |_, cx| {
-                if let Some(id) = url.strip_prefix(PAGE_SCHEME) {
-                    cx.emit(PageEvent::Open(id.to_owned()));
-                } else if let Some(title) = url.strip_prefix(WIKI_SCHEME) {
-                    cx.emit(PageEvent::OpenTitle(percent_decode(title)));
-                } else {
-                    cx.open_url(&url);
-                }
-            });
-        })
-    }
-
     fn render_title(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.read_only() {
             return div()
@@ -853,33 +720,12 @@ impl PageView {
             .into_any_element()
     }
 
-    /// One formatted block of the note; a click opens it in the editor.
-    fn render_block(&self, text: &str, block: Range<usize>, offset: usize, cx: &mut Context<Self>) -> AnyElement {
-        let editable = !self.read_only() && self.loaded;
-        let range = offset + block.start..offset + block.end;
-        let id = range.start;
-        div()
-            .id(("block", id))
-            .w_full()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .when(editable, |this| {
-                this.cursor_text().hover(|style| style.bg(cx.theme().muted.opacity(0.6))).on_click(cx.listener(
-                    move |this, _, window, cx| this.edit_block(range.clone(), None, window, cx),
-                ))
-            })
-            // Selecting text is for readers; for an editor a press means "edit here".
-            .child(self.render_markdown(("block-text", id), &text[block], !editable, cx))
-            .into_any_element()
-    }
-
-    /// The note in page mode: formatted blocks, one of which may be open for editing.
+    /// The note in page mode, formatted and edited in place.
     fn render_page(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = ui::is_compact(window);
-        let text = self.doc.text();
-        let editing = self.block.as_ref().filter(|edit| text.get(edit.start..edit.end).is_some());
-        let mut column = v_flex()
+        let editable = !self.read_only() && self.loaded;
+        let empty = self.doc.text().trim().is_empty();
+        let column = v_flex()
             .w_full()
             .max_w(px(COLUMN_WIDTH))
             .mx_auto()
@@ -887,79 +733,49 @@ impl PageView {
             .when(compact, |this| this.px_3().pt_3())
             .when(!compact, |this| this.px_10().pt_8())
             .gap_1()
-            .text_size(px(16.))
-            .line_height(px(26.))
-            .child(div().px_2().child(self.render_title(cx)));
-
-        let (before, after) = match editing {
-            Some(edit) => (&text[..edit.start], Some((&text[edit.end..], edit.end))),
-            None => (&text[..], None),
-        };
-        for block in blocks::split(before) {
-            column = column.child(self.render_block(before, block, 0, cx));
-        }
-        if let Some((after, offset)) = after {
-            let columnar = blocks::is_columnar(self.block_editor.read(cx).value().as_ref());
-            column = column.child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    // The text field would take these keys for itself.
-                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| this.on_block_key(BlockKey::Up, window, cx)))
-                    .capture_action(
-                        cx.listener(|this, _: &MoveDown, window, cx| this.on_block_key(BlockKey::Down, window, cx)),
-                    )
-                    .capture_action(
-                        cx.listener(|this, _: &Backspace, window, cx| this.on_block_key(BlockKey::Backspace, window, cx)),
-                    )
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| this.on_block_key(BlockKey::Escape, window, cx)))
-                    .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
-                        if !enter.secondary && !enter.shift {
-                            this.on_block_key(BlockKey::Enter, window, cx);
-                        }
+            .child(div().px_2().child(self.render_title(cx)))
+            .child(if !self.loaded {
+                div().px_2().text_color(cx.theme().muted_foreground).child("Loading…").into_any_element()
+            } else if empty && !editable {
+                div().px_2().text_color(cx.theme().muted_foreground).child("This page is empty.").into_any_element()
+            } else {
+                div().px_2().child(self.note.clone()).into_any_element()
+            })
+            .child(
+                // The space below the note: a click there writes on at its end.
+                div().id("after-blocks").flex_1().min_h(px(200.)).when(editable, |this| {
+                    this.cursor_text().on_click(cx.listener(|this, _, window, cx| {
+                        this.note.update(cx, |note, cx| note.focus_new_block_at_end(window, cx));
                     }))
-                    .child(
-                        Textarea::new(&self.block_editor)
-                            .appearance(false)
-                            .px_0()
-                            .text_size(px(16.))
-                            .line_height(px(26.))
-                            .when(columnar, |this| this.font_family(cx.theme().mono_font_family.clone())),
-                    ),
-            );
-            for block in blocks::split(after) {
-                column = column.child(self.render_block(after, block, offset, cx));
-            }
-        }
-
-        let editable = !self.read_only() && self.loaded;
-        let empty = text.trim().is_empty() && editing.is_none();
-        column = column.child(
-            // The space below the note: a click there starts a new block.
-            div()
-                .id("after-blocks")
-                .flex_1()
-                .min_h(px(200.))
-                .px_2()
-                .py_1()
-                .text_color(cx.theme().muted_foreground)
-                .when(empty, |this| {
-                    this.child(if !self.loaded {
-                        "Loading…"
-                    } else if editable {
-                        "Click here to write. Markdown is formatted as you go: # heading, - list, **bold**, [[Page title]]."
-                    } else {
-                        "This page is empty."
-                    })
-                })
-                .when(editable, |this| {
-                    this.cursor_text().on_click(cx.listener(|this, _, window, cx| this.edit_new_block(window, cx)))
                 }),
-        );
-        div().id("note-page").flex_1().min_w_0().h_full().overflow_y_scrollbar().child(column)
+            );
+        // Keep the caret in view while writing.
+        if self.note.read(cx).is_focused(window) {
+            cx.on_next_frame(window, |this, _, cx| {
+                let Some(caret) = this.note.update(cx, |note, _| note.take_reveal()) else { return };
+                let view = this.note_scroll.bounds();
+                let margin = px(48.);
+                let mut offset = this.note_scroll.offset();
+                if caret.bottom() > view.bottom() - margin {
+                    offset.y -= caret.bottom() - (view.bottom() - margin);
+                } else if caret.top() < view.top() + margin {
+                    offset.y = (offset.y + (view.top() + margin - caret.top())).min(px(0.));
+                } else {
+                    return;
+                }
+                this.note_scroll.set_offset(offset);
+                cx.notify();
+            });
+        }
+        div()
+            .id("note-page")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .track_scroll(&self.note_scroll)
+            .overflow_y_scroll()
+            .vertical_scrollbar(&self.note_scroll)
+            .child(column)
     }
 
     /// The note in source mode: one editor over the whole markdown text.
@@ -1100,24 +916,6 @@ impl Render for PageView {
     }
 }
 
-/// Markdown for display: `[[Title]]` links become ordinary links that the
-/// read view can route.
-pub(crate) fn rendered_markdown(source: &str) -> String {
-    let mut out = String::with_capacity(source.len() + 64);
-    let mut cursor = 0;
-    for link in parse_links(source) {
-        let LinkTarget::Title(title) = &link.target else { continue };
-        out.push_str(&source[cursor..link.start]);
-        let shown = link.alias.as_deref().unwrap_or(title);
-        // The title as written, so that a page created by following the
-        // link gets it; matching against existing pages ignores case.
-        out.push_str(&format!("[{shown}]({WIKI_SCHEME}{})", percent_encode(title.trim())));
-        cursor = link.end;
-    }
-    out.push_str(&source[cursor..]);
-    out
-}
-
 pub fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -1181,15 +979,10 @@ pub(crate) fn remap_selection(selection: Range<usize>, old: &str, new: &str) -> 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports its own `test` attribute, which would shadow the standard one.
-    use super::{percent_decode, percent_encode, remap_selection, rendered_markdown};
+    use super::{percent_decode, percent_encode, remap_selection};
 
     #[test]
-    fn wikilinks_render_as_routable_links() {
-        let md = rendered_markdown("See [[Road Map|the plan]] and [[Заметки]], not `[[code]]` or [x](page:abc).");
-        assert_eq!(
-            md,
-            "See [the plan](wiki:Road%20Map) and [Заметки](wiki:%D0%97%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B8), not `[[code]]` or [x](page:abc)."
-        );
+    fn titles_survive_percent_encoding() {
         assert_eq!(percent_decode("road%20map"), "road map");
         assert_eq!(percent_decode(&percent_encode("Заметки & идеи")), "Заметки & идеи");
         assert_eq!(percent_decode("100%"), "100%");
