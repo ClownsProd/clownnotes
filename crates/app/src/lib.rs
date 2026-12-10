@@ -7,6 +7,8 @@ mod graph;
 mod history;
 mod ime;
 mod importer;
+#[cfg(not(target_family = "wasm"))]
+mod local;
 mod login;
 mod media;
 mod net;

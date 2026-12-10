@@ -1,0 +1,603 @@
+//! A local workspace: the app without a server. Notes stay in files on this
+//! computer and every view works unchanged, because this module answers the
+//! same REST paths and sync messages as the server (see [`net::Transport`]).
+//!
+//! On disk, one folder per workspace under the app's data folder
+//! (`<data dir>/clownnotes/workspaces/<workspace id>/`):
+//!
+//! - `workspace.loro` — the page tree ([`WorkspaceDoc`]),
+//! - `pages/<page id>.loro` — each page's note and whiteboard ([`PageDoc`]),
+//! - `blobs/<file id>` — uploaded files, named by their content's SHA-256.
+//!
+//! Documents are kept in memory while the app runs and written out (as
+//! snapshots, replacing the file atomically) half a second after they change.
+//! Relations, the graph and search are computed from memory with
+//! [`clown_core::derive`].
+//!
+//! What only a server has (accounts, sharing, page history, publishing,
+//! import and export, GitHub) answers `404`; the views hide those entries
+//! when [`net::Api::is_local`] says so.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use clown_core::derive::{Corpus, PageContent};
+use clown_core::doc::DocError;
+use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
+use clown_core::workspace_doc::WorkspaceDoc;
+use clown_core::*;
+use futures::channel::mpsc::UnboundedSender;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::Digest as _;
+
+use crate::net::{self, SocketEvent};
+
+/// How long after a change documents are written to disk.
+const FLUSH_EVERY: Duration = Duration::from_millis(500);
+
+const NOT_HERE: &str = "not available in local notes";
+
+/// The local workspaces of this computer, answering like a server.
+pub struct LocalBackend {
+    root: PathBuf,
+    state: Mutex<State>,
+    /// This backend itself, for the sync connections it hands out.
+    me: Weak<LocalBackend>,
+}
+
+#[derive(Default)]
+struct State {
+    spaces: Vec<Space>,
+    /// Open sync connections (the app has one).
+    listeners: Vec<UnboundedSender<SocketEvent>>,
+}
+
+/// One workspace, loaded.
+struct Space {
+    dir: PathBuf,
+    tree: WorkspaceDoc,
+    docs: HashMap<Id, PageDoc>,
+    content: HashMap<Id, PageContent>,
+    /// Written to disk at the next flush.
+    tree_dirty: bool,
+    dirty: HashSet<Id>,
+}
+
+impl Space {
+    fn id(&self) -> Id {
+        self.tree.id()
+    }
+
+    fn doc(&mut self, page: &str) -> &PageDoc {
+        self.docs.entry(page.to_owned()).or_default()
+    }
+
+    /// Re-reads a page's content after its document changed; true when its
+    /// relations may have changed.
+    fn refresh(&mut self, page: &str) -> bool {
+        let doc = self.doc(page);
+        let content = PageContent::new(doc.text(), doc.board());
+        let changed = self.content.get(page).is_none_or(|old| old.signature() != content.signature());
+        self.content.insert(page.to_owned(), content);
+        self.dirty.insert(page.to_owned());
+        changed
+    }
+
+    fn load(dir: PathBuf) -> Result<Self, String> {
+        let bytes = std::fs::read(dir.join("workspace.loro")).map_err(|e| e.to_string())?;
+        let tree = WorkspaceDoc::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let mut space =
+            Space { dir, tree, docs: HashMap::new(), content: HashMap::new(), tree_dirty: false, dirty: HashSet::new() };
+        if let Ok(entries) = std::fs::read_dir(space.dir.join("pages")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|e| e == "loro"))
+                else {
+                    continue;
+                };
+                match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| PageDoc::from_bytes(&b).map_err(|e| e.0)) {
+                    Ok(doc) => {
+                        space.content.insert(id.to_owned(), PageContent::new(doc.text(), doc.board()));
+                        space.docs.insert(id.to_owned(), doc);
+                    }
+                    Err(e) => log::error!("could not read {}: {e}", path.display()),
+                }
+            }
+        }
+        Ok(space)
+    }
+}
+
+/// An answer to a request: a status and a JSON body.
+type Answer = (u16, Vec<u8>);
+
+fn json(value: &impl Serialize) -> Answer {
+    (200, serde_json::to_vec(value).unwrap_or_default())
+}
+
+fn fail(status: u16, message: impl std::fmt::Display) -> Answer {
+    (status, serde_json::to_vec(&ApiError { error: message.to_string() }).unwrap_or_default())
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Answer> {
+    serde_json::from_slice(body).map_err(|e| fail(400, format!("bad request: {e}")))
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("the operating system provides randomness");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes a file whole or not at all: to a temporary name, then renamed.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, path)
+}
+
+/// The person using local notes: there are no accounts.
+fn local_user() -> User {
+    let name = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
+    User {
+        id: "local".into(),
+        username: if name.is_empty() { "local".into() } else { name.clone() },
+        display_name: if name.is_empty() { "On this computer".into() } else { name },
+        is_admin: false,
+        disabled: false,
+        github_login: None,
+    }
+}
+
+impl LocalBackend {
+    /// The local workspaces in the app's data folder; makes a first one,
+    /// "My notes", when there is none. Starts writing changes to disk.
+    pub fn open_default() -> Result<Arc<Self>, String> {
+        let root = dirs::data_dir().ok_or("this system has no data folder")?.join("clownnotes").join("workspaces");
+        Self::open(root)
+    }
+
+    pub fn open(root: PathBuf) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&root).map_err(|e| format!("could not create {}: {e}", root.display()))?;
+        let mut spaces = Vec::new();
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("workspace.loro").is_file())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            match Space::load(dir.clone()) {
+                Ok(space) => spaces.push(space),
+                Err(e) => log::error!("could not open the workspace in {}: {e}", dir.display()),
+            }
+        }
+        if spaces.is_empty() {
+            let id = random_hex(8);
+            let tree = WorkspaceDoc::new(&id, "My notes").map_err(|e| e.0)?;
+            spaces.push(Space {
+                dir: root.join(&id),
+                tree,
+                docs: HashMap::new(),
+                content: HashMap::new(),
+                tree_dirty: true,
+                dirty: HashSet::new(),
+            });
+        }
+        let this = Arc::new_cyclic(|me| Self {
+            root,
+            state: Mutex::new(State { spaces, listeners: Vec::new() }),
+            me: me.clone(),
+        });
+        this.flush();
+        let weak = Arc::downgrade(&this);
+        std::thread::Builder::new()
+            .name("clownnotes-local".into())
+            .spawn(move || flush_loop(weak))
+            .map_err(|e| e.to_string())?;
+        Ok(this)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Writes every changed document to disk.
+    pub fn flush(&self) {
+        let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        {
+            let mut state = self.state();
+            for space in &mut state.spaces {
+                if std::mem::take(&mut space.tree_dirty) {
+                    writes.push((space.dir.join("workspace.loro"), space.tree.snapshot()));
+                }
+                for id in std::mem::take(&mut space.dirty) {
+                    if let Some(doc) = space.docs.get(&id) {
+                        writes.push((space.dir.join("pages").join(format!("{id}.loro")), doc.snapshot()));
+                    }
+                }
+            }
+        }
+        for (path, bytes) in writes {
+            if let Err(e) = write_atomically(&path, &bytes) {
+                log::error!("could not save {}: {e}", path.display());
+            }
+        }
+    }
+
+    fn broadcast(state: &mut State, msg: ServerMsg) {
+        state.listeners.retain(|listener| listener.unbounded_send(SocketEvent::Message(msg.clone())).is_ok());
+    }
+
+    fn handle(&self, method: &str, path: &str, body: &[u8]) -> Result<Answer, Answer> {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let param = |name: &str| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+                .map(crate::page::percent_decode)
+        };
+        let parts: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
+        let mut state = self.state();
+        let state = &mut *state;
+        let now = net::now_ms();
+        let space_of = |spaces: &Vec<Space>, org: &str| {
+            spaces.iter().position(|s| s.id() == org).ok_or_else(|| fail(404, "no such workspace"))
+        };
+        let space_of_page = |spaces: &Vec<Space>, page: &str| {
+            spaces.iter().position(|s| s.tree.contains(page)).ok_or_else(|| fail(404, "no such page"))
+        };
+        let tree_changed = |state: &mut State, at: usize| {
+            state.spaces[at].tree_dirty = true;
+            let org = state.spaces[at].id();
+            Self::broadcast(state, ServerMsg::TreeChanged { org });
+        };
+        let bad = |e: DocError| fail(400, e.0);
+
+        Ok(match (method, parts.as_slice()) {
+            ("GET", ["info"]) => json(&ServerInfo {
+                name: SERVER_NAME.into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                github: false,
+            }),
+            ("GET", ["me"]) => json(&MeResponse {
+                user: local_user(),
+                orgs: state.spaces.iter().map(|s| Org { id: s.id(), name: s.tree.name() }).collect(),
+            }),
+            ("POST", ["auth", "logout"]) => (200, Vec::new()),
+            ("GET", ["orgs", org, "pages"]) => json(&state.spaces[space_of(&state.spaces, org)?].tree.pages()),
+            ("GET", ["orgs", org, "shares"]) => {
+                space_of(&state.spaces, org)?;
+                json(&Vec::<Id>::new())
+            }
+            ("POST", ["orgs", org, "pages"]) => {
+                let request: CreatePageRequest = parse(body)?;
+                let at = space_of(&state.spaces, org)?;
+                let space = &mut state.spaces[at];
+                let page = space.tree.create(request.parent_id.as_deref(), request.title.as_deref().unwrap_or(""), now).map_err(bad)?;
+                if let Some(markdown) = request.markdown.filter(|m| !m.is_empty()) {
+                    space.doc(&page.id).set_text(&markdown).map_err(bad)?;
+                }
+                space.refresh(&page.id);
+                tree_changed(state, at);
+                json(&page)
+            }
+            ("GET", ["orgs", org, "trash"]) => json(&state.spaces[space_of(&state.spaces, org)?].tree.trash()),
+            ("GET", ["orgs", org, "graph"]) => {
+                let space = &state.spaces[space_of(&state.spaces, org)?];
+                let pages = space.tree.pages();
+                json(&Corpus::new(&pages, &space.content).graph())
+            }
+            ("GET", ["orgs", org, "search"]) => {
+                let space = &state.spaces[space_of(&state.spaces, org)?];
+                let pages = space.tree.pages();
+                let limit = param("limit").and_then(|l| l.parse().ok()).unwrap_or(30usize).min(200);
+                json(&Corpus::new(&pages, &space.content).search(&param("q").unwrap_or_default(), limit))
+            }
+            ("POST", ["orgs", org, "blobs"]) => {
+                let at = space_of(&state.spaces, org)?;
+                let name = param("name").map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "file".into());
+                let hash: String = sha2::Sha256::digest(body).iter().take(16).map(|b| format!("{b:02x}")).collect();
+                let space = &mut state.spaces[at];
+                let file = space.dir.join("blobs").join(&hash);
+                if !file.is_file() {
+                    write_atomically(&file, body).map_err(|e| fail(500, format!("could not save the file: {e}")))?;
+                }
+                let info = BlobInfo {
+                    id: hash,
+                    org_id: space.id(),
+                    mime: net::mime_of(&name).into(),
+                    name,
+                    size: body.len() as i64,
+                    created_at: now,
+                    created_by: Some(local_user().display_name),
+                    used_in: Vec::new(),
+                };
+                space.tree.add_blob(&info).map_err(bad)?;
+                space.tree_dirty = true;
+                json(&info)
+            }
+            ("GET", ["blobs", id, ..]) => {
+                let file = state.spaces.iter().map(|s| s.dir.join("blobs").join(id)).find(|f| f.is_file());
+                let file = file.ok_or_else(|| fail(404, "no such file"))?;
+                (200, std::fs::read(file).map_err(|e| fail(500, e))?)
+            }
+            ("POST", ["blob-tickets", id]) => {
+                // Opening a file hands the system a copy under its own name.
+                let space = state.spaces.iter().find(|s| s.dir.join("blobs").join(id).is_file());
+                let space = space.ok_or_else(|| fail(404, "no such file"))?;
+                let name = space.tree.blob(id).map(|info| info.name).unwrap_or_else(|| "file".into());
+                let name: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c }).collect();
+                let copy = self.root.join(".open").join(id).join(name);
+                if !copy.is_file() {
+                    std::fs::create_dir_all(copy.parent().unwrap_or(&self.root)).map_err(|e| fail(500, e))?;
+                    std::fs::copy(space.dir.join("blobs").join(id), &copy).map_err(|e| fail(500, e))?;
+                }
+                json(&BlobTicket { path: format!("file://{}", copy.display()) })
+            }
+            ("GET", ["pages", id]) => {
+                let space = &state.spaces[space_of_page(&state.spaces, id)?];
+                let meta = space.tree.page(id).map_err(|e| fail(404, e.0))?;
+                let pages = space.tree.pages();
+                let relations = Corpus::new(&pages, &space.content).relations(&meta);
+                let markdown = space.content.get(*id).map(|c| c.text.clone()).unwrap_or_default();
+                json(&PageDetail { meta, markdown, relations })
+            }
+            ("GET", ["pages", id, "relations"]) => {
+                let space = &state.spaces[space_of_page(&state.spaces, id)?];
+                let meta = space.tree.page(id).map_err(|e| fail(404, e.0))?;
+                let pages = space.tree.pages();
+                json(&Corpus::new(&pages, &space.content).relations(&meta))
+            }
+            ("PATCH", ["pages", id]) => {
+                let request: UpdatePageRequest = parse(body)?;
+                let at = space_of_page(&state.spaces, id)?;
+                let before = state.spaces[at].tree.page(id).map_err(|e| fail(404, e.0))?;
+                if let Some(whiteboard) = request.whiteboard {
+                    state.spaces[at].tree.set_whiteboard(id, whiteboard).map_err(bad)?;
+                }
+                if let Some(icon) = &request.icon {
+                    state.spaces[at].tree.set_icon(id, icon).map_err(bad)?;
+                }
+                if let Some(title) = &request.title {
+                    state.spaces[at].tree.set_title(id, title, now).map_err(bad)?;
+                    let after = state.spaces[at].tree.page(id).map_err(bad)?;
+                    if links::normalize_title(&after.title) != links::normalize_title(&before.title) {
+                        self.rename_links(state, at, &before.title, &after.title);
+                    }
+                }
+                tree_changed(state, at);
+                json(&state.spaces[at].tree.page(id).map_err(bad)?)
+            }
+            ("POST", ["pages", id, "move"]) => {
+                let request: MovePageRequest = parse(body)?;
+                let at = space_of_page(&state.spaces, id)?;
+                state.spaces[at]
+                    .tree
+                    .move_page(id, request.parent_id.as_deref(), request.after_id.as_deref(), request.append)
+                    .map_err(bad)?;
+                tree_changed(state, at);
+                json(&state.spaces[at].tree.page(id).map_err(bad)?)
+            }
+            ("DELETE", ["pages", id]) => {
+                let at = space_of_page(&state.spaces, id)?;
+                state.spaces[at].tree.trash_page(id, now).map_err(bad)?;
+                tree_changed(state, at);
+                (200, Vec::new())
+            }
+            ("POST", ["pages", id, "restore"]) => {
+                let at = space_of_page(&state.spaces, id)?;
+                state.spaces[at].tree.restore(id).map_err(bad)?;
+                tree_changed(state, at);
+                json(&state.spaces[at].tree.page(id).map_err(bad)?)
+            }
+            _ => fail(404, NOT_HERE),
+        })
+    }
+
+    /// Keeps `[[Old title]]` links pointing at a renamed page, and sends the
+    /// edits to the open page like any other change.
+    fn rename_links(&self, state: &mut State, at: usize, old: &str, new: &str) {
+        let space = &mut state.spaces[at];
+        let pages = space.tree.pages();
+        let sources = Corpus::new(&pages, &space.content).pages_linking_to_title(old);
+        let mut updates = Vec::new();
+        for source in sources {
+            let doc = space.doc(&source);
+            let before = doc.version();
+            let Some(text) = links::rename_wikilinks(&doc.text(), old, new) else { continue };
+            if doc.set_text(&text).is_ok() {
+                updates.push((source.clone(), b64_encode(&doc.updates_since(&before))));
+                space.refresh(&source);
+            }
+        }
+        for (page, data) in updates {
+            Self::broadcast(state, ServerMsg::Update { page, data });
+        }
+    }
+
+    /// A message from the app's sync connection.
+    fn receive(&self, msg: ClientMsg, events: &UnboundedSender<SocketEvent>) {
+        let mut state = self.state();
+        let state = &mut *state;
+        match msg {
+            ClientMsg::Subscribe { page } => {
+                let Some(space) = state.spaces.iter_mut().find(|s| s.tree.contains(&page)) else { return };
+                let data = b64_encode(&space.doc(&page).snapshot());
+                let _ = events.unbounded_send(SocketEvent::Message(ServerMsg::Snapshot { page, data }));
+            }
+            ClientMsg::Update { page, data } => {
+                let Some(at) = state.spaces.iter().position(|s| s.tree.contains(&page)) else { return };
+                let space = &mut state.spaces[at];
+                let Some(bytes) = b64_decode(&data) else { return };
+                if let Err(e) = space.doc(&page).import(&bytes) {
+                    log::error!("page {page}: an update did not import: {e}");
+                    return;
+                }
+                let relations_changed = space.refresh(&page);
+                if space.tree.touch(&page, net::now_ms()).is_ok() {
+                    space.tree_dirty = true;
+                }
+                if relations_changed {
+                    Self::broadcast(state, ServerMsg::RelationsChanged { page });
+                }
+            }
+            ClientMsg::Ping => {
+                let _ = events.unbounded_send(SocketEvent::Message(ServerMsg::Pong));
+            }
+            ClientMsg::Unsubscribe { .. } | ClientMsg::WatchOrg { .. } => {}
+        }
+    }
+}
+
+fn flush_loop(backend: Weak<LocalBackend>) {
+    loop {
+        std::thread::sleep(FLUSH_EVERY);
+        let Some(backend) = backend.upgrade() else { return };
+        backend.flush();
+    }
+}
+
+impl net::Transport for LocalBackend {
+    fn request(&self, method: &str, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+        self.handle(method, path, &body).unwrap_or_else(|failure| failure)
+    }
+
+    fn connect(&self, events: UnboundedSender<SocketEvent>) -> Box<dyn Fn(String) -> bool + Send> {
+        let _ = events.unbounded_send(SocketEvent::Opened);
+        self.state().listeners.push(events.clone());
+        let backend = self.me.clone();
+        Box::new(move |json: String| {
+            let Some(backend) = backend.upgrade() else { return false };
+            match serde_json::from_str::<ClientMsg>(&json) {
+                Ok(msg) => backend.receive(msg, &events),
+                Err(e) => log::warn!("local sync: {e}"),
+            }
+            !events.is_closed()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+
+    use super::*;
+    use crate::net::Transport as _;
+
+    fn temp_root() -> PathBuf {
+        std::env::temp_dir().join(format!("clown-local-{}", random_hex(8)))
+    }
+
+    fn call<T: DeserializeOwned>(backend: &LocalBackend, method: &str, path: &str, body: impl Serialize) -> T {
+        let body = serde_json::to_vec(&body).unwrap();
+        let (status, answer) = backend.request(method, path, body);
+        assert_eq!(status, 200, "{method} {path}: {}", String::from_utf8_lossy(&answer));
+        serde_json::from_slice(if answer.is_empty() { b"null" } else { &answer }).unwrap()
+    }
+
+    fn messages(events: &mut UnboundedReceiver<SocketEvent>) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let SocketEvent::Message(msg) = event {
+                out.push(msg);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn answers_like_a_server_and_keeps_notes_on_disk() {
+        let root = temp_root();
+        let backend = LocalBackend::open(root.clone()).unwrap();
+        let me: MeResponse = call(&backend, "GET", "/api/me", ());
+        assert_eq!(me.orgs.len(), 1);
+        assert_eq!(me.orgs[0].name, "My notes");
+        let org = me.orgs[0].id.clone();
+        let (sender, mut events) = unbounded();
+        let send = backend.connect(sender);
+
+        let a: PageMeta = call(&backend, "POST", &format!("/api/orgs/{org}/pages"), CreatePageRequest {
+            title: Some("Alpha".into()),
+            ..Default::default()
+        });
+        let b: PageMeta = call(&backend, "POST", &format!("/api/orgs/{org}/pages"), CreatePageRequest {
+            parent_id: Some(a.id.clone()),
+            title: Some("Beta".into()),
+            markdown: Some("Part of [[alpha]]; see the Roadmap.".into()),
+        });
+        assert!(messages(&mut events).iter().any(|m| matches!(m, ServerMsg::TreeChanged { .. })));
+        let pages: Vec<PageMeta> = call(&backend, "GET", &format!("/api/orgs/{org}/pages"), ());
+        assert_eq!(pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
+
+        let detail: PageDetail = call(&backend, "GET", &format!("/api/pages/{}", b.id), ());
+        assert_eq!(detail.relations.ancestors[0].title, "Alpha");
+        assert_eq!(detail.relations.outgoing[0].page.as_ref().unwrap().id, a.id);
+        let relations: PageRelations = call(&backend, "GET", &format!("/api/pages/{}/relations", a.id), ());
+        assert_eq!((relations.children.len(), relations.incoming.len()), (1, 1));
+        let hits: Vec<SearchHit> = call(&backend, "GET", &format!("/api/orgs/{org}/search?q=ROAD%20map"), ());
+        assert!(hits.is_empty());
+        let hits: Vec<SearchHit> = call(&backend, "GET", &format!("/api/orgs/{org}/search?q=roadmap"), ());
+        assert_eq!(hits[0].page.id, b.id);
+        let graph: OrgGraph = call(&backend, "GET", &format!("/api/orgs/{org}/graph"), ());
+        assert_eq!(graph.edges.len(), 2, "parent and wikilink");
+
+        // Renaming keeps links pointing at the page and tells the open page.
+        let _: PageMeta = call(&backend, "PATCH", &format!("/api/pages/{}", a.id), UpdatePageRequest {
+            title: Some("Alpha one".into()),
+            icon: Some("🌱".into()),
+            whiteboard: Some(true),
+        });
+        let detail: PageDetail = call(&backend, "GET", &format!("/api/pages/{}", b.id), ());
+        assert_eq!(detail.markdown, "Part of [[Alpha one]]; see the Roadmap.");
+        assert!(messages(&mut events).iter().any(|m| matches!(m, ServerMsg::Update { page, .. } if *page == b.id)));
+
+        // Editing through the sync connection, as the editor does.
+        assert!(send(serde_json::to_string(&ClientMsg::Subscribe { page: b.id.clone() }).unwrap()));
+        let Some(ServerMsg::Snapshot { data, .. }) = messages(&mut events).pop() else { panic!("no snapshot") };
+        let doc = PageDoc::from_bytes(&b64_decode(&data).unwrap()).unwrap();
+        let before = doc.version();
+        doc.set_text("Now links to [[Gamma]].").unwrap();
+        let update = ClientMsg::Update { page: b.id.clone(), data: b64_encode(&doc.updates_since(&before)) };
+        assert!(send(serde_json::to_string(&update).unwrap()));
+        assert!(messages(&mut events).iter().any(|m| matches!(m, ServerMsg::RelationsChanged { .. })));
+
+        // Moving, the trash, files and what only a server has.
+        let _: PageMeta =
+            call(&backend, "POST", &format!("/api/pages/{}/move", b.id), MovePageRequest { append: true, ..Default::default() });
+        let _: () = call(&backend, "DELETE", &format!("/api/pages/{}", a.id), ());
+        let trash: Vec<TrashedPage> = call(&backend, "GET", &format!("/api/orgs/{org}/trash"), ());
+        assert_eq!(trash.len(), 1);
+        let restored: PageMeta = call(&backend, "POST", &format!("/api/pages/{}/restore", a.id), ());
+        assert_eq!(restored.icon.as_deref(), Some("🌱"));
+        let (status, body) = backend.request("POST", &format!("/api/orgs/{org}/blobs?name=hello%20there.txt"), b"hi".to_vec());
+        assert_eq!(status, 200);
+        let info: BlobInfo = serde_json::from_slice(&body).unwrap();
+        assert_eq!((info.name.as_str(), info.mime.as_str(), info.size), ("hello there.txt", "text/plain", 2));
+        assert_eq!(backend.request("GET", &info.path(), Vec::new()), (200, b"hi".to_vec()));
+        let ticket: BlobTicket = call(&backend, "POST", &format!("/api/blob-tickets/{}", info.id), ());
+        assert!(ticket.path.starts_with("file://") && ticket.path.ends_with("/hello there.txt"), "{}", ticket.path);
+        assert_eq!(backend.request("GET", "/api/admin/users", Vec::new()).0, 404);
+
+        // Everything is there after reopening from disk.
+        backend.flush();
+        drop(send);
+        drop(backend);
+        let again = LocalBackend::open(root.clone()).unwrap();
+        let pages: Vec<PageMeta> = call(&again, "GET", &format!("/api/orgs/{org}/pages"), ());
+        let titles: Vec<_> = pages.iter().map(|p| (p.title.as_str(), p.parent_id.is_some())).collect();
+        assert_eq!(titles, [("Alpha one", false), ("Beta", false)]);
+        let detail: PageDetail = call(&again, "GET", &format!("/api/pages/{}", b.id), ());
+        assert_eq!(detail.markdown, "Now links to [[Gamma]].");
+        assert_eq!(detail.relations.outgoing[0].target_title.as_deref(), Some("Gamma"));
+        assert_eq!(again.request("GET", &info.path(), Vec::new()).1, b"hi");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

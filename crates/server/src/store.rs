@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clown_core::links::{LinkTarget, ParsedLink, normalize_title};
 use clown_core::tree::{MIN_GAP, POSITION_STEP, position_between};
+use clown_core::derive::snippet;
 use clown_core::*;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -1761,31 +1762,6 @@ impl Store {
 fn clean_title(title: &str) -> String {
     let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() { "Untitled".to_owned() } else { title }
-}
-
-/// A short excerpt of `text` around the first occurrence of `needle`
-/// (already lowercased), or the start of the text when only the title matched.
-fn snippet(text: &str, needle: &str) -> String {
-    const BEFORE: usize = 40;
-    const LENGTH: usize = 160;
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase().next()).collect();
-    let pattern: Vec<char> = needle.chars().collect();
-    let hit = if pattern.is_empty() || lower.len() < pattern.len() {
-        None
-    } else {
-        lower.windows(pattern.len()).position(|w| w == pattern.as_slice())
-    };
-    let start = hit.map_or(0, |at| at.saturating_sub(BEFORE));
-    let end = (start + LENGTH).min(chars.len());
-    let mut out: String = chars[start..end].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
-    if start > 0 {
-        out.insert(0, '…');
-    }
-    if end < chars.len() {
-        out.push('…');
-    }
-    out
 }
 
 #[cfg(test)]

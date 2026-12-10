@@ -6,13 +6,15 @@ use futures::StreamExt as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 
-use crate::login::{LoginView, SignedIn};
+use crate::login::{LoginView, OpenLocal, SignedIn};
 use crate::net::{self, Api, Launch, NetError, Route};
 use crate::shared::SharedView;
 use crate::workspace::{SignedOut, Workspace};
 
 pub const SETTING_SERVER: &str = "server";
 pub const SETTING_TOKEN: &str = "token";
+/// `local` while the desktop app is on local notes instead of a server.
+pub const SETTING_MODE: &str = "mode";
 
 enum Screen {
     /// Finding the server and checking a remembered session.
@@ -33,6 +35,8 @@ pub struct ClownApp {
     /// Where to go once signed in: what the address asked for.
     route: Route,
     _subscription: Option<Subscription>,
+    /// Saves local notes once more when the app quits.
+    _on_quit: Option<Subscription>,
 }
 
 impl ClownApp {
@@ -70,6 +74,7 @@ impl ClownApp {
             server_is_fixed: false,
             route: Route::Home,
             _subscription: None,
+            _on_quit: None,
         }
     }
 
@@ -97,6 +102,10 @@ impl ClownApp {
             return;
         }
         self.route = launch.route;
+        if net::load_setting(SETTING_MODE).as_deref() == Some("local") {
+            self.open_local(window, cx);
+            return;
+        }
         match net::load_setting(SETTING_TOKEN).filter(|_| !self.server.is_empty()) {
             Some(token) => {
                 // Resume the remembered session if the server still accepts it.
@@ -144,6 +153,36 @@ impl ClownApp {
         .detach();
     }
 
+    /// Opens local notes: the workspaces kept on this computer, no server.
+    fn open_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        match crate::local::LocalBackend::open_default() {
+            Ok(backend) => {
+                net::save_setting(SETTING_MODE, Some("local"));
+                let saver = backend.clone();
+                self._on_quit = Some(cx.on_app_quit(move |_, _| {
+                    saver.flush();
+                    async {}
+                }));
+                let api = Api::local(backend, cx.background_executor().clone());
+                cx.spawn_in(window, async move |this, cx| {
+                    let me = api.get::<MeResponse>("/api/me").await;
+                    let _ = this.update_in(cx, |this, window, cx| match me {
+                        Ok(me) => this.show_workspace(api, me, window, cx),
+                        Err(error) => this.show_login(Some(error.to_string()), window, cx),
+                    });
+                })
+                .detach();
+            }
+            Err(error) => {
+                net::save_setting(SETTING_MODE, None);
+                self.show_login(Some(format!("Could not open local notes: {error}")), window, cx);
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        self.show_login(Some("Local notes are only in the desktop app for now.".into()), window, cx);
+    }
+
     /// Keeps a new session and opens the workspace.
     fn signed_in(&mut self, api: Api, me: MeResponse, window: &mut Window, cx: &mut Context<Self>) {
         self.server = api.base().to_owned();
@@ -175,6 +214,12 @@ impl ClownApp {
         self._subscription = Some(cx.subscribe_in(&login, window, |this, _, event: &SignedIn, window, cx| {
             this.signed_in(event.api.clone(), event.me.clone(), window, cx);
         }));
+        cx.subscribe_in(&login, window, |this, _, _: &OpenLocal, window, cx| {
+            // A page remembered from a server is not in local notes.
+            this.route = Route::Home;
+            this.open_local(window, cx);
+        })
+        .detach();
         self.screen = Screen::Login(login);
         cx.notify();
     }
@@ -184,6 +229,12 @@ impl ClownApp {
         let workspace = cx.new(|cx| Workspace::new(api, me, route, window, cx));
         self._subscription = Some(cx.subscribe_in(&workspace, window, |this, _, event: &SignedOut, window, cx| {
             net::save_setting(SETTING_TOKEN, None);
+            net::save_setting(SETTING_MODE, None);
+            if this._on_quit.take().is_some() {
+                // Leaving local notes: what was open there means nothing to a server.
+                net::save_setting(crate::workspace::SETTING_ORG, None);
+                net::set_route(&Route::Home, false);
+            }
             this.show_login(event.notice.clone(), window, cx);
         }));
         self.screen = Screen::Main(workspace);

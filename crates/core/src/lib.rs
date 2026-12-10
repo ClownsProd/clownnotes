@@ -4,12 +4,14 @@
 //! wasm), so it holds everything the two must agree on: API types, the sync
 //! protocol, the page document schema and the link syntax.
 
+pub mod derive;
 pub mod doc;
 pub mod export;
 pub mod links;
 pub mod model;
 pub mod proto;
 pub mod tree;
+pub mod workspace_doc;
 
 pub use doc::{Board, BoardEdge, BoardNode, NodeKind, PageDoc};
 pub use model::*;

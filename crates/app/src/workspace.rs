@@ -25,7 +25,7 @@ use crate::page::{Mode, PageEvent, PageView};
 use crate::theme;
 use crate::ui::{self, PagePicker, Picked};
 
-const SETTING_ORG: &str = "org";
+pub(crate) const SETTING_ORG: &str = "org";
 const SIDEBAR_WIDTH: f32 = 272.;
 
 /// Emitted when the session ends, by choice or because the server rejected it.
@@ -259,7 +259,7 @@ impl Workspace {
     // ---- Sync connection ----
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (socket, mut events) = net::connect(self.api.socket_url());
+        let (socket, mut events) = self.api.connect_socket();
         self.socket = Some(socket);
         self._socket_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -552,7 +552,14 @@ impl Workspace {
 
     /// The actions for one page of the tree, for its right-click menu and
     /// for the menu button a touch screen gets instead.
-    fn row_menu(menu: PopupMenu, view: &Entity<Self>, id: &Id, nested: bool, window: &mut Window) -> PopupMenu {
+    fn row_menu(
+        menu: PopupMenu,
+        view: &Entity<Self>,
+        id: &Id,
+        nested: bool,
+        local: bool,
+        window: &mut Window,
+    ) -> PopupMenu {
         let item = |label: &'static str, id: &Id, act: fn(&mut Self, Id, &mut Window, &mut Context<Self>)| {
             let id = id.clone();
             PopupMenuItem::new(label)
@@ -566,17 +573,19 @@ impl Workspace {
                     this.move_page(id, request, window, cx);
                 }))
             })
-            .item(item("Share…", id, |this, id, window, cx| {
-                if let Some(page) = this.pages.iter().find(|p| p.id == id).cloned() {
-                    crate::share::open_share_dialog(this.api.clone(), page, window, cx);
-                }
-            }))
-            .item(item("Import here…", id, |this, id, window, cx| {
-                if let (Some(org), Some(page)) = (this.org.clone(), this.pages.iter().find(|p| p.id == id).cloned()) {
-                    this.expanded.insert(id);
-                    crate::importer::import_into(this.api.clone(), org, Some(page), window, cx);
-                }
-            }))
+            .when(!local, |menu| {
+                menu.item(item("Share…", id, |this, id, window, cx| {
+                    if let Some(page) = this.pages.iter().find(|p| p.id == id).cloned() {
+                        crate::share::open_share_dialog(this.api.clone(), page, window, cx);
+                    }
+                }))
+                .item(item("Import here…", id, |this, id, window, cx| {
+                    if let (Some(org), Some(page)) = (this.org.clone(), this.pages.iter().find(|p| p.id == id).cloned()) {
+                        this.expanded.insert(id);
+                        crate::importer::import_into(this.api.clone(), org, Some(page), window, cx);
+                    }
+                }))
+            })
             .separator()
             .item(item("Delete…", id, Self::confirm_delete))
     }
@@ -864,6 +873,8 @@ impl Workspace {
         let has_org = self.org.is_some();
         let github = self.github;
         let github_login = self.me.github_login.clone();
+        // Local notes have no server: no accounts, sharing, import or export.
+        let local = self.api.is_local();
 
         let org_switcher = Button::new("org-switcher")
             .ghost()
@@ -895,8 +906,10 @@ impl Workspace {
                                     crate::trash::open_trash_dialog(this.api.clone(), org, window, cx);
                                 }
                             },
-                        )))
-                        .item(PopupMenuItem::new("Import…").on_click(window.listener_for(
+                        )));
+                    }
+                    if has_org && !local {
+                        menu = menu.item(PopupMenuItem::new("Import…").on_click(window.listener_for(
                             &view,
                             |this, _, window, cx| {
                                 if let Some(org) = this.org.clone() {
@@ -926,10 +939,12 @@ impl Workspace {
                         );
                     }
                     menu = menu.separator();
-                    menu.item(PopupMenuItem::new("API tokens for agents").on_click(window.listener_for(
-                        &view,
-                        |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
-                    )))
+                    menu.when(!local, |menu| {
+                        menu.item(PopupMenuItem::new("API tokens for agents").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
+                        )))
+                    })
                     .when(github, |menu| match &github_login {
                         None => menu.item(PopupMenuItem::new("Link GitHub account").on_click(window.listener_for(
                             &view,
@@ -942,12 +957,14 @@ impl Workspace {
                             )),
                         ),
                     })
-                    .item(PopupMenuItem::new("Change password").on_click(window.listener_for(
-                        &view,
-                        |this, _, window, cx| crate::admin::open_password_dialog(this.api.clone(), window, cx),
-                    )))
+                    .when(!local, |menu| {
+                        menu.item(PopupMenuItem::new("Change password").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| crate::admin::open_password_dialog(this.api.clone(), window, cx),
+                        )))
+                    })
                     .item(
-                        PopupMenuItem::new("Sign out")
+                        PopupMenuItem::new(if local { "Close local notes" } else { "Sign out" })
                             .on_click(window.listener_for(&view, |this, _, window, cx| this.sign_out(window, cx))),
                     )
                 }
@@ -1111,6 +1128,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let nested = row.page.parent_id.is_some();
+        let local = self.api.is_local();
         let is_shared = self.shared.contains(&row.page.id);
         let id = row.page.id.clone();
         let parent = row.page.parent_id.clone();
@@ -1191,7 +1209,7 @@ impl Workspace {
                         .ghost()
                         .small()
                         .icon(IconName::EllipsisVertical)
-                        .dropdown_menu(move |menu, window, _| Self::row_menu(menu, &view, &id, nested, window)),
+                        .dropdown_menu(move |menu, window, _| Self::row_menu(menu, &view, &id, nested, local, window)),
                 )
             })
             .on_click(cx.listener({
@@ -1210,7 +1228,7 @@ impl Workspace {
             }))
             .context_menu({
                 let id = id.clone();
-                move |menu, window, _| Self::row_menu(menu, &view, &id, nested, window)
+                move |menu, window, _| Self::row_menu(menu, &view, &id, nested, local, window)
             });
 
         // A thin strip over the row's top edge: dropping there places the

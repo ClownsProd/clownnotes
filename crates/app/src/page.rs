@@ -783,7 +783,12 @@ impl PageView {
                         crate::share::open_share_dialog(this.api.clone(), this.page.clone(), window, cx);
                     },
                 ));
-                this.child(if compact { share.tooltip("Share by public link") } else { share.label("Share") }).child(
+                // Local notes have no server to share from or keep history on.
+                let local = self.api.is_local();
+                this.when(!local, |this| {
+                    this.child(if compact { share.tooltip("Share by public link") } else { share.label("Share") })
+                })
+                .child(
                     Button::new("page-menu").ghost().small().icon(IconName::Ellipsis).dropdown_menu(
                         move |menu, window, _| {
                             let link = link.clone();
@@ -804,10 +809,12 @@ impl PageView {
                                 &view,
                                 move |this, _, _, cx| cx.emit(PageEvent::ShowInGraph(this.page.id.clone())),
                             )))
-                            .item(PopupMenuItem::new("Page history…").on_click(window.listener_for(
-                                &view,
-                                move |this, _, window, cx| this.open_history(window, cx),
-                            )))
+                            .when(!local, |menu| {
+                                menu.item(PopupMenuItem::new("Page history…").on_click(window.listener_for(
+                                    &view,
+                                    move |this, _, window, cx| this.open_history(window, cx),
+                                )))
+                            })
                             .item(PopupMenuItem::new("Copy link to this page").on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                                 window.push_notification((NotificationType::Success, "Link copied."), cx);

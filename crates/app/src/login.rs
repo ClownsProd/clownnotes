@@ -34,7 +34,11 @@ pub struct LoginView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Asks to use local notes instead of a server (desktop app only).
+pub struct OpenLocal;
+
 impl EventEmitter<SignedIn> for LoginView {}
+impl EventEmitter<OpenLocal> for LoginView {}
 
 impl LoginView {
     pub fn new(
@@ -264,6 +268,30 @@ impl Render for LoginView {
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.sign_in_with_github(window, cx))),
                     ),
+                })
+                // The desktop app also works without any server.
+                .when(cfg!(not(target_family = "wasm")), |this| {
+                    this.child(
+                        v_flex()
+                            .gap_1()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("local")
+                                    .ghost()
+                                    .label("Use without a server")
+                                    .disabled(self.busy || self.waiting.is_some())
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenLocal))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_center()
+                                    .child("Notes stay on this computer."),
+                            ),
+                    )
                 }),
         )
     }

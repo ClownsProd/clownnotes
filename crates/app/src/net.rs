@@ -30,17 +30,64 @@ impl std::fmt::Display for NetError {
 
 pub type NetResult<T> = Result<T, NetError>;
 
-/// A server address plus the session token, cheap to clone into tasks.
+/// Something that answers the client's requests in place of a server: a
+/// local workspace (`local.rs`). It speaks the same paths and JSON, so no
+/// view needs to know which one it talks to.
+pub trait Transport: Send + Sync {
+    /// Answers a request as the server would: a status and a body.
+    fn request(&self, method: &str, path: &str, body: Vec<u8>) -> (u16, Vec<u8>);
+    /// Opens a sync connection: the transport sends [`SocketEvent`]s to
+    /// `events` and gets [`ClientMsg`] JSON through the returned function,
+    /// which says false once the connection is gone.
+    fn connect(&self, events: UnboundedSender<SocketEvent>) -> Box<dyn Fn(String) -> bool + Send>;
+}
+
+/// A server address plus the session token, cheap to clone into tasks; or a
+/// local [`Transport`].
 #[derive(Clone)]
 pub struct Api {
     base: String,
     token: Option<String>,
     executor: BackgroundExecutor,
+    local: Option<std::sync::Arc<dyn Transport>>,
 }
 
 impl Api {
     pub fn new(base: &str, token: Option<String>, executor: BackgroundExecutor) -> Self {
-        Self { base: base.trim().trim_end_matches('/').to_owned(), token, executor }
+        Self { base: base.trim().trim_end_matches('/').to_owned(), token, executor, local: None }
+    }
+
+    /// An `Api` answered by `transport` instead of a server. (Only the
+    /// desktop app has local notes so far; the browser gets them with
+    /// Google Drive sync.)
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub fn local(transport: std::sync::Arc<dyn Transport>, executor: BackgroundExecutor) -> Self {
+        Self { base: String::new(), token: None, executor, local: Some(transport) }
+    }
+
+    /// Whether this talks to a local workspace rather than a server: the
+    /// views then leave out what only a server offers (accounts, sharing,
+    /// history, import and export).
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// Asks the local transport, off the UI thread.
+    async fn ask_local(&self, method: &'static str, path: &str, body: Vec<u8>) -> Option<(u16, Vec<u8>)> {
+        let local = self.local.clone()?;
+        let path = path.to_owned();
+        Some(self.executor.spawn(async move { local.request(method, &path, body) }).await)
+    }
+
+    /// Opens the sync connection to the server, or to the local transport.
+    pub fn connect_socket(&self) -> (Socket, UnboundedReceiver<SocketEvent>) {
+        match &self.local {
+            Some(local) => {
+                let (events, receiver) = unbounded();
+                (Socket { outgoing: Outgoing::Local(local.connect(events)) }, receiver)
+            }
+            None => connect(self.socket_url()),
+        }
     }
 
     pub fn base(&self) -> &str {
@@ -99,12 +146,21 @@ impl Api {
             Some(body) => Some(serde_json::to_string(body).map_err(|e| NetError::Message(e.to_string()))?),
             None => None,
         };
+        if self.is_local() {
+            let answer = self.ask_local(method, path, body.unwrap_or_default().into_bytes()).await.unwrap_or_default();
+            return Self::finish(Ok((answer.0, String::from_utf8_lossy(&answer.1).into_owned())));
+        }
         let answer = platform::request(&self.executor, method, url, self.token.clone(), body).await;
         Self::finish(answer)
     }
 
     /// Sends a file chosen by the user as the body of a POST to `path`.
     pub async fn upload<T: DeserializeOwned>(&self, path: &str, file: &PickedFile) -> NetResult<T> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.local.is_some() {
+            let bytes = std::fs::read(&file.handle).map_err(|e| NetError::Message(format!("Could not read the file: {e}")))?;
+            return self.upload_bytes(path, bytes, file.mime()).await;
+        }
         let url = format!("{}{path}", self.base);
         let answer = platform::send_file(&self.executor, url, self.token.clone(), &file.handle, file.mime()).await;
         Self::finish(answer)
@@ -112,6 +168,10 @@ impl Api {
 
     /// Sends bytes as the body of a POST to `path`.
     pub async fn upload_bytes<T: DeserializeOwned>(&self, path: &str, bytes: Vec<u8>, mime: &str) -> NetResult<T> {
+        if self.is_local() {
+            let answer = self.ask_local("POST", path, bytes).await.unwrap_or_default();
+            return Self::finish(Ok((answer.0, String::from_utf8_lossy(&answer.1).into_owned())));
+        }
         let url = format!("{}{path}", self.base);
         let answer = platform::send_bytes(&self.executor, url, self.token.clone(), bytes, mime.to_owned()).await;
         Self::finish(answer)
@@ -120,9 +180,12 @@ impl Api {
     /// The raw body of a GET, for files.
     pub async fn get_bytes(&self, path: &str) -> NetResult<Vec<u8>> {
         let url = format!("{}{path}", self.base);
-        let (status, bytes) = platform::fetch_bytes(&self.executor, url, self.token.clone())
-            .await
-            .map_err(|e| NetError::Message(format!("Could not reach the server: {e}")))?;
+        let (status, bytes) = match self.ask_local("GET", path, Vec::new()).await {
+            Some(answer) => answer,
+            None => platform::fetch_bytes(&self.executor, url, self.token.clone())
+                .await
+                .map_err(|e| NetError::Message(format!("Could not reach the server: {e}")))?,
+        };
         match status {
             200..=299 => Ok(bytes),
             401 => Err(NetError::Unauthorized),
@@ -259,25 +322,31 @@ pub enum SocketEvent {
 
 /// The sending half of a sync connection. Dropping it closes the connection.
 pub struct Socket {
-    outgoing: platform::Outgoing,
+    outgoing: Outgoing,
+}
+
+enum Outgoing {
+    Net(platform::Outgoing),
+    Local(Box<dyn Fn(String) -> bool + Send>),
 }
 
 impl Socket {
     /// Queues a message; returns false when the connection is gone.
     pub fn send(&self, msg: &ClientMsg) -> bool {
-        match serde_json::to_string(msg) {
-            Ok(json) => platform::send(&self.outgoing, json),
-            Err(_) => false,
+        let Ok(json) = serde_json::to_string(msg) else { return false };
+        match &self.outgoing {
+            Outgoing::Net(outgoing) => platform::send(outgoing, json),
+            Outgoing::Local(send) => send(json),
         }
     }
 }
 
 /// Opens a sync connection. Events arrive on the returned receiver, ending
 /// with [`SocketEvent::Closed`].
-pub fn connect(url: String) -> (Socket, UnboundedReceiver<SocketEvent>) {
+fn connect(url: String) -> (Socket, UnboundedReceiver<SocketEvent>) {
     let (events, receiver) = unbounded();
     let outgoing = platform::connect(url, events);
-    (Socket { outgoing }, receiver)
+    (Socket { outgoing: Outgoing::Net(outgoing) }, receiver)
 }
 
 fn deliver(events: &UnboundedSender<SocketEvent>, text: &str) {

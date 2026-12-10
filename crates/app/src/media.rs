@@ -154,6 +154,8 @@ pub fn open(url: &str, cx: &mut App) {
     cx.spawn(async move |cx| {
         let ticket = api.post::<BlobTicket>(&format!("/api/blob-tickets/{id}"), &()).await;
         let _ = cx.update(|cx| match ticket {
+            // A local workspace answers with a `file://` address of its own.
+            Ok(ticket) if ticket.path.contains("://") => cx.open_url(&ticket.path),
             Ok(ticket) => cx.open_url(&format!("{base}{}", ticket.path)),
             Err(error) => log::warn!("could not open the file: {error}"),
         });

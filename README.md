@@ -83,6 +83,8 @@ desktop and browser run the same code.
   login in **Administration** and can unlink it too. Passwords keep working,
   so unlinking never locks anyone out. The desktop app opens the sign-in in
   the system browser and waits for it to finish.
+- **Local notes.** The desktop app also works without a server, with the
+  notes in files on the computer (see [Local notes](#local-notes)).
 - **Addresses.** In the browser the address follows what is open
   (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
   on the same page, Back and Forward work, and a copied address opens that
@@ -196,8 +198,9 @@ To build it yourself:
 cargo run --release -p clown-app --bin clownnotes
 ```
 
-On first start it asks for the server address. On Debian or Ubuntu the build
-needs these packages:
+On first start it asks for the server address, or offers **Use without a
+server**: local notes, kept only on this computer (see below). On Debian or
+Ubuntu the build needs these packages:
 
 ```sh
 sudo apt install -y pkg-config clang libasound2-dev libfontconfig-dev \
@@ -207,6 +210,22 @@ sudo apt install -y pkg-config clang libasound2-dev libfontconfig-dev \
 
 The session is kept in `settings.json` in the `clownnotes` folder of your
 configuration directory (`~/.config/clownnotes` on Linux).
+
+### Local notes
+
+**Use without a server** on the sign-in screen opens a workspace that lives
+in files on this computer. Pages, notes, whiteboards, the page tree, the
+trash, links between pages, search, the graph and pictures all work as with a
+server; accounts, public links, page history, publishing, import and export
+and agents (MCP) need a server and are left out. The app reopens local notes
+on the next start until **Close local notes** in the menu at the top of the
+sidebar.
+
+The files are in `clownnotes/workspaces/<id>/` in your data directory
+(`~/.local/share` on Linux): `workspace.loro` holds the page tree,
+`pages/<id>.loro` each page, and `blobs/` the uploaded files. Copy that
+folder to back it up. Syncing local notes between devices through Google
+Drive is planned.
 
 ## Agents over MCP
 
