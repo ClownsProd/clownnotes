@@ -41,6 +41,19 @@ desktop and browser run the same code.
 - **Public links.** **Share** gives a page a read-only link that also covers
   its sub-pages, for people without an account. The link stops working when
   sharing is switched off or the page is deleted.
+- **Export.** **Export organization (.zip)** in the menu at the top of the
+  sidebar downloads everything an organization holds, for any member. The
+  zip has one markdown file per page in folders that follow the page tree
+  (front matter with the title and dates; links between pages and to files
+  become relative paths, so the folder reads well in Obsidian or any
+  editor). A page's whiteboard notes are written into its file after its
+  note, in the order its connectors lead from the page's own card, then the
+  rest top to bottom; connector labels appear in italics. `assets/` holds
+  every file uploaded to the organization, including files no page uses any
+  more. `.clownnotes/` keeps an exact copy of each page (note, whiteboard
+  with positions, sizes, colours, connectors and drawings, and settings) for
+  importing back. Pages in the trash are left out. Over the API:
+  `GET /api/orgs/<id>/export` with the usual token.
 - **Addresses.** In the browser the address follows what is open
   (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
   on the same page, Back and Forward work, and a copied address opens that

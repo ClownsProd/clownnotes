@@ -14,6 +14,7 @@ mod api;
 mod auth;
 mod blobs;
 mod error;
+mod export;
 mod hub;
 mod import;
 mod mcp;

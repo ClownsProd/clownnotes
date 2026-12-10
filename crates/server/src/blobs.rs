@@ -37,15 +37,23 @@ pub struct BlobStore {
     /// Largest upload accepted, in bytes.
     pub max_bytes: u64,
     tickets: Mutex<HashMap<String, (Id, i64)>>,
+    /// Tickets for downloading an organization's export: organization id
+    /// and when the ticket expires. See [`crate::export`].
+    pub(crate) export_tickets: Mutex<HashMap<String, (Id, i64)>>,
 }
 
 impl BlobStore {
     pub fn new(dir: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, max_bytes, tickets: Mutex::new(HashMap::new()) })
+        Ok(Self {
+            dir,
+            max_bytes,
+            tickets: Mutex::new(HashMap::new()),
+            export_tickets: Mutex::new(HashMap::new()),
+        })
     }
 
-    fn file(&self, sha: &str) -> PathBuf {
+    pub(crate) fn file(&self, sha: &str) -> PathBuf {
         self.dir.join(sha)
     }
 
@@ -304,24 +312,29 @@ async fn send(state: &AppState, id: &str, request: Request) -> Response {
                 .iter()
                 .any(|prefix| info.mime.starts_with(prefix))
                 && !info.mime.starts_with("image/svg");
-            let filename: String =
-                info.name.chars().map(|c| if c == '"' || c.is_control() { '_' } else { c }).collect();
-            let encoded: String = filename
-                .bytes()
-                .map(|b| if b.is_ascii_alphanumeric() || b"-._".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-                .collect();
-            let ascii: String = filename.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
-            let disposition = format!(
-                "{}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}",
-                if inline { "inline" } else { "attachment" }
-            );
-            if let Ok(value) = HeaderValue::from_str(&disposition) {
+            if let Some(value) = disposition(inline, &info.name) {
                 headers.insert(header::CONTENT_DISPOSITION, value);
             }
             response
         }
         Err(e) => AppError::Internal(format!("file storage: {e}")).into_response(),
     }
+}
+
+/// A `Content-Disposition` header naming the file `name`, shown in the
+/// browser when `inline`, otherwise downloaded.
+pub(crate) fn disposition(inline: bool, name: &str) -> Option<HeaderValue> {
+    let filename: String = name.chars().map(|c| if c == '"' || c.is_control() { '_' } else { c }).collect();
+    let encoded: String = filename
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    let ascii: String = filename.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    let value = format!(
+        "{}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}",
+        if inline { "inline" } else { "attachment" }
+    );
+    HeaderValue::from_str(&value).ok()
 }
 
 /// `POST /api/blobs/{id}/ticket`: an address that opens the file for a few

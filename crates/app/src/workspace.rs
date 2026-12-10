@@ -671,6 +671,29 @@ impl Workspace {
 
     // ---- Account ----
 
+    /// Downloads the open organization as a zip of markdown files, an exact
+    /// copy and its files. A browser tab cannot send the session's token,
+    /// so the server first hands out a one-time address for the download.
+    fn export_org(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        let api = self.api.clone();
+        let base = api.base().to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let ticket = api.post::<BlobTicket>(&format!("/api/orgs/{}/export-ticket", org.id), &()).await;
+            let _ = this.update_in(cx, |this, window, cx| match ticket {
+                Ok(ticket) => {
+                    cx.open_url(&format!("{base}{}", ticket.path));
+                    window.push_notification(
+                        (NotificationType::Info, "The download starts once the export is ready."),
+                        cx,
+                    );
+                }
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let api = self.api.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -782,6 +805,10 @@ impl Workspace {
                                     crate::trash::open_trash_dialog(this.api.clone(), org, window, cx);
                                 }
                             },
+                        )))
+                        .item(PopupMenuItem::new("Export organization (.zip)").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| this.export_org(window, cx),
                         )));
                     }
                     let chosen = theme::choice();

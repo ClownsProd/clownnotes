@@ -4,11 +4,13 @@
 Usage: smoke.py BASE_URL ADMIN_USER ADMIN_PASSWORD
 Creates its own organization and users, so it is safe to run repeatedly.
 """
+import io
 import json
 import sys
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 
 base, admin_user, admin_password = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
 failures = []
@@ -166,6 +168,23 @@ call("GET", f"/api/public/{share['token']}/pages/{roadmap['id']}", expect=404)
 call("DELETE", f"/api/pages/{spec['id']}/share", token=user)
 call("GET", f"/api/public/{share['token']}", expect=404)
 check("the server names itself for clients hosted elsewhere", call("GET", "/api/info")["name"] == "clownnotes")
+
+# Export: a zip of markdown files, an exact copy and the files, for members.
+call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, stranger, expect=403)
+ticket = call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, user)
+with urllib.request.urlopen(base + ticket["path"]) as response:
+    exported = zipfile.ZipFile(io.BytesIO(response.read()))
+names = exported.namelist()
+check(
+    "the export has markdown files and an exact copy",
+    any(n.endswith("/Project.md") for n in names)
+    and any(n.endswith("/Project/Spec.md") for n in names)
+    and any(n.endswith("/.clownnotes/manifest.json") for n in names),
+    str(names),
+)
+project_md = exported.read(next(n for n in names if n.endswith("/Project.md"))).decode()
+check("the export writes whiteboard notes into the page", "Is the scope right?" in project_md, project_md)
+call("GET", ticket["path"], expect=404)
 
 # Clean up what this run created.
 call("DELETE", f"/api/admin/orgs/{org['id']}", token=admin)

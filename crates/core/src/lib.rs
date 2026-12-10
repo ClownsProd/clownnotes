@@ -5,6 +5,7 @@
 //! protocol, the page document schema and the link syntax.
 
 pub mod doc;
+pub mod export;
 pub mod links;
 pub mod model;
 pub mod proto;

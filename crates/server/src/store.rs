@@ -499,6 +499,15 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn org(&self, id: &str) -> AppResult<Org> {
+        self.db()
+            .query_row("SELECT id, name FROM orgs WHERE id = ?1", [id], |row| {
+                Ok(Org { id: row.get(0)?, name: row.get(1)? })
+            })
+            .optional()?
+            .ok_or(AppError::NotFound("organization"))
+    }
+
     pub fn can_access_org(&self, user: &User, org_id: &str) -> AppResult<bool> {
         let db = self.db();
         if user.is_admin {
@@ -1279,6 +1288,19 @@ impl Store {
             )
             .optional()?
             .ok_or(AppError::NotFound("file"))
+    }
+
+    /// The organization's files, oldest first, each with the name of its
+    /// bytes on disk; `used_in` is left empty.
+    pub fn blob_files(&self, org_id: &str) -> AppResult<Vec<(BlobInfo, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT b.id, b.org_id, b.name, b.mime, b.size, b.created_at, u.display_name, b.sha256
+             FROM blobs b LEFT JOIN users u ON u.id = b.created_by
+             WHERE b.org_id = ?1 ORDER BY b.created_at, b.id",
+        )?;
+        let rows = stmt.query_map([org_id], |r| Ok((blob_from(r)?, r.get(7)?)))?.collect::<Result<_, _>>()?;
+        Ok(rows)
     }
 
     /// The organization's files, newest first, each with the pages using it.
