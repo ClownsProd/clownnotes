@@ -897,13 +897,14 @@ impl Render<'_> {
             // The first note of the page is the page itself on the board.
             if in_doc(note) && !body_placed {
                 body_placed = true;
-                board.nodes.push(card(BODY_NODE.to_owned(), NodeKind::Page, Some(page_id.clone()), String::new(), rect));
+                let body = card(BODY_NODE.to_owned(), NodeKind::Page, Some(page_id.clone()), String::new(), rect);
+                board.nodes.push(BoardNode { scale: note_scale(note), ..body });
                 cards.insert(id, (BODY_NODE.to_owned(), rect));
                 continue;
             }
             canvas_only |= !in_doc(note);
             let text = self.markdown_of(children(note));
-            board.nodes.push(card(id.clone(), NodeKind::Text, None, text, rect));
+            board.nodes.push(BoardNode { scale: note_scale(note), ..card(id.clone(), NodeKind::Text, None, text, rect) });
             cards.insert(id.clone(), (id, rect));
         }
 
@@ -1056,7 +1057,13 @@ impl Render<'_> {
 fn card(id: Id, kind: NodeKind, page_id: Option<Id>, text: String, rect: [f64; 4]) -> BoardNode {
     // Text cards grow to fit what they hold; page cards keep their height.
     let h = if kind == NodeKind::Text || page_id.is_some() && id == BODY_NODE { 0. } else { rect[3] };
-    BoardNode { id, kind, page_id, text, x: rect[0], y: rect[1], w: rect[2].max(120.), h, color: None }
+    BoardNode { id, kind, page_id, text, x: rect[0], y: rect[1], w: rect[2].max(120.), h, color: None, scale: 1.0 }
+}
+
+/// The size an AFFiNE note is drawn at on the canvas. Its `xywh` is already
+/// the size on the canvas, as a card's is, so nothing else changes.
+fn note_scale(note: &Value) -> f64 {
+    note.pointer("/props/edgeless/scale").and_then(Value::as_f64).map(clown_core::doc::clamp_scale).unwrap_or(1.0)
 }
 
 fn flavour(block: &Value) -> &str {
@@ -1367,7 +1374,7 @@ mod tests {
                     ])) },
                     "children": []
                 }] },
-                { "id": "side", "flavour": "affine:note", "props": { "xywh": "[-600,0,498,200]", "displayMode": "edgeless" }, "children": [para("Only on the canvas")] },
+                { "id": "side", "flavour": "affine:note", "props": { "xywh": "[-600,0,498,200]", "displayMode": "edgeless", "edgeless": { "scale": 1.5 } }, "children": [para("Only on the canvas")] },
                 { "id": "surf", "flavour": "affine:surface", "props": { "elements": {
                     "s1": { "type": "shape", "xywh": "[900,0,200,44]", "text": surface_text("Idea") },
                     "s2": { "type": "shape", "xywh": "[900,300,200,44]" },
@@ -1412,6 +1419,7 @@ mod tests {
         assert_eq!((body.x, body.y, body.w, body.page_id.as_deref()), (10., 20., 800., Some("page1")));
         let side = board.nodes.iter().find(|n| n.id == "side").unwrap();
         assert_eq!((side.kind, side.text.as_str(), side.x), (NodeKind::Text, "Only on the canvas", -600.));
+        assert_eq!((side.scale, body.scale), (1.5, 1.0));
         assert!(board.nodes.iter().any(|n| n.id == "s1" && n.text == "Idea"));
         // An empty shape nothing joins is left out.
         assert!(!board.nodes.iter().any(|n| n.id == "s2"));

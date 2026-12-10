@@ -32,7 +32,8 @@ desktop and browser run the same code.
 - **Whiteboard.** The page's own note lies on its whiteboard as the first
   card; editing it there edits the page. Around it go further notes (markdown
   too), cards for other pages, labelled connectors, and freehand drawing with
-  a pen and an eraser. A connector between two pages is a relation between
+  a pen and an eraser. A selected card can be drawn larger or smaller
+  (**Scale**, 50% to 300%), text and all. A connector between two pages is a relation between
   those pages, shown in both pages' relation lists and returned to agents.
 - **Live editing.** Notes and whiteboards are CRDT documents
   ([Loro](https://loro.dev)); edits from several people and agents merge
@@ -176,7 +177,7 @@ The agent can do what the token's owner can do.
 | `get_whiteboard` | A page's whiteboard: cards, connectors, and the relations they express, such as `Spec -[implements]-> Roadmap`. |
 | `get_org_graph` | Every page and every relation (parent, link, whiteboard) of an organization. |
 | `create_page`, `update_page`, `move_page`, `delete_page` | Edit pages and the tree. |
-| `whiteboard_add_card`, `whiteboard_connect`, `whiteboard_remove` | Edit a whiteboard. |
+| `whiteboard_add_card`, `whiteboard_connect`, `whiteboard_remove` | Edit a whiteboard. A card can be given a `scale` (1 is the usual size). |
 
 ## Layout of the code
 

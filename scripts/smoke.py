@@ -124,7 +124,7 @@ error, text = tool(api, "create_page", org_id=org["id"], title="Risks", parent_i
 risks = json.loads(text)
 error, text = tool(api, "whiteboard_connect", page_id=project["id"], **{"from": spec["id"], "to": roadmap["id"]}, label="implements")
 check("MCP connects two pages on a whiteboard", not error, text)
-error, text = tool(api, "whiteboard_add_card", page_id=project["id"], text="Is the scope right?")
+error, text = tool(api, "whiteboard_add_card", page_id=project["id"], text="Is the scope right?", scale=2)
 note_id = json.loads(text)["node_id"]
 error, text = tool(api, "whiteboard_connect", page_id=project["id"], **{"from": note_id, "to": risks["id"]}, label="question for")
 check("MCP connects a text note to a page", not error, text)
@@ -133,6 +133,8 @@ check("MCP rejects an unknown endpoint", error)
 error, text = tool(api, "get_whiteboard", page_id=project["id"])
 board = json.loads(text)
 check("MCP whiteboard has cards and connectors", len(board["nodes"]) == 4 and len(board["edges"]) == 2, text)
+note = next((n for n in board["nodes"] if n["node_id"] == note_id), {})
+check("MCP card keeps its scale", note.get("scale") == 2, str(note))
 check("MCP whiteboard relations are readable", "Spec -[implements]-> Roadmap 2027" in board["relations"], str(board["relations"]))
 error, text = tool(api, "get_page_relations", page_id=roadmap["id"])
 incoming = json.loads(text)["relations"]["incoming"]

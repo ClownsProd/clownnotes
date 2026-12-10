@@ -64,6 +64,24 @@ pub struct BoardNode {
     pub h: f64,
     /// Name of a palette colour, e.g. `yellow`.
     pub color: Option<String>,
+    /// How large the card is drawn: its text, padding and corners grow
+    /// together. 1 is the usual size. `x`, `y` and `w` are on-board sizes
+    /// already scaled; the content gets `w / scale` of width to lay out in.
+    #[serde(default = "one")]
+    pub scale: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// The smallest and largest scale a card may have.
+pub const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+
+/// A card's scale as stored: missing or 0 (documents from before scales
+/// existed) is 1, anything else is kept within [`SCALE_RANGE`].
+pub fn clamp_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale.clamp(*SCALE_RANGE.start(), *SCALE_RANGE.end()) } else { 1.0 }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -276,6 +294,7 @@ impl PageDoc {
                     w: number("w"),
                     h: number("h"),
                     color: string("color").filter(|s| !s.is_empty()),
+                    scale: clamp_scale(number("scale")),
                 });
             }
         }
@@ -330,6 +349,7 @@ impl PageDoc {
         set_num(&map, "w", node.w)?;
         set_num(&map, "h", node.h)?;
         set_str(&map, "color", node.color.as_deref().unwrap_or(""))?;
+        set_num(&map, "scale", clamp_scale(node.scale))?;
         self.doc.commit();
         Ok(())
     }
@@ -500,6 +520,46 @@ mod tests {
             w: 200.0,
             h: 80.0,
             color: None,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn node_scale_round_trips_and_defaults_to_one() {
+        let doc = PageDoc::new();
+        doc.put_node(&BoardNode { scale: 2.0, ..node("a", 0.0) }).unwrap();
+        doc.put_node(&BoardNode { scale: 50.0, ..node("b", 0.0) }).unwrap();
+        let board = PageDoc::from_bytes(&doc.snapshot()).unwrap().board();
+        assert_eq!(board.nodes[0].scale, 2.0);
+        assert_eq!(board.nodes[1].scale, 4.0, "kept within the range");
+
+        // A node written before scales existed has no "scale" field.
+        let old = PageDoc::new();
+        old.put_node(&node("c", 0.0)).unwrap();
+        entry(&old.doc.get_map(NODES), "c").unwrap().delete("scale").unwrap();
+        old.doc.commit();
+        assert_eq!(old.board().nodes[0].scale, 1.0);
+
+        // Nor in JSON, as an older server or client would send it.
+        let json = r#"{"id":"d","kind":"text","page_id":null,"text":"","x":0,"y":0,"w":100,"h":0,"color":null}"#;
+        assert_eq!(serde_json::from_str::<BoardNode>(json).unwrap().scale, 1.0);
+    }
+
+    #[test]
+    fn a_scale_change_and_a_text_edit_merge() {
+        let a = PageDoc::new();
+        a.put_node(&BoardNode { kind: NodeKind::Text, text: "Note".into(), ..node("n", 0.0) }).unwrap();
+        let b = PageDoc::from_bytes(&a.snapshot()).unwrap();
+        let (va, vb) = (a.version(), b.version());
+        let scaled = BoardNode { scale: 1.5, w: 300.0, ..a.board().nodes[0].clone() };
+        a.put_node(&scaled).unwrap();
+        let edited = BoardNode { text: "Note, longer".into(), ..b.board().nodes[0].clone() };
+        b.put_node(&edited).unwrap();
+        b.import(&a.updates_since(&va)).unwrap();
+        a.import(&b.updates_since(&vb)).unwrap();
+        for doc in [&a, &b] {
+            let node = &doc.board().nodes[0];
+            assert_eq!((node.scale, node.w, node.text.as_str()), (1.5, 300.0, "Note, longer"));
         }
     }
 

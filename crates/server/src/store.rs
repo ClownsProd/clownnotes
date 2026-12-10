@@ -1659,6 +1659,7 @@ mod tests {
             w: 1.0,
             h: 1.0,
             color: None,
+            scale: 1.0,
         };
         let board = Board {
             nodes: vec![node("n1", Some(&a), ""), node("n2", Some(&b), ""), node("n3", None, "open question")],

@@ -13,6 +13,7 @@ use clown_core::doc::{BODY_NODE, Stroke};
 use clown_core::links::PAGE_SCHEME;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -32,6 +33,24 @@ const CARD_H: f64 = 52.;
 const MIN_W: f64 = 180.;
 /// Space between a note card's edge and its text, in rems (AFFiNE's inset).
 const CARD_PAD: f32 = 1.5;
+/// The scales a card can be given from the selection bar.
+const SCALES: [f64; 7] = [0.5, 0.75, 1., 1.25, 1.5, 2., 3.];
+
+/// The narrowest a card may be on the board: its content, laid out at the
+/// card's scale, keeps `MIN_W` of width.
+fn min_w(node: &BoardNode) -> f64 {
+    MIN_W * node.scale
+}
+
+/// The height of a card that does not follow its content (a page card).
+fn fixed_h(node: &BoardNode) -> f64 {
+    CARD_H * node.scale
+}
+
+/// A scale as the selection bar shows it, e.g. `125%`.
+fn percent(scale: f64) -> String {
+    format!("{}%", (scale * 100.).round())
+}
 /// The height assumed for a card that has not been laid out yet.
 const UNMEASURED_H: f32 = 120.;
 const MIN_ZOOM: f32 = 0.2;
@@ -514,6 +533,7 @@ impl PageView {
             w: BODY_W,
             h: 0.,
             color: None,
+            scale: 1.0,
         });
         let mut cards = vec![body.clone()];
         cards.extend(board.nodes.iter().filter(|node| node.id != body.id).cloned());
@@ -523,19 +543,19 @@ impl PageView {
     fn node_rect(&self, node: &BoardNode) -> Rect {
         let (zoom, (pan_x, pan_y)) = (self.board.zoom, self.board.pan);
         let (mut x, mut y) = (node.x as f32 * zoom + pan_x, node.y as f32 * zoom + pan_y);
-        let mut w = node.w.max(MIN_W) as f32;
+        let mut w = node.w.max(min_w(node)) as f32;
         match &self.board.drag {
             Some(Drag::Move { dx, dy, .. }) if self.board.node_selected(&node.id) => {
                 x += dx;
                 y += dy;
             }
-            Some(Drag::Resize { id, dw, .. }) if *id == node.id => w = (w + dw / zoom).max(MIN_W as f32),
+            Some(Drag::Resize { id, dw, .. }) if *id == node.id => w = (w + dw / zoom).max(min_w(node) as f32),
             _ => {}
         }
         let h = if self.grows(node) {
             self.board.heights.borrow().get(&node.id).copied().unwrap_or(UNMEASURED_H)
         } else {
-            CARD_H as f32
+            fixed_h(node) as f32
         };
         Rect { x, y, w: w * zoom, h: h * zoom }
     }
@@ -721,6 +741,7 @@ impl PageView {
             w,
             h,
             color: None,
+            scale: 1.0,
         };
         self.board.tool = Tool::Select;
         self.board.select(Some(Selected::Node(node.id.clone())));
@@ -1093,7 +1114,7 @@ impl PageView {
                 if dw != 0.
                     && let Some(mut node) = cards.into_iter().find(|n| n.id == id)
                 {
-                    node.w = (node.w.max(MIN_W) + dw as f64 / zoom).max(MIN_W);
+                    node.w = (node.w.max(min_w(&node)) + dw as f64 / zoom).max(min_w(&node));
                     self.change_board(cx, |doc| doc.put_node(&node));
                 }
             }
@@ -1275,6 +1296,7 @@ impl PageView {
             w: NOTE_W,
             h: 0.,
             color: None,
+            scale: 1.0,
         };
         self.board.tool = Tool::Select;
         self.board.select(Some(Selected::Node(node.id.clone())));
@@ -1295,11 +1317,11 @@ impl PageView {
         let (mut left, mut top, mut right, mut bottom) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for node in &copied.nodes {
             let h = match node.kind {
-                NodeKind::Page => CARD_H,
+                NodeKind::Page => fixed_h(node),
                 _ => copied.heights.get(&node.id).copied().unwrap_or(UNMEASURED_H) as f64,
             };
             (left, top) = (left.min(node.x), top.min(node.y));
-            (right, bottom) = (right.max(node.x + node.w.max(MIN_W)), bottom.max(node.y + h));
+            (right, bottom) = (right.max(node.x + node.w.max(min_w(node))), bottom.max(node.y + h));
         }
         for &(x, y) in copied.strokes.iter().flat_map(|stroke| &stroke.points) {
             (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
@@ -1775,6 +1797,7 @@ impl PageView {
             self.swatches("stroke-color", same.then_some(first.as_str()), recolor, cx)
         });
         let sides = edge.as_ref().map(|edge| self.render_sides(edge, cx));
+        let scale_menu = (!read_only).then(|| self.render_scale_menu(cards, cx)).flatten();
         let actions = self
             .bar(cx)
             .when(count > 1, |this| {
@@ -1794,6 +1817,7 @@ impl PageView {
                     move |this, _, window, cx| this.start_note_edit(&node, window, cx),
                 )))
             })
+            .children(scale_menu)
             .when_some(stroke_colors, |this, swatches| this.children(swatches))
             .when_some(edge, |this, edge| {
                 let recolor = {
@@ -1848,6 +1872,48 @@ impl PageView {
                 )
             });
         Some(v_flex().items_center().gap_2().children(sides).child(actions))
+    }
+
+    /// The scale of the selected cards, to choose another: "Scale 100%", or
+    /// "Scale mixed" when they differ. None when no card is selected.
+    fn render_scale_menu(&self, cards: &[BoardNode], cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let scales: Vec<f64> =
+            cards.iter().filter(|node| self.board.node_selected(&node.id)).map(|node| node.scale).collect();
+        let first = *scales.first()?;
+        let same = scales.iter().all(|scale| (scale - first).abs() < 1e-6).then_some(first);
+        let view = cx.entity();
+        let button = Button::new("board-scale")
+            .ghost()
+            .small()
+            .label(format!("Scale {}", same.map(percent).unwrap_or_else(|| "mixed".into())))
+            .tooltip("How large the card is drawn")
+            .dropdown_menu(move |mut menu, window, _| {
+                for scale in SCALES {
+                    let chosen = same.is_some_and(|same| (same - scale).abs() < 1e-6);
+                    menu = menu.item(
+                        PopupMenuItem::new(percent(scale))
+                            .checked(chosen)
+                            .on_click(window.listener_for(&view, move |this, _, _, cx| this.scale_selected(scale, cx))),
+                    );
+                }
+                menu
+            });
+        Some(button)
+    }
+
+    /// Gives every selected card `scale`, as one step to undo. Each keeps
+    /// its top left corner, and its width grows with it, so its text wraps
+    /// where it did.
+    fn scale_selected(&mut self, scale: f64, cx: &mut Context<Self>) {
+        let (_, cards) = self.board_cards();
+        let changed: Vec<BoardNode> = cards
+            .into_iter()
+            .filter(|node| self.board.node_selected(&node.id) && (node.scale - scale).abs() > 1e-6)
+            .map(|node| BoardNode { w: node.w.max(min_w(&node)) * scale / node.scale, scale, ..node })
+            .collect();
+        if !changed.is_empty() {
+            self.change_board(cx, |doc| changed.iter().try_for_each(|node| doc.put_node(node)));
+        }
     }
 
     fn render_zoom(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2034,14 +2100,14 @@ impl PageView {
             .top(px(rect.y))
             .w(px(rect.w))
             .when(!grows, |this| this.h(px(rect.h)))
-            .rounded(px(10. * zoom))
+            .rounded(px(10. * zoom * node.scale as f32))
             .border_1()
             .border_color(if selected { cx.theme().primary } else { cx.theme().border })
             .when(selected && !alone, |this| this.border_2())
             .bg(theme::card(cx))
             .shadow_sm()
             .when(!editing, |this| this.cursor_pointer())
-            .child(Scaled::new(zoom, content.size_full().text_size(rems(0.95)).line_height(rems(1.5))))
+            .child(Scaled::new(zoom * node.scale as f32, content.size_full().text_size(rems(0.95)).line_height(rems(1.5))))
             .children(measure)
             .on_mouse_down(
                 MouseButton::Left,

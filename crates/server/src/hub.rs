@@ -336,6 +336,7 @@ mod tests {
                 w: 10.0,
                 h: 10.0,
                 color: None,
+                scale: 1.0,
             })?;
             doc.put_node(&BoardNode {
                 id: "n2".into(),
@@ -347,6 +348,7 @@ mod tests {
                 w: 10.0,
                 h: 10.0,
                 color: None,
+                scale: 1.0,
             })?;
             doc.put_edge(&BoardEdge { id: "e1".into(), from: "n2".into(), to: "n1".into(), label: "about".into(), ..Default::default() })
         })

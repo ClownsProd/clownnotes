@@ -189,6 +189,10 @@ fn tools() -> Vec<Value> {
                 "text": s("Text of a free-standing note."),
                 "x": { "type": "number" },
                 "y": { "type": "number" },
+                "scale": {
+                    "type": "number",
+                    "description": "How large the card is drawn, text and all: 1 is the usual size, 2 twice as large (0.25 to 4).",
+                },
             }),
             &["page_id"],
         ),
@@ -340,8 +344,11 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
                 return Err(AppError::bad("give either card_page_id or text"));
             }
             let position = args.get("x").and_then(Value::as_f64).zip(args.get("y").and_then(Value::as_f64));
+            let scale = args.get("scale").and_then(Value::as_f64).map(clown_core::doc::clamp_scale).unwrap_or(1.0);
             let id = state.hub.edit(&board_page, &user.id, |doc| {
-                let node = new_node(doc, card_page.as_ref().map(|p| p.id.clone()), text, position);
+                let mut node = new_node(doc, card_page.as_ref().map(|p| p.id.clone()), text, position);
+                // The width on the board grows with the card, so its text wraps as at 1.
+                (node.scale, node.w) = (scale, node.w * scale);
                 doc.put_node(&node)?;
                 Ok(node.id)
             })?;
@@ -431,6 +438,7 @@ fn new_node(doc: &PageDoc, page_id: Option<Id>, text: String, position: Option<(
         w: 220.0,
         h: 90.0,
         color: None,
+        scale: 1.0,
     }
 }
 
@@ -509,6 +517,8 @@ fn whiteboard_json(state: &AppState, page: &PageMeta, board: &Board) -> AppResul
                 "text": Some(&node.text).filter(|t| !t.is_empty()),
                 "x": node.x,
                 "y": node.y,
+                // How large it is drawn; 1 is the usual size.
+                "scale": node.scale,
             })
         })
         .collect();
