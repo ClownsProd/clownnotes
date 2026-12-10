@@ -244,6 +244,7 @@ fn blob_from(row: &Row<'_>) -> rusqlite::Result<BlobInfo> {
         created_at: row.get(5)?,
         created_by: row.get(6)?,
         used_in: Vec::new(),
+        in_trash: Vec::new(),
     })
 }
 
@@ -1552,7 +1553,9 @@ impl Store {
         Ok(rows)
     }
 
-    /// The organization's files, newest first, each with the pages using it.
+    /// The organization's files, newest first, each with the pages using it
+    /// in their note or on their whiteboard (pictures on a whiteboard are
+    /// in its cards' text), live pages and pages in the trash apart.
     pub fn blobs(&self, org_id: &str) -> AppResult<Vec<BlobInfo>> {
         let db = self.db();
         let mut stmt = db.prepare(
@@ -1562,13 +1565,19 @@ impl Store {
         )?;
         let mut blobs: Vec<BlobInfo> = stmt.query_map([org_id], blob_from)?.collect::<Result<_, _>>()?;
         let mut used = db.prepare(
-            "SELECT id, title FROM pages WHERE org_id = ?1 AND deleted_at IS NULL AND instr(markdown, ?2) > 0
-             ORDER BY title",
+            "SELECT p.id, p.title, p.deleted_at IS NOT NULL FROM pages p
+             WHERE p.org_id = ?1
+               AND (instr(p.markdown, ?2) > 0
+                    OR EXISTS (SELECT 1 FROM board_nodes n WHERE n.board_id = p.id AND instr(n.text, ?2) > 0))
+             ORDER BY p.title",
         )?;
         for blob in &mut blobs {
-            blob.used_in = used
-                .query_map([org_id, &blob.id], |r| Ok(PageBrief { id: r.get(0)?, title: r.get(1)? }))?
+            let pages: Vec<(PageBrief, bool)> = used
+                .query_map([org_id, &blob.id], |r| Ok((PageBrief { id: r.get(0)?, title: r.get(1)? }, r.get(2)?)))?
                 .collect::<Result<_, _>>()?;
+            for (page, trashed) in pages {
+                if trashed { blob.in_trash.push(page) } else { blob.used_in.push(page) }
+            }
         }
         Ok(blobs)
     }
@@ -1780,6 +1789,43 @@ mod tests {
         let mut sorted: Vec<&PageMeta> = pages.iter().collect();
         sorted.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
         sorted.into_iter().map(|p| p.title.as_str()).collect()
+    }
+
+    #[test]
+    fn files_count_as_used_by_notes_whiteboards_and_the_trash() {
+        let (store, user, org) = setup();
+        let blob = |name: &str| store.add_blob(&org.id, name, "image/png", 1, "sha", &user.id).unwrap();
+        let (in_note, on_board, in_trash, unused) = (blob("a.png"), blob("b.png"), blob("c.png"), blob("d.png"));
+        let page = |title: &str| store.create_page(&org.id, None, title, &user.id).unwrap();
+        let (note, board_page, trashed) = (page("Note"), page("Board"), page("Old"));
+        let md = format!("![a]({})", in_note.path());
+        store.set_derived(&note.id, &md, &parse_links(&md), &Board::default()).unwrap();
+        let card = BoardNode {
+            id: "n1".into(),
+            kind: NodeKind::Text,
+            page_id: None,
+            text: format!("![b]({})", on_board.path()),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 0.0,
+            color: None,
+            scale: 1.0,
+        };
+        let board = Board { nodes: vec![card], ..Default::default() };
+        store.set_derived(&board_page.id, "", &[], &board).unwrap();
+        let md = format!("![c]({})", in_trash.path());
+        store.set_derived(&trashed.id, &md, &parse_links(&md), &Board::default()).unwrap();
+        store.trash_page(&trashed.id).unwrap();
+
+        let files = store.blobs(&org.id).unwrap();
+        let find = |id: &str| files.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(find(&in_note.id).used_in[0].title, "Note");
+        assert_eq!(find(&on_board.id).used_in[0].title, "Board");
+        assert!(find(&in_trash.id).used_in.is_empty());
+        assert_eq!(find(&in_trash.id).in_trash[0].title, "Old");
+        assert!(!find(&in_trash.id).unused());
+        assert!(find(&unused.id).unused());
     }
 
     #[test]

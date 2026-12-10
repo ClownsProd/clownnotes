@@ -81,6 +81,8 @@ pub trait Drive: Send + Sync {
     fn create_file(&self, name: &str, parent: &str, props: Props, bytes: &[u8]) -> DriveResult<File>;
     /// Replaces a file's content; [`DriveError::Missing`] when it is gone.
     fn update_file(&self, id: &str, bytes: &[u8]) -> DriveResult<File>;
+    /// Moves a file to Drive's trash (emptied by Google after 30 days).
+    fn trash(&self, id: &str) -> DriveResult<()>;
     fn download(&self, id: &str) -> DriveResult<Vec<u8>>;
     /// A token for [`Drive::changes`] from now on.
     fn start_token(&self) -> DriveResult<String>;
@@ -296,6 +298,11 @@ impl Drive for DriveHttp {
         self.send("PATCH", &url, Some("application/octet-stream"), bytes)?.json()
     }
 
+    fn trash(&self, id: &str) -> DriveResult<()> {
+        let url = format!("{}/{id}?fields=id", self.files_url());
+        self.send("PATCH", &url, Some("application/json"), br#"{"trashed":true}"#).map(|_| ())
+    }
+
     fn download(&self, id: &str) -> DriveResult<Vec<u8>> {
         let url = format!("{}/{id}?alt=media", self.files_url());
         Ok(self.send("GET", &url, None, &[])?.body)
@@ -391,6 +398,11 @@ pub mod memory {
             Ok(self.state.lock().unwrap())
         }
 
+        /// Whether a file is in the trash.
+        pub fn trashed(&self, name: &str) -> bool {
+            self.state.lock().unwrap().files.iter().any(|(f, _, _)| f.name == name && f.trashed)
+        }
+
         /// The names of all files and folders, oldest first.
         pub fn names(&self) -> Vec<String> {
             self.state.lock().unwrap().files.iter().map(|(f, _, _)| f.name.clone()).collect()
@@ -434,7 +446,7 @@ pub mod memory {
                 .files
                 .iter()
                 .map(|(f, _, _)| f)
-                .filter(|f| props.iter().all(|(k, v)| f.props.get(*k).map(String::as_str) == Some(*v)))
+                .filter(|f| !f.trashed && props.iter().all(|(k, v)| f.props.get(*k).map(String::as_str) == Some(*v)))
                 .cloned()
                 .collect())
         }
@@ -462,6 +474,14 @@ pub mod memory {
             Ok(file)
         }
 
+        fn trash(&self, id: &str) -> DriveResult<()> {
+            let mut state = self.check()?;
+            let entry = state.files.iter_mut().find(|(f, _, _)| f.id == id).ok_or(DriveError::Missing)?;
+            entry.0.trashed = true;
+            state.log.push(id.to_owned());
+            Ok(())
+        }
+
         fn download(&self, id: &str) -> DriveResult<Vec<u8>> {
             let state = self.check()?;
             state.files.iter().find(|(f, _, _)| f.id == id).map(|(_, _, b)| b.clone()).ok_or(DriveError::Missing)
@@ -475,7 +495,13 @@ pub mod memory {
             let state = self.check()?;
             let from: usize = token.parse().map_err(|_| DriveError::Missing)?;
             let ids = state.log.get(from..).ok_or(DriveError::Missing)?;
-            let files = ids.iter().filter_map(|id| state.files.iter().find(|(f, _, _)| &f.id == id)).map(|(f, _, _)| f.clone()).collect();
+            // Like Drive's own feed here: trashed files are left out.
+            let files = ids
+                .iter()
+                .filter_map(|id| state.files.iter().find(|(f, _, _)| &f.id == id))
+                .map(|(f, _, _)| f.clone())
+                .filter(|f| !f.trashed)
+                .collect();
             Ok((files, state.log.len().to_string()))
         }
     }

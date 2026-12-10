@@ -12,6 +12,8 @@
 //!   when two replicas' concurrent moves would.
 //! - `workspace` — a map with the workspace's `id` and `name`.
 //! - `blobs` — a map of file id (a content hash) → JSON of its [`BlobInfo`].
+//! - `deleted_blobs` — file id → when it was deleted, so every replica
+//!   removes its copy (and only files deleted on purpose are removed).
 //!
 //! A page's id is its tree node id written as `<peer>n<counter>` in hex, so
 //! it is unique across replicas and maps back to the node without an index.
@@ -26,6 +28,7 @@ use crate::model::{BlobInfo, Id, PageMeta, TrashedPage};
 const PAGES: &str = "pages";
 const WORKSPACE: &str = "workspace";
 const BLOBS: &str = "blobs";
+const DELETED_BLOBS: &str = "deleted_blobs";
 
 fn err(e: impl std::fmt::Display) -> DocError {
     DocError(e.to_string())
@@ -338,11 +341,58 @@ impl WorkspaceDoc {
 
     // ---- Files ----
 
+    /// Adds a file; adding one deleted before (the same content) brings it back.
     pub fn add_blob(&self, info: &BlobInfo) -> Result<(), DocError> {
         let json = serde_json::to_string(info).map_err(err)?;
         self.doc.get_map(BLOBS).insert(&info.id, json).map_err(err)?;
+        let deleted = self.doc.get_map(DELETED_BLOBS);
+        if deleted.get(&info.id).is_some() {
+            deleted.delete(&info.id).map_err(err)?;
+        }
         self.doc.commit();
         Ok(())
+    }
+
+    /// Deletes a file: it leaves the list and is marked deleted.
+    pub fn delete_blob(&self, id: &str, now: i64) -> Result<(), DocError> {
+        let blobs = self.doc.get_map(BLOBS);
+        if blobs.get(id).is_none() {
+            return Err(DocError(format!("no file {id}")));
+        }
+        blobs.delete(id).map_err(err)?;
+        self.doc.get_map(DELETED_BLOBS).insert(id, now).map_err(err)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Files deleted on purpose (and not added again since).
+    pub fn deleted_blobs(&self) -> Vec<Id> {
+        let blobs = self.doc.get_map(BLOBS);
+        let mut out: Vec<Id> = self
+            .doc
+            .get_map(DELETED_BLOBS)
+            .keys()
+            .map(|id| id.to_string())
+            .filter(|id| blobs.get(id).is_none())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Every page, in the trash or not: id, title and whether it is trashed.
+    pub fn all_pages(&self) -> Vec<(Id, String, bool)> {
+        let mut out: Vec<(Id, String, bool)> = self
+            .tree()
+            .nodes()
+            .into_iter()
+            .filter(|node| !self.tree().is_node_deleted(node).unwrap_or(true))
+            .map(|node| {
+                let title = self.meta(node).ok().and_then(|meta| string(&meta, "title")).unwrap_or_default();
+                (page_id(node), title, self.deleted_at(node).is_some())
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
     pub fn blob(&self, id: &str) -> Option<BlobInfo> {
@@ -496,10 +546,23 @@ mod tests {
             created_at: 1,
             created_by: None,
             used_in: Vec::new(),
+            in_trash: Vec::new(),
         };
         doc.add_blob(&info).unwrap();
         assert_eq!(doc.blob("abc"), Some(info.clone()));
         assert_eq!(doc.blob("nope"), None);
+        assert_eq!(doc.blobs(), std::slice::from_ref(&info));
+        // Deleting marks it for every replica; adding it again unmarks it.
+        let other = WorkspaceDoc::from_bytes(&doc.snapshot()).unwrap();
+        doc.delete_blob("abc", 5).unwrap();
+        assert!(doc.delete_blob("abc", 6).is_err());
+        assert!(doc.blobs().is_empty());
+        other.import(&doc.snapshot()).unwrap();
+        assert_eq!(other.deleted_blobs(), ["abc"]);
+        assert!(other.blob("abc").is_none());
+        other.add_blob(&info).unwrap();
+        assert!(other.deleted_blobs().is_empty());
+        doc.import(&other.snapshot()).unwrap();
         assert_eq!(doc.blobs(), [info]);
     }
 }

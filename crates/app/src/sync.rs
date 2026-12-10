@@ -450,6 +450,20 @@ impl Engine {
             .filter(|(info, here)| *here && !self.space(&space).blobs.contains_key(&info.id))
             .map(|(info, _)| info)
             .collect();
+        // Files deleted on purpose (here or elsewhere) go to Drive's trash.
+        let gone: Vec<(Id, String)> = backend
+            .deleted_blobs(&space)
+            .into_iter()
+            .filter_map(|id| self.space(&space).blobs.get(&id).cloned().map(|file| (id, file)))
+            .collect();
+        for (id, file) in gone {
+            match self.drive.trash(&file) {
+                Ok(()) | Err(DriveError::Missing) => {
+                    self.space(&space).blobs.remove(&id);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if stale.is_empty() && blobs.is_empty() {
             return Ok(());
         }
@@ -742,6 +756,18 @@ mod tests {
         a.round().unwrap();
         b.round().unwrap();
         assert_eq!(b.text(&garden.id), "Tomatoes and beans.");
+
+        // Deleting the file on b removes a's copy and trashes it in Drive.
+        let deleted: DeleteBlobsResponse =
+            call(&b.backend, "POST", &format!("/api/admin/orgs/{org}/blobs/delete"), DeleteBlobsRequest { ids: vec![file.id.clone()] });
+        assert_eq!(deleted.deleted, 1);
+        assert_eq!(b.backend.request("GET", &file.path(), Vec::new()).0, 404);
+        b.round().unwrap();
+        assert!(drive.trashed(&format!("{}-seed.txt", file.id)));
+        a.round().unwrap();
+        assert_eq!(a.backend.request("GET", &file.path(), Vec::new()).0, 404);
+        let files: Vec<BlobInfo> = call(&a.backend, "GET", &format!("/api/admin/orgs/{org}/blobs"), ());
+        assert!(files.is_empty());
 
         // A third device, and a restart of the first, catch up from Drive.
         let mut c = Device::new(&drive);

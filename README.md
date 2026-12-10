@@ -48,6 +48,13 @@ desktop and browser run the same code.
   owners and administrators switch it on and off; members see the link.
   Switching it off kills the link; publishing again makes a new one. Search
   engines do not list it, as the app draws the pages itself.
+- **Uploaded files.** **Administration → Files** lists every file uploaded
+  to an organization with its size and the pages that show it, in a note or
+  on a whiteboard; files used only by pages in the trash are marked as such.
+  Tick files to delete them together, or **Select unused** to tick every
+  file no page uses. Nothing is deleted on its own. Over the API:
+  `GET /api/admin/orgs/<id>/blobs` and
+  `POST /api/admin/orgs/<id>/blobs/delete` with `{"ids": [...]}`.
 - **Export.** **Export organization (.zip)** in the menu at the top of the
   sidebar downloads everything an organization holds, for any member. The
   zip has one markdown file per page in folders that follow the page tree
@@ -227,6 +234,10 @@ and agents (MCP) need a server and are left out. The app reopens local notes
 on the next start until **Close local notes** in the menu at the top of the
 sidebar.
 
+**Files** in the same menu lists the uploaded files with the pages that use
+them, and deletes the ones you tick (**Select unused** ticks the files no
+page uses).
+
 The files are in `clownnotes/workspaces/<id>/` in your data directory
 (`~/.local/share` on Linux): `workspace.loro` holds the page tree,
 `pages/<id>.loro` each page, and `blobs/` the uploaded files. Copy that
@@ -252,6 +263,8 @@ made and nothing else in the Drive. Its files are in a folder **ClownNotes**
 in My Drive: per workspace, each computer writes its own copy of the
 documents it changed under `replicas/`, and uploaded files are in `blobs/`.
 Leave them as they are; deleting them there loses what was only on Drive.
+A file deleted under **Files** is deleted on the other computers too, and
+its copy on Drive goes to the Drive trash, where Google keeps it for 30 days.
 
 Drive sync needs a Google OAuth client, made once by whoever builds or runs
 the app:

@@ -108,6 +108,37 @@ impl Space {
         self.tree.id()
     }
 
+    /// The files, newest first, each with the pages that use it (in the
+    /// note or on the whiteboard), live and in the trash.
+    fn files(&self) -> Vec<BlobInfo> {
+        let pages = self.tree.all_pages();
+        let mut files = self.tree.blobs();
+        files.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        for file in &mut files {
+            for (id, title, trashed) in &pages {
+                let Some(content) = self.content.get(id) else { continue };
+                let uses = content.text.contains(&file.id) || content.board.nodes.iter().any(|n| n.text.contains(&file.id));
+                if uses {
+                    let page = PageBrief { id: id.clone(), title: title.clone() };
+                    if *trashed { file.in_trash.push(page) } else { file.used_in.push(page) }
+                }
+            }
+        }
+        files
+    }
+
+    /// Removes the copies of files deleted here or on another device.
+    fn remove_deleted_files(&self) {
+        for id in self.tree.deleted_blobs() {
+            let file = self.dir.join("blobs").join(&id);
+            if file.is_file()
+                && let Err(e) = std::fs::remove_file(&file)
+            {
+                log::warn!("could not remove {}: {e}", file.display());
+            }
+        }
+    }
+
     fn doc(&mut self, page: &str) -> &PageDoc {
         self.docs.entry(page.to_owned()).or_default()
     }
@@ -379,6 +410,7 @@ impl LocalBackend {
                 let after = space.tree.version();
                 if after != before {
                     space.tree_dirty = true;
+                    space.remove_deleted_files();
                     let org = space.id();
                     Self::broadcast(state, ServerMsg::TreeChanged { org });
                 }
@@ -411,6 +443,12 @@ impl LocalBackend {
             let here = space.dir.join("blobs").join(&info.id).is_file();
             (info, here)
         }).collect()
+    }
+
+    /// Files deleted on purpose in a workspace.
+    pub(crate) fn deleted_blobs(&self, space: &str) -> Vec<Id> {
+        let state = self.state();
+        state.spaces.iter().find(|s| s.id() == space).map(|s| s.tree.deleted_blobs()).unwrap_or_default()
     }
 
     pub(crate) fn blob_bytes(&self, space: &str, id: &str) -> Option<Vec<u8>> {
@@ -525,6 +563,7 @@ impl LocalBackend {
                     created_at: now,
                     created_by: Some(state.user.display_name.clone()),
                     used_in: Vec::new(),
+                    in_trash: Vec::new(),
                 };
                 space.tree.add_blob(&info).map_err(bad)?;
                 space.tree_dirty = true;
@@ -535,6 +574,41 @@ impl LocalBackend {
                 let file = state.spaces.iter().map(|s| s.dir.join("blobs").join(id)).find(|f| f.is_file());
                 let file = file.ok_or_else(|| fail(404, "no such file"))?;
                 (200, std::fs::read(file).map_err(|e| fail(500, e))?)
+            }
+            ("GET", ["admin", "storage"]) => json(
+                &state
+                    .spaces
+                    .iter()
+                    .map(|s| {
+                        let files = s.tree.blobs();
+                        OrgStorage {
+                            org: Org { id: s.id(), name: s.tree.name() },
+                            files: files.len() as i64,
+                            bytes: files.iter().map(|f| f.size).sum(),
+                            pages: s.tree.pages().len() as i64,
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            ("GET", ["admin", "orgs", org, "blobs"]) => json(&state.spaces[space_of(&state.spaces, org)?].files()),
+            ("POST", ["admin", "orgs", org, "blobs", "delete"]) => {
+                let request: DeleteBlobsRequest = parse(body)?;
+                let at = space_of(&state.spaces, org)?;
+                let space = &mut state.spaces[at];
+                let deleted = request.ids.iter().filter(|id| space.tree.delete_blob(id, now).is_ok()).count();
+                space.remove_deleted_files();
+                space.tree_dirty = true;
+                state.changed_here();
+                json(&DeleteBlobsResponse { deleted })
+            }
+            ("DELETE", ["admin", "blobs", id]) => {
+                let at = state.spaces.iter().position(|s| s.tree.blob(id).is_some()).ok_or_else(|| fail(404, "no such file"))?;
+                let space = &mut state.spaces[at];
+                space.tree.delete_blob(id, now).map_err(bad)?;
+                space.remove_deleted_files();
+                space.tree_dirty = true;
+                state.changed_here();
+                (200, Vec::new())
             }
             ("POST", ["blob-tickets", id]) => {
                 // Opening a file hands the system a copy under its own name.
@@ -797,6 +871,17 @@ mod tests {
         let info: BlobInfo = serde_json::from_slice(&body).unwrap();
         assert_eq!((info.name.as_str(), info.mime.as_str(), info.size), ("hello there.txt", "text/plain", 2));
         assert_eq!(backend.request("GET", &info.path(), Vec::new()), (200, b"hi".to_vec()));
+        let files: Vec<BlobInfo> = call(&backend, "GET", &format!("/api/admin/orgs/{org}/blobs"), ());
+        assert!(files[0].unused());
+        let _: PageMeta = call(&backend, "POST", &format!("/api/orgs/{org}/pages"), CreatePageRequest {
+            title: Some("Uses it".into()),
+            markdown: Some(format!("[file]({})", info.path())),
+            ..Default::default()
+        });
+        let files: Vec<BlobInfo> = call(&backend, "GET", &format!("/api/admin/orgs/{org}/blobs"), ());
+        assert_eq!(files[0].used_in[0].title, "Uses it");
+        let storage: Vec<OrgStorage> = call(&backend, "GET", "/api/admin/storage", ());
+        assert_eq!((storage[0].files, storage[0].bytes), (1, 2));
         let ticket: BlobTicket = call(&backend, "POST", &format!("/api/blob-tickets/{}", info.id), ());
         assert!(ticket.path.starts_with("file://") && ticket.path.ends_with("/hello there.txt"), "{}", ticket.path);
         assert_eq!(backend.request("GET", "/api/admin/users", Vec::new()).0, 404);
@@ -808,7 +893,7 @@ mod tests {
         let again = LocalBackend::open(root.clone(), true).unwrap();
         let pages: Vec<PageMeta> = call(&again, "GET", &format!("/api/orgs/{org}/pages"), ());
         let titles: Vec<_> = pages.iter().map(|p| (p.title.as_str(), p.parent_id.is_some())).collect();
-        assert_eq!(titles, [("Alpha one", false), ("Beta", false)]);
+        assert_eq!(titles, [("Alpha one", false), ("Beta", false), ("Uses it", false)]);
         let detail: PageDetail = call(&again, "GET", &format!("/api/pages/{}", b.id), ());
         assert_eq!(detail.markdown, "Now links to [[Gamma]].");
         assert_eq!(detail.relations.outgoing[0].target_title.as_deref(), Some("Gamma"));

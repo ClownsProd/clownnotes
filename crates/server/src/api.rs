@@ -36,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/storage", get(blobs::storage))
         .route("/admin/import", post(blobs::import).layer(DefaultBodyLimit::disable()))
         .route("/admin/orgs/{org}/blobs", get(blobs::list))
+        .route("/admin/orgs/{org}/blobs/delete", post(blobs::delete_many))
         .route("/admin/blobs/{id}", delete(blobs::delete))
         .route("/orgs/{org}/members", get(list_members))
         .route("/orgs/{org}/blobs", post(blobs::upload).layer(DefaultBodyLimit::disable()))

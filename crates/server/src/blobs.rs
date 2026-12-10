@@ -365,6 +365,29 @@ pub async fn delete(State(state): State<AppState>, _: Admin, Path(id): Path<Id>)
     Ok(())
 }
 
+/// `POST /api/admin/orgs/{org}/blobs/delete`: deletes several of the
+/// organization's files. Ids of other organizations' files, or of files
+/// already gone, are skipped.
+pub async fn delete_many(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(org): Path<Id>,
+    Json(request): Json<DeleteBlobsRequest>,
+) -> AppResult<Json<DeleteBlobsResponse>> {
+    let mut deleted = 0;
+    for id in &request.ids {
+        match state.store.blob(id) {
+            Ok((info, _)) if info.org_id == org => {
+                state.blobs.forget(state.store.delete_blob(id)?);
+                deleted += 1;
+            }
+            Ok(_) | Err(AppError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Json(DeleteBlobsResponse { deleted }))
+}
+
 // ---- Import ----
 
 #[derive(Deserialize)]

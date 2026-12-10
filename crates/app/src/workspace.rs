@@ -218,7 +218,7 @@ impl Workspace {
         let Some(route) = self.wanted.take() else { return };
         match route {
             Route::Home | Route::Share { .. } | Route::GithubTicket { .. } => self.main_to_empty(cx),
-            Route::Admin if self.me.is_admin => self.show_admin(window, cx),
+            Route::Admin if self.me.is_admin || self.api.is_local() => self.show_admin(window, cx),
             Route::Admin => self.record(false, cx),
             Route::Graph if self.org.is_some() => {
                 self.show_graph(None, window, cx);
@@ -967,6 +967,12 @@ impl Workspace {
                                 }
                             },
                         )));
+                    }
+                    // Local notes have no administration, but their files.
+                    if has_org && local {
+                        menu = menu.item(PopupMenuItem::new("Files").on_click(
+                            window.listener_for(&view, |this, _, window, cx| this.open_admin(window, cx)),
+                        ));
                     }
                     if has_org && !local {
                         menu = menu.item(PopupMenuItem::new("Import…").on_click(window.listener_for(

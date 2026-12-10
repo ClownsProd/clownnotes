@@ -3,6 +3,7 @@
 //! dialog for personal API tokens.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::future::Future;
 use std::rc::Rc;
 
@@ -48,6 +49,10 @@ pub struct AdminView {
     /// The organization whose files are listed.
     files_org: Option<Id>,
     files: Option<Vec<BlobInfo>>,
+    /// Files ticked for deleting together.
+    selected_files: HashSet<Id>,
+    /// Local notes: only the files of their workspaces, no people.
+    files_only: bool,
     /// Where an import goes: an existing organization, or a new one.
     import_into: Option<Id>,
     import_name: Entity<InputState>,
@@ -91,12 +96,15 @@ impl AdminView {
             cx.subscribe_in(&new_password, window, on_enter(Self::create_user)),
             cx.subscribe_in(&new_org, window, on_enter(Self::create_org)),
         ];
+        let files_only = api.is_local();
         let mut this = Self {
             api,
-            tab: Tab::Members,
+            tab: if files_only { Tab::Files } else { Tab::Members },
             storage: Vec::new(),
             files_org: None,
             files: None,
+            selected_files: HashSet::new(),
+            files_only,
             import_into: None,
             import_name,
             importing: None,
@@ -179,6 +187,10 @@ impl AdminView {
     /// Fetches the people and organizations again, also for a change made
     /// elsewhere (such as one's own GitHub link, from the account menu).
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_only {
+            self.reload_storage(window, cx);
+            return;
+        }
         self.request(
             window,
             cx,
@@ -241,6 +253,8 @@ impl AdminView {
             |api| async move { api.get::<Vec<BlobInfo>>(&path).await },
             move |this, files, _, cx| {
                 if this.files_org.as_ref() == Some(&org) {
+                    // What was ticked and is still there stays ticked.
+                    this.selected_files.retain(|id| files.iter().any(|f| &f.id == id));
                     this.files = Some(files);
                     cx.notify();
                 }
@@ -248,15 +262,33 @@ impl AdminView {
         );
     }
 
+    /// What deleting cannot bring back, said in the confirmation, for one
+    /// file or several.
+    fn deleting_means(&self, several: bool) -> String {
+        let (they, them) = if several { ("They are", "them") } else { ("It is", "it") };
+        if self.files_only {
+            format!("{they} removed from this computer and, with Google Drive, from your other computers; Drive keeps {them} in its trash for 30 days.")
+        } else {
+            format!("This cannot be undone; saved page versions that show {them} lose {them} too.")
+        }
+    }
+
     fn confirm_delete_file(&mut self, file: &BlobInfo, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         let id = file.id.clone();
-        let description = if file.used_in.is_empty() {
-            "No page uses it. This cannot be undone.".to_owned()
-        } else {
+        let mut description = String::new();
+        if file.unused() {
+            description.push_str("No page uses it. ");
+        }
+        if !file.used_in.is_empty() {
             let pages: Vec<&str> = file.used_in.iter().map(|p| p.title.as_str()).collect();
-            format!("{} will show it as missing: {}. This cannot be undone.", plural(pages.len(), "page"), pages.join(", "))
-        };
+            description.push_str(&format!("{} will show it as missing: {}. ", plural(pages.len(), "page"), pages.join(", ")));
+        }
+        if !file.in_trash.is_empty() {
+            let pages: Vec<&str> = file.in_trash.iter().map(|p| p.title.as_str()).collect();
+            description.push_str(&format!("Pages in the trash use it too: {}. ", pages.join(", ")));
+        }
+        description.push_str(&self.deleting_means(false));
         let name = file.name.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (view, id) = (view.clone(), id.clone());
@@ -277,6 +309,69 @@ impl AdminView {
                     });
                     true
                 })
+        });
+    }
+
+    /// Ticks every file that nothing uses, not even a page in the trash.
+    fn select_unused(&mut self, cx: &mut Context<Self>) {
+        if let Some(files) = &self.files {
+            self.selected_files = files.iter().filter(|f| f.unused()).map(|f| f.id.clone()).collect();
+            cx.notify();
+        }
+    }
+
+    fn confirm_delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(files), Some(org)) = (&self.files, self.files_org.clone()) else { return };
+        let chosen: Vec<&BlobInfo> = files.iter().filter(|f| self.selected_files.contains(&f.id)).collect();
+        if chosen.is_empty() {
+            return;
+        }
+        let ids: Vec<Id> = chosen.iter().map(|f| f.id.clone()).collect();
+        let bytes: i64 = chosen.iter().map(|f| f.size).sum();
+        let used = chosen.iter().filter(|f| !f.used_in.is_empty()).count();
+        let in_trash = chosen.iter().filter(|f| f.used_in.is_empty() && !f.in_trash.is_empty()).count();
+        let mut description = String::new();
+        if used > 0 {
+            description.push_str(&format!("{} of them {} used on pages, which will show {} as missing. ",
+                used, if used == 1 { "is" } else { "are" }, if used == 1 { "it" } else { "them" }));
+        }
+        if in_trash > 0 {
+            description.push_str(&format!(
+                "{in_trash} of them {} used only on pages in the trash. ",
+                if in_trash == 1 { "is" } else { "are" }
+            ));
+        }
+        if used == 0 && in_trash == 0 {
+            description.push_str("No page uses them. ");
+        }
+        description.push_str(&self.deleting_means(ids.len() > 1));
+        let title = format!("Delete {} ({})?", plural(ids.len(), "file"), media::format_size(bytes));
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, ids, org) = (view.clone(), ids.clone(), org.clone());
+            alert.confirm().title(title.clone()).description(description.clone()).ok_text("Delete files").on_ok(
+                move |_, window, cx| {
+                    let (ids, org) = (ids.clone(), org.clone());
+                    let _ = view.update(cx, |this, cx| {
+                        this.request(
+                            window,
+                            cx,
+                            move |api| async move {
+                                api.post::<DeleteBlobsResponse>(
+                                    &format!("/api/admin/orgs/{org}/blobs/delete"),
+                                    &DeleteBlobsRequest { ids },
+                                )
+                                .await
+                            },
+                            |this, _, window, cx| {
+                                this.selected_files.clear();
+                                this.reload_storage(window, cx);
+                            },
+                        );
+                    });
+                    true
+                },
+            )
         });
     }
 
@@ -777,6 +872,7 @@ impl AdminView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.files_org = Some(id.clone());
                         this.files = None;
+                        this.selected_files.clear();
                         this.reload_files(window, cx);
                         cx.notify();
                     })),
@@ -793,6 +889,49 @@ impl AdminView {
                 ))
             }
             Some(files) => {
+                let unused = files.iter().filter(|f| f.unused()).count();
+                let chosen: Vec<&BlobInfo> = files.iter().filter(|f| self.selected_files.contains(&f.id)).collect();
+                let chosen_bytes: i64 = chosen.iter().map(|f| f.size).sum();
+                list = list.child(
+                    h_flex()
+                        .px_2()
+                        .pb_1()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            Button::new("select-unused")
+                                .small()
+                                .outline()
+                                .label(format!("Select unused ({unused})"))
+                                .disabled(unused == 0)
+                                .on_click(cx.listener(|this, _, _, cx| this.select_unused(cx))),
+                        )
+                        .when(!chosen.is_empty(), |this| {
+                            this.child(
+                                Button::new("clear-selection")
+                                    .small()
+                                    .ghost()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_files.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("delete-selected")
+                                    .small()
+                                    .danger()
+                                    .label(format!(
+                                        "Delete {} ({})",
+                                        plural(chosen.len(), "file"),
+                                        media::format_size(chosen_bytes)
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| this.confirm_delete_selected(window, cx))),
+                            )
+                        }),
+                );
                 for (ix, file) in files.iter().enumerate() {
                     let kind = media::kind_of(&file.path());
                     let icon = match kind {
@@ -802,14 +941,17 @@ impl AdminView {
                         media::MediaKind::File => gpui_kit::assets::IconName::Paperclip,
                     };
                     let who = file.created_by.clone().unwrap_or_else(|| "a former member".into());
-                    let used = if file.used_in.is_empty() {
-                        "Not used on any page".to_owned()
+                    let titles = |pages: &[PageBrief]| pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>().join(", ");
+                    let used = if !file.used_in.is_empty() {
+                        format!("Used on {}", titles(&file.used_in))
+                    } else if !file.in_trash.is_empty() {
+                        format!("Only on pages in the trash: {}", titles(&file.in_trash))
                     } else {
-                        let titles: Vec<&str> = file.used_in.iter().map(|p| p.title.as_str()).collect();
-                        format!("Used on {}", titles.join(", "))
+                        "Not used on any page".to_owned()
                     };
                     let (open, delete) = (file.path(), file.clone());
                     let view = view.clone();
+                    let id = file.id.clone();
                     list = list.child(
                         h_flex()
                             .px_2()
@@ -817,6 +959,18 @@ impl AdminView {
                             .gap_3()
                             .rounded_md()
                             .hover(|style| style.bg(cx.theme().accent))
+                            .child(
+                                Checkbox::new(("file-pick", ix))
+                                    .checked(self.selected_files.contains(&file.id))
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        if *checked {
+                                            this.selected_files.insert(id.clone());
+                                        } else {
+                                            this.selected_files.remove(&id);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
                                     .size(px(32.))
@@ -868,7 +1022,8 @@ impl AdminView {
             .w_full()
             .child(heading("Files", cx))
             .child(div().text_sm().text_color(muted).child(format!(
-                "Pictures, videos and other files uploaded to each organization: {} in all.",
+                "Pictures, videos and other files uploaded to each {}: {} in all.",
+                if self.files_only { "workspace" } else { "organization" },
                 media::format_size(total)
             )))
             .child(if compact {
@@ -987,10 +1142,12 @@ impl Render for AdminView {
         let tabs = h_flex()
             .gap_1()
             .flex_wrap()
-            .child(tab_button("tab-members", "Members", Tab::Members, cx))
-            .child(tab_button("tab-orgs", "Organizations", Tab::Organizations, cx))
-            .child(tab_button("tab-files", "Files", Tab::Files, cx))
-            .child(tab_button("tab-import", "Import", Tab::Import, cx));
+            .when(!self.files_only, |this| {
+                this.child(tab_button("tab-members", "Members", Tab::Members, cx))
+                    .child(tab_button("tab-orgs", "Organizations", Tab::Organizations, cx))
+                    .child(tab_button("tab-files", "Files", Tab::Files, cx))
+                    .child(tab_button("tab-import", "Import", Tab::Import, cx))
+            });
         let body = match self.tab {
             Tab::Members => self.render_people(cx).into_any_element(),
             Tab::Organizations => self.render_orgs(cx).into_any_element(),
@@ -1019,7 +1176,9 @@ impl Render for AdminView {
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(AdminEvent::ShowNavigation))),
                         )
                     })
-                    .when(!compact, |this| this.child(div().font_medium().child("Administration")))
+                    .when(!compact || self.files_only, |this| {
+                        this.child(div().font_medium().child(if self.files_only { "Files" } else { "Administration" }))
+                    })
                     .child(tabs),
             )
             .child(

@@ -363,15 +363,37 @@ pub struct BlobInfo {
     pub created_at: i64,
     /// Display name of whoever uploaded it, if that account still exists.
     pub created_by: Option<String>,
-    /// Live pages whose note refers to the file; filled in for administrators.
+    /// Live pages whose note or whiteboard refers to the file; filled in
+    /// for administrators.
     #[serde(default)]
     pub used_in: Vec<PageBrief>,
+    /// Pages in the trash that refer to it: restoring them needs the file.
+    #[serde(default)]
+    pub in_trash: Vec<PageBrief>,
+}
+
+/// Deletes several files of an organization at once.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct DeleteBlobsRequest {
+    pub ids: Vec<Id>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct DeleteBlobsResponse {
+    /// How many were deleted (ids not found are skipped).
+    pub deleted: usize,
 }
 
 impl BlobInfo {
     /// The path notes use for the file, relative to the server.
     pub fn path(&self) -> String {
         blob_path(&self.id, &self.name)
+    }
+
+    /// Whether nothing refers to it, not even a page in the trash. (Saved
+    /// versions in page history are not counted.)
+    pub fn unused(&self) -> bool {
+        self.used_in.is_empty() && self.in_trash.is_empty()
     }
 }
 
