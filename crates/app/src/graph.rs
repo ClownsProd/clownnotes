@@ -1012,10 +1012,19 @@ impl Render for GraphView {
         let bounds_cell = self.bounds.clone();
         let view = cx.entity().downgrade();
         let drawing = canvas(
-            move |bounds, _, _| bounds_cell.set(bounds),
-            move |bounds, _, window, _| {
+            move |bounds, window, _| {
+                bounds_cell.set(bounds);
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, _| {
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    // Buttons and dialogs over the graph keep their own taps.
+                    if event.phase == TouchPhase::Started
+                        && !crate::board::touch_reaches(&hitbox, event.start_position, window, cx)
+                    {
                         return;
                     }
                     let taken = view.update(cx, |this, cx| this.touch_drag(event, cx)).unwrap_or(false);

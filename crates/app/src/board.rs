@@ -2232,14 +2232,20 @@ impl PageView {
         #[cfg(target_family = "wasm")]
         let (focus, paste_view) = (self.board.focus.clone(), view.clone());
         let connectors = canvas(
-            move |bounds, _, _| bounds_cell.set(bounds),
-            move |bounds, _, window, _cx| {
+            move |bounds, window, _| {
+                bounds_cell.set(bounds);
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, _cx| {
                 #[cfg(target_family = "wasm")]
                 window.handle_input(&focus, BoardPaste(paste_view.clone()), _cx);
                 // A touch is offered here before it becomes a tap or a pan;
                 // taking it makes it a card drag or a pen stroke.
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if event.phase == TouchPhase::Started && !touch_reaches(&hitbox, event.start_position, window, cx) {
                         return;
                     }
                     let taken = view.update(cx, |this, cx| this.board_touch_drag(event, window, cx)).unwrap_or(false);
@@ -2426,6 +2432,16 @@ impl PageView {
             .child(zoom_bar)
             .child(tools)
     }
+}
+
+
+/// Whether a touch that starts at `at` is the surface's to take. Something
+/// drawn over the surface (a dialog, a sheet, a menu, a floating toolbar)
+/// occludes its hitbox and keeps its own taps: if the surface took the
+/// touch as a drag, GPUI would never turn it into a click. Cards drawn on
+/// the surface do not occlude it, so touches on them still reach it.
+pub(crate) fn touch_reaches(hitbox: &Hitbox, at: Point<Pixels>, window: &mut Window, cx: &mut App) -> bool {
+    hitbox.is_hovered_at(at, window) && !window.has_active_dialog(cx) && !window.has_active_sheet(cx)
 }
 
 #[cfg(test)]
