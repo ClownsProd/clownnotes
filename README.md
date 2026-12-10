@@ -1,5 +1,9 @@
 # ClownNotes
 
+> **Note:** this repository is intended for our internal use. It is public, but
+> it comes with no support and no warranty: if you use it, you do so entirely
+> at your own risk.
+
 A self-hosted notes workspace for a team: pages in a real parent/child tree,
 wiki-style links with backlinks, a whiteboard on every page, and an MCP
 endpoint so agents can read the same relations people see.
@@ -187,3 +191,9 @@ The agent can do what the token's owner can do.
 ```sh
 cargo test -p clown-core -p clown-server -p clown-app
 ```
+
+## License
+
+[Apache License 2.0](LICENSE), copyright 2026 ClownsProd. Third-party code and
+fonts in this repository keep their own licenses, found next to them in
+`vendor/` and `crates/app/fonts/`.

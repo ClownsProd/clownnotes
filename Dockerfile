@@ -16,6 +16,7 @@ FROM debian:bookworm-slim
 RUN useradd --system --create-home --home-dir /data clown
 COPY --from=build /src/target/release/clown-server /usr/local/bin/clown-server
 COPY --from=build /src/web /srv/web
+COPY --from=build /src/LICENSE /usr/share/doc/clownnotes/LICENSE
 ENV CLOWN_BIND=0.0.0.0:8787 CLOWN_DATA_DIR=/data CLOWN_WEB_DIR=/srv/web
 USER clown
 VOLUME /data

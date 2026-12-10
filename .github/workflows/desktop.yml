@@ -65,7 +65,7 @@ jobs:
         run: |
           mkdir -p dist/clownnotes
           cp target/${{ matrix.target }}/release/clownnotes dist/clownnotes/
-          cp README.md dist/clownnotes/
+          cp README.md LICENSE dist/clownnotes/
           tar -C dist -czf clownnotes-${{ matrix.name }}.tar.gz clownnotes
 
       - name: Package (Windows)
@@ -74,7 +74,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/clownnotes | Out-Null
           Copy-Item target/${{ matrix.target }}/release/clownnotes.exe dist/clownnotes/
-          Copy-Item README.md dist/clownnotes/
+          Copy-Item README.md, LICENSE dist/clownnotes/
           Compress-Archive -Path dist/clownnotes -DestinationPath clownnotes-${{ matrix.name }}.zip
 
       - name: Package (macOS)
@@ -82,7 +82,8 @@ jobs:
         run: |
           version=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="clown-app"))')
           app=dist/ClownNotes.app
-          mkdir -p "$app/Contents/MacOS"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp LICENSE "$app/Contents/Resources/"
           cp target/${{ matrix.target }}/release/clownnotes "$app/Contents/MacOS/clownnotes"
           cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
