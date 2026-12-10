@@ -326,11 +326,14 @@ fn from_utf16(text: &str, offset: usize) -> usize {
 
 /// Sizes of a block's text, in rems: font size, line height.
 fn text_metrics(kind: &Kind) -> (f32, f32) {
+    // Headings follow AFFiNE's scale, measured against body text of the
+    // same size: its levels are close together (h3 is almost h2).
     match kind {
-        Kind::Heading(1) => (1.875, 2.375),
+        Kind::Heading(1) => (1.7, 2.25),
         Kind::Heading(2) => (1.5, 2.0),
-        Kind::Heading(3) => (1.25, 1.75),
-        Kind::Heading(4) => (1.125, 1.625),
+        Kind::Heading(3) => (1.45, 1.875),
+        Kind::Heading(4) => (1.25, 1.75),
+        Kind::Heading(5) => (1.125, 1.625),
         Kind::Heading(_) => (1.0, 1.625),
         Kind::Code(_) | Kind::Raw | Kind::Math => (0.875, 1.375),
         _ => (1.0, 1.625),
@@ -553,6 +556,10 @@ fn media_view(url: &str, alt: &str, key: ElementId, cx: &App) -> AnyElement {
 
 /// One block, laid out with its marker and spacing. `text` is its text
 /// element, or `None` where the block has no text to edit in place.
+/// Space above and below a paragraph or a list item: AFFiNE's rhythm, a
+/// little over two lines of body text per item.
+const ITEM_PAD: f32 = 0.25;
+
 fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_id: ElementId, cx: &App) -> Div {
     let theme = cx.theme();
     let indent = rems(1.5 * block.indent as f32);
@@ -561,19 +568,20 @@ fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_i
     let row = h_flex().w_full().items_start().pl(indent);
     match &block.kind {
         Kind::Heading(level) => {
-            let top = match level {
-                1 => 1.0,
-                2 => 0.75,
-                _ => 0.5,
+            // As in AFFiNE, a minor heading stands apart from what follows it.
+            let (top, bottom) = match level {
+                1 => (1.0, 0.125),
+                2 => (0.75, 0.25),
+                _ => (0.5, 0.375),
             };
-            row.pt(rems(top)).pb(rems(0.125)).children(text)
+            row.pt(rems(top)).pb(rems(bottom)).children(text)
         }
         Kind::Bullet => {
             let dot = ["•", "◦", "▪"][block.indent as usize % 3];
-            row.py(rems(0.0625)).child(marker_box().text_color(theme.foreground).child(dot)).children(text)
+            row.py(rems(ITEM_PAD)).child(marker_box().text_color(theme.foreground).child(dot)).children(text)
         }
         Kind::Numbered(_) => row
-            .py(rems(0.0625))
+            .py(rems(ITEM_PAD))
             .child(marker_box().text_color(theme.muted_foreground).child(format!("{}.", number.unwrap_or(1))))
             .children(text),
         Kind::Todo(done) => {
@@ -593,7 +601,7 @@ fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_i
                         .child(Icon::new(Lucide::Check).size(rems(0.75)))
                 })
                 .when(!*done, |this| this.border_color(theme.muted_foreground));
-            row.py(rems(0.0625)).child(marker_box().child(check)).children(text)
+            row.py(rems(ITEM_PAD)).child(marker_box().child(check)).children(text)
         }
         Kind::Quote => row.py(rems(0.25)).child(
             div().w_full().pl(rems(0.875)).border_l(px(3.)).border_color(theme.border).children(text),
@@ -629,7 +637,7 @@ fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_i
             ),
             None => row.py(rems(0.25)).child(MathBlock::new(block.text.text.clone())),
         },
-        Kind::Paragraph => row.py(rems(0.1875)).children(text),
+        Kind::Paragraph => row.py(rems(ITEM_PAD)).children(text),
     }
 }
 

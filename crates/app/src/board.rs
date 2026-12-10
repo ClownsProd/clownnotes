@@ -30,6 +30,8 @@ const NOTE_W: f64 = 360.;
 const CARD_W: f64 = 240.;
 const CARD_H: f64 = 52.;
 const MIN_W: f64 = 180.;
+/// Space between a note card's edge and its text, in rems (AFFiNE's inset).
+const CARD_PAD: f32 = 1.5;
 /// The height assumed for a card that has not been laid out yet.
 const UNMEASURED_H: f32 = 120.;
 const MIN_ZOOM: f32 = 0.2;
@@ -1898,9 +1900,16 @@ impl PageView {
         let content = if is_body {
             let text = self.doc.text();
             v_flex()
-                .p(rems(1.25))
+                .p(rems(CARD_PAD))
                 .gap(rems(0.5))
-                .child(div().text_size(rems(1.6)).line_height(rems(2.)).font_bold().child(self.page.title.clone()))
+                // The page's title, drawn as a top heading in a note is.
+                .child(
+                    div()
+                        .text_size(rems(1.7))
+                        .line_height(rems(2.25))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.page.title.clone()),
+                )
                 .child(if editing {
                     self.render_note_editor(cx)
                 } else if text.trim().is_empty() {
@@ -1912,7 +1921,7 @@ impl PageView {
                     rich::render_static(&text, cx)
                 })
         } else if node.kind == NodeKind::Text {
-            v_flex().p(rems(1.)).child(if editing {
+            v_flex().p(rems(CARD_PAD)).child(if editing {
                 self.render_note_editor(cx)
             } else if node.text.trim().is_empty() {
                 div().text_color(muted).child("Empty note").into_any_element()

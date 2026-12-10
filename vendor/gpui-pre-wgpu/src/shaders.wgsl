@@ -62,19 +62,31 @@ fn apply_alpha_correction3(a: vec3<f32>, b: vec3<f32>, g: vec4<f32>) -> vec3<f32
     return a + a * (1.0 - a) * correction;
 }
 
+// ClownNotes: how much of the gamma alpha correction light text keeps. The
+// correction thins dark text and thickens light text; a browser blends
+// glyphs in the same (non-linear) space and thickens neither, so light text
+// on a dark background came out about a quarter heavier than in Chromium.
+// Dark text keeps the correction (it was matched to Chromium with it);
+// light text drops it, with a short blend between the two.
+fn light_text_correction_share(brightness: f32) -> f32 {
+    return 1.0 - smoothstep(0.4, 0.6, brightness);
+}
+
 fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>) -> f32 {
     let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
     let brightness = color_brightness(color);
 
     let contrasted = enhance_contrast(sample, enhanced_contrast);
-    return apply_alpha_correction(contrasted, brightness, gamma_ratios);
+    let corrected = apply_alpha_correction(contrasted, brightness, gamma_ratios);
+    return mix(contrasted, corrected, light_text_correction_share(brightness));
 }
 
 fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>) -> vec3<f32> {
     let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
 
     let contrasted = enhance_contrast3(sample, enhanced_contrast);
-    return apply_alpha_correction3(contrasted, color, gamma_ratios);
+    let corrected = apply_alpha_correction3(contrasted, color, gamma_ratios);
+    return mix(contrasted, corrected, light_text_correction_share(color_brightness(color)));
 }
 
 struct GlobalParams {
