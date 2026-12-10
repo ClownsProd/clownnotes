@@ -1,0 +1,130 @@
+# Builds the desktop app for Linux, Windows and macOS. Every run keeps the
+# builds as workflow artifacts; a tag v* also attaches them to a GitHub release.
+name: Desktop app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so the binary runs on older glibc too.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang libasound2-dev libfontconfig-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev \
+            libssl-dev libzstd-dev
+
+      # rust-toolchain.toml picks the toolchain; add the target being built.
+      - name: Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p clown-app --bin clownnotes --target ${{ matrix.target }}
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/clownnotes
+          cp target/${{ matrix.target }}/release/clownnotes dist/clownnotes/
+          cp README.md dist/clownnotes/
+          tar -C dist -czf clownnotes-${{ matrix.name }}.tar.gz clownnotes
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/clownnotes | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/clownnotes.exe dist/clownnotes/
+          Copy-Item README.md dist/clownnotes/
+          Compress-Archive -Path dist/clownnotes -DestinationPath clownnotes-${{ matrix.name }}.zip
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="clown-app"))')
+          app=dist/ClownNotes.app
+          mkdir -p "$app/Contents/MacOS"
+          cp target/${{ matrix.target }}/release/clownnotes "$app/Contents/MacOS/clownnotes"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>ClownNotes</string>
+            <key>CFBundleDisplayName</key><string>ClownNotes</string>
+            <key>CFBundleIdentifier</key><string>dev.clownnotes.app</string>
+            <key>CFBundleExecutable</key><string>clownnotes</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          # Not notarized: an ad-hoc signature only, so the first start needs
+          # right-click > Open (or removing the quarantine attribute).
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" clownnotes-${{ matrix.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clownnotes-${{ matrix.name }}
+          path: clownnotes-${{ matrix.name }}.*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

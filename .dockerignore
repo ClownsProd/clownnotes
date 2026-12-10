@@ -7,3 +7,5 @@ web/assets
 *.db-shm
 *.db-wal
 .env
+design-ref
+.github

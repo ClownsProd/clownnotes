@@ -60,6 +60,17 @@ edits until reloaded.
 
 ### With Docker
 
+A ready image is published for every change to `main` and every release:
+
+```sh
+docker run -d --name clownnotes -p 8787:8787 -v clownnotes-data:/data \
+  -e CLOWN_ADMIN_USER=admin -e CLOWN_ADMIN_PASSWORD='choose-a-password' \
+  ghcr.io/clownsprod/clownnotes:latest
+```
+
+`:latest` follows `main`; release tags such as `:0.1.0` stay fixed. To build
+the image yourself:
+
 ```sh
 docker build -t clownnotes .
 docker run -d --name clownnotes -p 8787:8787 -v clownnotes-data:/data \
@@ -112,6 +123,13 @@ the server address when signing in, and public links made there carry it
 origin; access is by token, not by cookie.
 
 ## Desktop app
+
+Builds for Linux, Windows and macOS are attached to each
+[release](https://github.com/ClownsProd/clownnotes/releases); builds of the
+latest `main` are under the **Desktop app** workflow in the Actions tab. The
+macOS app is not notarized: open it the first time with right-click → **Open**.
+
+To build it yourself:
 
 ```sh
 cargo run --release -p clown-app --bin clownnotes
