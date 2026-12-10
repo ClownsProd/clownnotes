@@ -113,6 +113,14 @@ CREATE TABLE IF NOT EXISTS shares (
     created_by TEXT,
     created_at INTEGER NOT NULL
 );
+-- A whole organization published read-only as documentation: one link per
+-- organization, covering every live page, new ones included.
+CREATE TABLE IF NOT EXISTS org_shares (
+    org_id TEXT PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+);
 -- Uploaded files. The bytes live on disk, named by their SHA-256, so the
 -- same file uploaded twice is stored once.
 CREATE TABLE IF NOT EXISTS blobs (
@@ -226,6 +234,12 @@ const MAX_VERSIONS: i64 = 300;
 
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+/// What a public link covers, see [`Store::share_scope`].
+pub enum ShareScope {
+    Page(PageMeta),
+    Org(Org),
 }
 
 /// What a signed-in request is acting as.
@@ -508,6 +522,19 @@ impl Store {
             .ok_or(AppError::NotFound("organization"))
     }
 
+    /// Whether the user may change the organization's settings: an
+    /// administrator, or one of its owners.
+    pub fn is_org_owner(&self, user: &User, org_id: &str) -> AppResult<bool> {
+        if user.is_admin {
+            return self.can_access_org(user, org_id);
+        }
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM org_members WHERE org_id = ?1 AND user_id = ?2 AND role = 'owner')",
+            [org_id, &user.id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn can_access_org(&self, user: &User, org_id: &str) -> AppResult<bool> {
         let db = self.db();
         if user.is_admin {
@@ -618,6 +645,43 @@ impl Store {
         )?;
         let rows = stmt.query_map([org_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
         Ok(rows)
+    }
+
+    /// The token of the organization's published documentation, if it is.
+    pub fn org_share_of(&self, org_id: &str) -> AppResult<Option<String>> {
+        Ok(self.db().query_row("SELECT token FROM org_shares WHERE org_id = ?1", [org_id], |r| r.get(0)).optional()?)
+    }
+
+    /// Publishes the organization, or returns the link it already has.
+    pub fn create_org_share(&self, org_id: &str, user_id: &str) -> AppResult<String> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO org_shares (org_id, token, created_by, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (org_id) DO NOTHING",
+            params![org_id, format!("cno_{}", hex(&random_bytes::<24>())), user_id, now_ms()],
+        )?;
+        Ok(db.query_row("SELECT token FROM org_shares WHERE org_id = ?1", [org_id], |r| r.get(0))?)
+    }
+
+    pub fn delete_org_share(&self, org_id: &str) -> AppResult<()> {
+        self.db().execute("DELETE FROM org_shares WHERE org_id = ?1", [org_id])?;
+        Ok(())
+    }
+
+    /// What a public link covers: a page and what is below it, or a whole
+    /// published organization.
+    pub fn share_scope(&self, token: &str) -> AppResult<ShareScope> {
+        if let Ok(page) = self.shared_root(token) {
+            return Ok(ShareScope::Page(page));
+        }
+        let db = self.db();
+        db.query_row(
+            "SELECT o.id, o.name FROM org_shares s JOIN orgs o ON o.id = s.org_id WHERE s.token = ?1",
+            [token],
+            |r| Ok(ShareScope::Org(Org { id: r.get(0)?, name: r.get(1)? })),
+        )
+        .optional()?
+        .ok_or(AppError::NotFound("shared page"))
     }
 
     /// The page a public link points at. A link to a deleted page is dead.

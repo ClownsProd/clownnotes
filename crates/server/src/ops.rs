@@ -12,6 +12,12 @@ pub fn require_org(state: &AppState, user: &User, org_id: &str) -> AppResult<()>
     if state.store.can_access_org(user, org_id)? { Ok(()) } else { Err(AppError::Forbidden) }
 }
 
+/// Administrators and the organization's owners pass; members do not.
+pub fn require_org_owner(state: &AppState, user: &User, org_id: &str) -> AppResult<()> {
+    require_org(state, user, org_id)?;
+    if state.store.is_org_owner(user, org_id)? { Ok(()) } else { Err(AppError::Forbidden) }
+}
+
 /// The page, if it exists and the user may open its organization.
 pub fn require_page(state: &AppState, user: &User, page_id: &str) -> AppResult<PageMeta> {
     let page = state.store.page(page_id)?;
@@ -143,10 +149,22 @@ pub fn unshare_page(state: &AppState, user: &User, page_id: &str) -> AppResult<(
     Ok(())
 }
 
-/// The pages a public link shows: its page and everything below it, as the
-/// tree is now. Needs no account; the token is the permission.
+/// The pages a public link shows, as the tree is now: its page and
+/// everything below it, or every live page of a published organization.
+/// Needs no account; the token is the permission.
 pub fn shared_tree(state: &AppState, token: &str) -> AppResult<SharedTree> {
-    let root = state.store.shared_root(token)?;
+    let root = match state.store.share_scope(token)? {
+        crate::store::ShareScope::Page(root) => root,
+        crate::store::ShareScope::Org(org) => {
+            let pages = state.store.pages(&org.id)?;
+            let root_id = tree::children_map(&pages)
+                .get(&None)
+                .and_then(|top| top.first())
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            return Ok(SharedTree { root_id, pages, title: Some(org.name), whole_org: true });
+        }
+    };
     let all = state.store.pages(&root.org_id)?;
     let ids = tree::subtree_ids(&all, &root.id);
     let mut pages: Vec<PageMeta> = all.into_iter().filter(|p| ids.contains(&p.id)).collect();
@@ -157,7 +175,32 @@ pub fn shared_tree(state: &AppState, token: &str) -> AppResult<SharedTree> {
             page.parent_id = None;
         }
     }
-    Ok(SharedTree { root_id: root.id, pages })
+    Ok(SharedTree { root_id: root.id, pages, title: None, whole_org: false })
+}
+
+// ---- Publishing an organization ----
+
+pub fn publication(state: &AppState, user: &User, org_id: &str) -> AppResult<OrgPublication> {
+    require_org(state, user, org_id)?;
+    Ok(OrgPublication {
+        token: state.store.org_share_of(org_id)?,
+        can_change: state.store.is_org_owner(user, org_id)?,
+        page_count: state.store.pages(org_id)?.len(),
+    })
+}
+
+pub fn publish_org(state: &AppState, user: &User, org_id: &str) -> AppResult<OrgPublication> {
+    require_org_owner(state, user, org_id)?;
+    state.store.create_org_share(org_id, &user.id)?;
+    tree_changed(state, org_id);
+    publication(state, user, org_id)
+}
+
+pub fn unpublish_org(state: &AppState, user: &User, org_id: &str) -> AppResult<OrgPublication> {
+    require_org_owner(state, user, org_id)?;
+    state.store.delete_org_share(org_id)?;
+    tree_changed(state, org_id);
+    publication(state, user, org_id)
 }
 
 /// One page of a public link, with only the relations that stay inside it.
@@ -209,4 +252,72 @@ pub fn restore_version(state: &AppState, user: &User, page_id: &str, version_id:
         doc.set_board(&saved.board)
     })?;
     state.store.page(page_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn a_published_organization_shows_every_live_page() {
+        let store = Arc::new(crate::store::Store::in_memory().unwrap());
+        let dir = std::env::temp_dir().join(format!("clown-ops-{}", crate::store::new_id()));
+        let state = AppState {
+            hub: Arc::new(crate::hub::Hub::new(store.clone())),
+            blobs: Arc::new(crate::blobs::BlobStore::new(dir.clone(), 1 << 20).unwrap()),
+            store,
+        };
+        let admin = state.store.create_user("root", "", "hash", true).unwrap();
+        let owner = state.store.create_user("olga", "", "hash", false).unwrap();
+        let member = state.store.create_user("max", "", "hash", false).unwrap();
+        let outsider = state.store.create_user("eve", "", "hash", false).unwrap();
+        let org = state.store.create_org("Docs").unwrap();
+        state.store.add_member(&org.id, &owner.id, "owner").unwrap();
+        state.store.add_member(&org.id, &member.id, "member").unwrap();
+        let first = state.store.create_page(&org.id, None, "Intro", &owner.id).unwrap();
+        let child = state.store.create_page(&org.id, Some(&first.id), "Child", &owner.id).unwrap();
+        let gone = state.store.create_page(&org.id, None, "Gone", &owner.id).unwrap();
+        state.store.trash_page(&gone.id).unwrap();
+
+        // Who may publish: owners and administrators, not members or outsiders.
+        assert!(matches!(publish_org(&state, &member, &org.id), Err(AppError::Forbidden)));
+        assert!(matches!(publish_org(&state, &outsider, &org.id), Err(AppError::Forbidden)));
+        assert!(matches!(publication(&state, &outsider, &org.id), Err(AppError::Forbidden)));
+        let seen = publication(&state, &member, &org.id).unwrap();
+        assert!(seen.token.is_none() && !seen.can_change);
+        let published = publish_org(&state, &owner, &org.id).unwrap();
+        let token = published.token.clone().unwrap();
+        assert!(published.can_change && token.starts_with("cno_"));
+        assert_eq!(publish_org(&state, &admin, &org.id).unwrap().token, Some(token.clone()));
+        assert_eq!(publication(&state, &member, &org.id).unwrap().token, Some(token.clone()));
+
+        // Every live page, the parent kept, the trash left out, new pages in.
+        let tree = shared_tree(&state, &token).unwrap();
+        assert!(tree.whole_org);
+        assert_eq!(tree.title.as_deref(), Some("Docs"));
+        assert_eq!(tree.root_id, first.id);
+        let shown = |tree: &SharedTree| tree.pages.iter().map(|p| p.title.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&tree), ["Intro", "Child"]);
+        assert_eq!(tree.pages[1].parent_id.as_deref(), Some(first.id.as_str()));
+        let later = state.store.create_page(&org.id, None, "Later", &member.id).unwrap();
+        assert!(shown(&shared_tree(&state, &token).unwrap()).contains(&"Later".to_owned()));
+        let page = shared_page(&state, &token, &child.id).unwrap();
+        assert_eq!(page.relations.ancestors.first().map(|p| p.id.as_str()), Some(first.id.as_str()));
+        assert!(shared_page(&state, &token, &gone.id).is_err());
+        assert!(shared_page(&state, &token, &later.id).is_ok());
+
+        // Off: the link is dead; on again: a new one.
+        unpublish_org(&state, &owner, &org.id).unwrap();
+        assert!(shared_tree(&state, &token).is_err());
+        let again = publish_org(&state, &admin, &org.id).unwrap().token.unwrap();
+        assert_ne!(again, token);
+        // Page links keep working as before.
+        let page_token = state.store.create_share(&child.id, &member.id).unwrap();
+        let tree = shared_tree(&state, &page_token).unwrap();
+        assert!(!tree.whole_org && tree.title.is_none());
+        assert_eq!(shown(&tree), ["Child"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

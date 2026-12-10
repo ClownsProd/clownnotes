@@ -42,6 +42,7 @@ pub fn router() -> Router<AppState> {
         .route("/orgs/{org}/search", get(search))
         .route("/orgs/{org}/graph", get(graph))
         .route("/orgs/{org}/trash", get(trash))
+        .route("/orgs/{org}/publish", get(get_publication).post(publish_org).delete(unpublish_org))
         .route("/orgs/{org}/import", post(crate::import_md::import).layer(DefaultBodyLimit::disable()))
         .route("/orgs/{org}/export", get(crate::export::export))
         .route("/orgs/{org}/export-ticket", post(crate::export::ticket))
@@ -347,6 +348,26 @@ async fn list_shares(State(state): State<AppState>, auth: Auth, Path(org): Path<
 }
 
 // The two below take no `Auth`: whoever holds the link may read.
+
+async fn get_publication(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(org): Path<Id>,
+) -> AppResult<Json<OrgPublication>> {
+    Ok(Json(ops::publication(&state, &auth.user, &org)?))
+}
+
+async fn publish_org(State(state): State<AppState>, auth: Auth, Path(org): Path<Id>) -> AppResult<Json<OrgPublication>> {
+    Ok(Json(ops::publish_org(&state, &auth.user, &org)?))
+}
+
+async fn unpublish_org(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(org): Path<Id>,
+) -> AppResult<Json<OrgPublication>> {
+    Ok(Json(ops::unpublish_org(&state, &auth.user, &org)?))
+}
 
 async fn shared_tree(State(state): State<AppState>, Path(token): Path<String>) -> AppResult<Json<SharedTree>> {
     Ok(Json(ops::shared_tree(&state, &token)?))

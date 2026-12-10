@@ -264,7 +264,7 @@ fn member_of_blob(state: &AppState, headers: &HeaderMap, id: &str) -> AppResult<
 }
 
 /// `GET /api/public/{token}/blobs/{id}[/{name}]`: a file used by a page that
-/// a public link shows.
+/// a public link shows, or any file of a published organization.
 pub async fn serve_public(
     State(state): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
@@ -272,19 +272,22 @@ pub async fn serve_public(
 ) -> Response {
     let get = |key: &str| params.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
     let (token, id) = (get("token"), get("id"));
-    let allowed = (|| -> AppResult<()> {
-        let root = state.store.shared_root(&token)?;
-        let (info, _) = state.store.blob(&id)?;
-        if info.org_id == root.org_id && state.store.blob_in_subtree(&root.id, &id)? {
-            Ok(())
-        } else {
-            Err(AppError::NotFound("file"))
-        }
-    })();
+    let allowed = public_file_allowed(&state, &token, &id);
     match allowed {
         Ok(()) => send(&state, &id, request).await,
         Err(e) => e.into_response(),
     }
+}
+
+/// Whether the public link `token` may show the file `id`.
+fn public_file_allowed(state: &AppState, token: &str, id: &str) -> AppResult<()> {
+    let (info, _) = state.store.blob(id)?;
+    let shown = match state.store.share_scope(token)? {
+        crate::store::ShareScope::Page(root) => info.org_id == root.org_id && state.store.blob_in_subtree(&root.id, id)?,
+        // A published organization shows all of its files.
+        crate::store::ShareScope::Org(org) => info.org_id == org.id,
+    };
+    if shown { Ok(()) } else { Err(AppError::NotFound("file")) }
 }
 
 /// Sends a file's bytes, answering range requests so videos can seek.
@@ -417,4 +420,37 @@ pub async fn import(
     .map_err(|e| AppError::Internal(e.to_string()));
     let _ = tokio::fs::remove_file(&path).await;
     Ok(Json(outcome??))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn a_published_organization_shows_its_files_and_nobody_else_s() {
+        let store = Arc::new(crate::store::Store::in_memory().unwrap());
+        let dir = std::env::temp_dir().join(format!("clown-blobs-{}", new_id()));
+        let state = AppState {
+            hub: Arc::new(crate::hub::Hub::new(store.clone())),
+            blobs: Arc::new(BlobStore::new(dir.clone(), 1 << 20).unwrap()),
+            store,
+        };
+        let user = state.store.create_user("ann", "", "hash", true).unwrap();
+        let (ours, theirs) = (state.store.create_org("Ours").unwrap(), state.store.create_org("Theirs").unwrap());
+        let sha = state.blobs.put_bytes(b"x").unwrap();
+        let unused = state.store.add_blob(&ours.id, "a.png", "image/png", 1, &sha, &user.id).unwrap();
+        let other = state.store.add_blob(&theirs.id, "b.png", "image/png", 1, &sha, &user.id).unwrap();
+        let token = state.store.create_org_share(&ours.id, &user.id).unwrap();
+        assert!(public_file_allowed(&state, &token, &unused.id).is_ok());
+        assert!(public_file_allowed(&state, &token, &other.id).is_err());
+        // A page link still needs the file to be used below its page.
+        let page = state.store.create_page(&ours.id, None, "P", &user.id).unwrap();
+        let page_token = state.store.create_share(&page.id, &user.id).unwrap();
+        assert!(public_file_allowed(&state, &page_token, &unused.id).is_err());
+        state.store.delete_org_share(&ours.id).unwrap();
+        assert!(public_file_allowed(&state, &token, &unused.id).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -41,6 +41,13 @@ desktop and browser run the same code.
 - **Public links.** **Share** gives a page a read-only link that also covers
   its sub-pages, for people without an account. The link stops working when
   sharing is switched off or the page is deleted.
+- **Published documentation.** **Publish as documentation…** in the menu at
+  the top of the sidebar gives the whole organization one read-only link:
+  anyone with it can read every page (new ones included, the trash left
+  out), starting from an index of all pages, with a filter by title. Its
+  owners and administrators switch it on and off; members see the link.
+  Switching it off kills the link; publishing again makes a new one. Search
+  engines do not list it, as the app draws the pages itself.
 - **Export.** **Export organization (.zip)** in the menu at the top of the
   sidebar downloads everything an organization holds, for any member. The
   zip has one markdown file per page in folders that follow the page tree

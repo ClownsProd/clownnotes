@@ -180,6 +180,14 @@ check("a public page comes with its document", bool(call("GET", f"/api/public/{s
 call("GET", f"/api/public/{share['token']}/pages/{roadmap['id']}", expect=404)
 call("DELETE", f"/api/pages/{spec['id']}/share", token=user)
 call("GET", f"/api/public/{share['token']}", expect=404)
+# Publishing the whole organization: owners and administrators only.
+check("members see whether it is published", call("GET", f"/api/orgs/{org['id']}/publish", token=user)["token"] is None)
+call("POST", f"/api/orgs/{org['id']}/publish", {}, user, expect=403)
+published = call("POST", f"/api/orgs/{org['id']}/publish", {}, admin)
+docs = call("GET", f"/api/public/{published['token']}")
+check("published documentation lists every page", docs["whole_org"] and len(docs["pages"]) >= 4 and docs["title"] == org["name"], str(docs)[:300])
+call("DELETE", f"/api/orgs/{org['id']}/publish", token=admin)
+call("GET", f"/api/public/{published['token']}", expect=404)
 check("the server names itself for clients hosted elsewhere", call("GET", "/api/info")["name"] == "clownnotes")
 
 # Export: a zip of markdown files, an exact copy and the files, for members.

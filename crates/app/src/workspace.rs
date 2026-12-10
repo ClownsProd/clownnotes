@@ -823,6 +823,14 @@ impl Workspace {
                         .item(PopupMenuItem::new("Export organization (.zip)").on_click(window.listener_for(
                             &view,
                             |this, _, window, cx| this.export_org(window, cx),
+                        )))
+                        .item(PopupMenuItem::new("Publish as documentation…").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| {
+                                if let Some(org) = this.org.clone() {
+                                    crate::publish::open_publish_dialog(this.api.clone(), org, window, cx);
+                                }
+                            },
                         )));
                     }
                     let chosen = theme::choice();

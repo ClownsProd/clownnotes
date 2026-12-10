@@ -260,11 +260,34 @@ pub struct ShareInfo {
     pub page_count: usize,
 }
 
-/// What a public link shows: a page and everything below it. Read-only.
+/// What a public link shows: a page and everything below it, or a whole
+/// published organization. Read-only.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SharedTree {
+    /// The page shared; for a whole organization, its first top-level page
+    /// (empty when it has none).
     pub root_id: Id,
     pub pages: Vec<PageMeta>,
+    /// The organization's name when the link publishes all of it.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The link covers the whole organization, new pages included.
+    #[serde(default)]
+    pub whole_org: bool,
+}
+
+/// Whether an organization is published as documentation.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct OrgPublication {
+    /// The public link's token while it is published.
+    pub token: Option<String>,
+    /// Whether the asking user may publish or unpublish it: administrators
+    /// and the organization's owners.
+    #[serde(default)]
+    pub can_change: bool,
+    /// How many pages it shows.
+    #[serde(default)]
+    pub page_count: usize,
 }
 
 /// One page seen through a public link.

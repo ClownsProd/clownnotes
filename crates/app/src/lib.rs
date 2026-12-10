@@ -11,6 +11,7 @@ mod login;
 mod media;
 mod net;
 mod page;
+mod publish;
 mod rich;
 mod share;
 mod shared;
