@@ -750,6 +750,9 @@ impl Workspace {
             loop {
                 if let Ok(status) = api.get::<SyncStatus>("/api/sync").await {
                     let changed = this.update(cx, |this, cx| {
+                        if this.sync.files != status.files {
+                            crate::media::retry_failed(cx);
+                        }
                         if this.sync != status {
                             this.sync = status;
                             cx.notify();

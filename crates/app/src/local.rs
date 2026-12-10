@@ -63,6 +63,8 @@ struct State {
     changed: Option<(Instant, Instant)>,
     /// Syncing with Google Drive, in Drive mode.
     sync: Option<crate::sync::Sync>,
+    /// Files that came from other devices so far.
+    arrived: u64,
 }
 
 impl State {
@@ -231,7 +233,7 @@ impl LocalBackend {
         }
         let this = Arc::new_cyclic(|me| Self {
             root,
-            state: Mutex::new(State { spaces, listeners: Vec::new(), user: local_user(), changed: None, sync: None }),
+            state: Mutex::new(State { spaces, listeners: Vec::new(), user: local_user(), changed: None, sync: None, arrived: 0 }),
             me: me.clone(),
         });
         this.flush();
@@ -419,8 +421,9 @@ impl LocalBackend {
     /// Keeps a file that came from another device.
     pub(crate) fn put_blob(&self, space: &str, id: &str, bytes: &[u8]) {
         let Some(dir) = self.state().spaces.iter().find(|s| s.id() == space).map(|s| s.dir.clone()) else { return };
-        if let Err(e) = write_atomically(&dir.join("blobs").join(id), bytes) {
-            log::error!("could not save file {id}: {e}");
+        match write_atomically(&dir.join("blobs").join(id), bytes) {
+            Ok(()) => self.state().arrived += 1,
+            Err(e) => log::error!("could not save file {id}: {e}"),
         }
     }
 
@@ -461,7 +464,10 @@ impl LocalBackend {
                 orgs: state.spaces.iter().map(|s| Org { id: s.id(), name: s.tree.name() }).collect(),
             }),
             ("POST", ["auth", "logout"]) => (200, Vec::new()),
-            ("GET", ["sync"]) => json(&state.sync.as_ref().map(|sync| sync.status()).unwrap_or_default()),
+            ("GET", ["sync"]) => {
+                let status = state.sync.as_ref().map(|sync| sync.status()).unwrap_or_default();
+                json(&net::SyncStatus { files: state.arrived, ..status })
+            }
             ("POST", ["sync", "sign-in"]) => {
                 let sync = state.sync.as_ref().ok_or_else(|| fail(404, NOT_HERE))?;
                 json(&serde_json::json!({ "url": sync.sign_in_again().map_err(|e| fail(500, e))? }))

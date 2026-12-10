@@ -391,6 +391,11 @@ pub mod memory {
             Ok(self.state.lock().unwrap())
         }
 
+        /// The names of all files and folders, oldest first.
+        pub fn names(&self) -> Vec<String> {
+            self.state.lock().unwrap().files.iter().map(|(f, _, _)| f.name.clone()).collect()
+        }
+
         /// How many files (not folders) there are.
         pub fn file_count(&self) -> usize {
             self.state.lock().unwrap().files.iter().filter(|(f, _, _)| f.md5.is_some()).count()

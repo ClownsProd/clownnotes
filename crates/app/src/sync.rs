@@ -190,7 +190,7 @@ impl Sync {
 /// Starts syncing `backend` (whose workspaces live in `root`) with `drive`.
 pub fn start(backend: &Arc<LocalBackend>, root: &Path, drive: Arc<dyn Drive>, client: Client, account: Account) -> Sync {
     let shared = Arc::new(Shared {
-        status: Mutex::new(SyncStatus { state: SyncState::Syncing, message: None, account: account.email.clone() }),
+        status: Mutex::new(SyncStatus { state: SyncState::Syncing, account: account.email.clone(), ..Default::default() }),
         stop: AtomicBool::new(false),
         wake: AtomicBool::new(false),
         new_drive: Mutex::new(None),
@@ -279,12 +279,14 @@ struct Engine {
     path: PathBuf,
 }
 
-/// The order to merge files in: trees make workspaces and pages exist.
+/// The order to take files in: where uploaded files are, then trees (they
+/// make workspaces and pages exist, and list the files), then pages.
 fn rank(file: &File) -> u8 {
     match file.props.get("kind").map(String::as_str) {
-        Some("tree") => 0,
-        Some("page") => 1,
-        _ => 2,
+        Some("blob") => 0,
+        Some("tree") => 1,
+        Some("page") => 2,
+        _ => 3,
     }
 }
 
@@ -327,10 +329,19 @@ impl Engine {
         };
         let mut files: Vec<File> = files.into_iter().filter(|f| f.props.get("app").is_some_and(|a| a == APP)).collect();
         files.sort_by_key(rank);
+        // Files are downloaded before pages change, so a picture added on
+        // another device is here when an open page shows it.
+        let mut fetched = false;
         for file in &files {
+            if rank(file) >= 2 && !fetched {
+                self.fetch_blobs(backend)?;
+                fetched = true;
+            }
             self.take(backend, file)?;
         }
-        self.fetch_blobs(backend)?;
+        if !fetched {
+            self.fetch_blobs(backend)?;
+        }
         // Only now: a failure above looks at the same changes again.
         self.saved.token = Some(token);
         Ok(())
@@ -443,11 +454,7 @@ impl Engine {
             return Ok(());
         }
         self.folders(&space, name)?;
-        for doc in stale {
-            let Some((bytes, version)) = backend.export(&space, &doc) else { continue };
-            self.upload(&space, &doc, &bytes)?;
-            self.space(&space).set_uploaded(doc.key(), &version);
-        }
+        // Files first: other devices then find them when a page uses them.
         for info in blobs {
             let Some(bytes) = backend.blob_bytes(&space, &info.id) else { continue };
             let folder = self.space(&space).folders["blobs"].clone();
@@ -459,6 +466,11 @@ impl Engine {
                 &bytes,
             )?;
             self.space(&space).blobs.insert(info.id.clone(), file.id);
+        }
+        for doc in stale {
+            let Some((bytes, version)) = backend.export(&space, &doc) else { continue };
+            self.upload(&space, &doc, &bytes)?;
+            self.space(&space).set_uploaded(doc.key(), &version);
         }
         Ok(())
     }
@@ -677,6 +689,10 @@ mod tests {
         assert_eq!(status, 200);
         let file: BlobInfo = serde_json::from_slice(&body).unwrap();
         a.round().unwrap();
+        // The file is in Drive before the page that shows it.
+        let names = drive.names();
+        let at = |name: &str| names.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} in {names:?}"));
+        assert!(at(&format!("{}-seed.txt", file.id)) < at(&format!("{}.loro", plans.id)));
 
         // The second device sees the same workspace, page, text and file.
         b.round().unwrap();

@@ -108,6 +108,17 @@ pub fn image(url: &str, cx: &mut App) -> Loaded {
     Loaded::Loading
 }
 
+/// Tries pictures that failed to load again: a file from another device
+/// has arrived (local notes synced through Google Drive).
+pub fn retry_failed(cx: &mut App) {
+    let Some(media) = cx.try_global::<Media>() else { return };
+    if !media.images.values().any(|state| matches!(state, Loaded::Failed)) {
+        return;
+    }
+    cx.default_global::<Media>().images.retain(|_, state| !matches!(state, Loaded::Failed));
+    cx.refresh_windows();
+}
+
 /// What has loaded so far, without starting anything (for views that can
 /// only read).
 pub fn peek(url: &str, cx: &App) -> Option<Loaded> {

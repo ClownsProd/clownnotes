@@ -53,6 +53,10 @@ pub struct SyncStatus {
     /// The Google account's email.
     #[serde(default)]
     pub account: String,
+    /// How many files have come from other devices: when it changes,
+    /// pictures that could not load before are tried again.
+    #[serde(default)]
+    pub files: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
