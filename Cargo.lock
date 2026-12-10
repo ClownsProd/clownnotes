@@ -1042,6 +1042,7 @@ dependencies = [
  "console_log",
  "dirs 7.0.0",
  "futures",
+ "getrandom 0.4.4",
  "gloo-net",
  "gpui-kit",
  "image",
@@ -1050,6 +1051,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tungstenite 0.30.0",
  "ureq",
  "wasm-bindgen",
@@ -1084,6 +1086,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "yrs",
  "zip",
 ]

@@ -188,7 +188,18 @@ docs = call("GET", f"/api/public/{published['token']}")
 check("published documentation lists every page", docs["whole_org"] and len(docs["pages"]) >= 4 and docs["title"] == org["name"], str(docs)[:300])
 call("DELETE", f"/api/orgs/{org['id']}/publish", token=admin)
 call("GET", f"/api/public/{published['token']}", expect=404)
-check("the server names itself for clients hosted elsewhere", call("GET", "/api/info")["name"] == "clownnotes")
+info = call("GET", "/api/info")
+check("the server names itself for clients hosted elsewhere", info["name"] == "clownnotes")
+
+# GitHub sign-in: only a server configured for it answers; made-up tickets never work.
+if info.get("github"):
+    call("POST", "/api/auth/github/finish", {"ticket": "made-up"}, expect=400)
+    call("POST", "/api/me/github/link", {"return": "https://evil.example/"}, user, expect=400)
+else:
+    call("POST", "/api/auth/github/finish", {"ticket": "made-up"}, expect=404)
+me = call("GET", "/api/me", token=user)
+call("DELETE", "/api/me/github", token=user)
+check("accounts show their GitHub link", "github_login" in me["user"] and me["user"]["github_login"] is None)
 
 # Export: a zip of markdown files, an exact copy and the files, for members.
 call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, stranger, expect=403)

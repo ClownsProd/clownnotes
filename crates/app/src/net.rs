@@ -83,6 +83,11 @@ impl Api {
         self.call("DELETE", path, None::<&()>).await
     }
 
+    /// A DELETE whose answer has a body.
+    pub async fn call_delete<T: DeserializeOwned>(&self, path: &str) -> NetResult<T> {
+        self.call("DELETE", path, None::<&()>).await
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: &'static str,
@@ -323,6 +328,9 @@ pub enum Route {
         /// The server to ask, for a client hosted apart from it.
         server: Option<String>,
     },
+    /// Back from signing in with GitHub, with the one-time ticket to swap
+    /// for a session (`#/auth/github?ticket=…`).
+    GithubTicket { ticket: String },
 }
 
 impl Route {
@@ -344,6 +352,12 @@ impl Route {
             (Some("page"), Some(id)) => Route::Page { id: id.to_owned(), board: mode(parts.next()) },
             (Some("admin"), _) => Route::Admin,
             (Some("graph"), _) => Route::Graph,
+            (Some("auth"), Some("github")) => {
+                match query.split('&').find_map(|pair| pair.strip_prefix("ticket=")).filter(|t| !t.is_empty()) {
+                    Some(ticket) => Route::GithubTicket { ticket: ticket.to_owned() },
+                    None => Route::Home,
+                }
+            }
             (Some("share"), Some(token)) => {
                 let rest: Vec<&str> = parts.collect();
                 let page = rest.first().filter(|part| mode(Some(part)).is_none()).map(|part| part.to_string());
@@ -361,6 +375,7 @@ impl Route {
             Route::Page { id, board } => format!("#/page/{id}{}", mode_suffix(*board)),
             Route::Admin => "#/admin".to_owned(),
             Route::Graph => "#/graph".to_owned(),
+            Route::GithubTicket { ticket } => format!("#/auth/github?ticket={ticket}"),
             Route::Share { token, page, board, server } => {
                 let mut out = format!("#/share/{token}");
                 if let Some(page) = page {
@@ -416,6 +431,34 @@ pub fn route_changes() -> UnboundedReceiver<Route> {
     platform::route_changes()
 }
 
+/// Sends a browser client to `url`, leaving the app (signing in elsewhere
+/// and coming back). The desktop app opens it in the system browser instead.
+pub fn navigate(url: &str, cx: &mut gpui_kit::App) {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = cx;
+        if let Some(window) = web_sys::window() {
+            let _ = window.location().set_href(url);
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    cx.open_url(url);
+}
+
+/// A fresh random secret, in hex, and its SHA-256 (hex): the desktop app
+/// shows the hash in an address and proves it started the sign-in with the
+/// secret.
+#[cfg(not(target_family = "wasm"))]
+pub fn poll_secret() -> (String, String) {
+    use sha2::Digest as _;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the operating system provides randomness");
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let secret = hex(&bytes);
+    let hash = hex(sha2::Sha256::digest(secret.as_bytes()).as_slice());
+    (secret, hash)
+}
+
 /// Loads the client afresh at its current address.
 pub fn reload() {
     platform::reload();
@@ -467,12 +510,14 @@ mod tests {
                 board: Some(true),
                 server: Some("https://api.example.com:8443".into()),
             },
+            Route::GithubTicket { ticket: "0a1b2c".into() },
         ];
         for route in routes {
             assert_eq!(Route::parse(&route.fragment()), route, "{}", route.fragment());
         }
         assert_eq!(Route::parse("#/nonsense/1"), Route::Home);
         assert_eq!(Route::parse("#/page/"), Route::Home);
+        assert_eq!(Route::parse("#/auth/github"), Route::Home);
     }
 
     #[test]
@@ -763,7 +808,7 @@ mod platform {
 
     pub fn set_route(route: &super::Route, _push: bool) {
         // A public link is opened from a browser, never resumed.
-        if !matches!(route, super::Route::Share { .. }) {
+        if !matches!(route, super::Route::Share { .. } | super::Route::GithubTicket { .. }) {
             save_setting(super::SETTING_ROUTE, Some(&route.fragment()));
         }
     }

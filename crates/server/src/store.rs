@@ -29,6 +29,18 @@ CREATE TABLE IF NOT EXISTS users (
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
+-- Sign-ins with GitHub that are under way, see `github.rs`. `state` is the
+-- random key: the OAuth state while the person is at GitHub, then a
+-- one-time ticket. `poll` is the SHA-256 of a desktop app's poll secret.
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    purpose TEXT NOT NULL,
+    user_id TEXT,
+    return_to TEXT,
+    poll TEXT,
+    note TEXT,
+    expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tokens (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -151,7 +163,11 @@ CREATE INDEX IF NOT EXISTS page_versions_page ON page_versions(page_id, saved_at
 ";
 
 const PAGE_COLS: &str = "id, org_id, parent_id, position, title, icon, created_at, updated_at, whiteboard";
-const USER_COLS: &str = "id, username, display_name, is_admin, disabled";
+const USER_COLS: &str = "id, username, display_name, is_admin, disabled, github_login";
+
+/// Unfinished GitHub sign-ins kept at most; more are refused, so the
+/// unauthenticated start address cannot grow the table without bound.
+const MAX_OAUTH_STATES: i64 = 10_000;
 
 /// Sessions created by signing in last this long.
 const SESSION_TTL_MS: i64 = 90 * 24 * 3600 * 1000;
@@ -199,6 +215,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
         display_name: row.get(2)?,
         is_admin: row.get(3)?,
         disabled: row.get(4)?,
+        github_login: row.get(5)?,
     })
 }
 
@@ -242,6 +259,32 @@ pub enum ShareScope {
     Org(Org),
 }
 
+/// One step of a GitHub sign-in, see the `oauth_states` table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OAuthState {
+    pub key: String,
+    /// `login` or `link` while at GitHub; then `pending` (a desktop sign-in
+    /// being checked), `ticket` (a browser sign-in to hand over),
+    /// `signed_in` or `refused` (a desktop sign-in's outcome).
+    pub purpose: String,
+    pub user_id: Option<Id>,
+    pub return_to: Option<String>,
+    pub poll: Option<String>,
+    /// Why a sign-in was refused.
+    pub note: Option<String>,
+}
+
+fn oauth_state_from(row: &Row<'_>) -> rusqlite::Result<OAuthState> {
+    Ok(OAuthState {
+        key: row.get(0)?,
+        purpose: row.get(1)?,
+        user_id: row.get(2)?,
+        return_to: row.get(3)?,
+        poll: row.get(4)?,
+        note: row.get(5)?,
+    })
+}
+
 /// What a signed-in request is acting as.
 pub struct Session {
     pub user: User,
@@ -277,6 +320,17 @@ impl Store {
             .exists([])?;
         if !has_whiteboard {
             conn.execute_batch("ALTER TABLE pages ADD COLUMN whiteboard INTEGER NOT NULL DEFAULT 0")?;
+        }
+        let has_github: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'github_id'")?
+            .exists([])?;
+        if !has_github {
+            // SQLite cannot add a UNIQUE column; the unique index does the same.
+            conn.execute_batch(
+                "ALTER TABLE users ADD COLUMN github_id INTEGER;
+                 ALTER TABLE users ADD COLUMN github_login TEXT;
+                 CREATE UNIQUE INDEX users_github ON users(github_id);",
+            )?;
         }
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -317,6 +371,7 @@ impl Store {
             display_name: Some(display_name.trim()).filter(|n| !n.is_empty()).unwrap_or(username).to_owned(),
             is_admin,
             disabled: false,
+            github_login: None,
         };
         db.execute(
             "INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at)
@@ -340,7 +395,7 @@ impl Store {
             .query_row(
                 &format!("SELECT {USER_COLS}, password_hash FROM users WHERE username = ?1"),
                 [username.trim()],
-                |row| Ok((user_from(row)?, row.get(5)?)),
+                |row| Ok((user_from(row)?, row.get(6)?)),
             )
             .optional()?)
     }
@@ -396,6 +451,135 @@ impl Store {
         )?)
     }
 
+    // ---- GitHub ----
+
+    /// The user a GitHub account (by its numeric id) is linked to.
+    pub fn user_by_github(&self, github_id: i64) -> AppResult<Option<User>> {
+        Ok(self
+            .db()
+            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE github_id = ?1"), [github_id], user_from)
+            .optional()?)
+    }
+
+    /// Links a GitHub account to a user, replacing any earlier link of
+    /// theirs. A GitHub account links to one user only.
+    pub fn link_github(&self, user_id: &str, github_id: i64, login: &str) -> AppResult<User> {
+        {
+            let db = self.db();
+            let owner: Option<String> = db
+                .query_row("SELECT id FROM users WHERE github_id = ?1", [github_id], |r| r.get(0))
+                .optional()?;
+            if owner.is_some_and(|owner| owner != user_id) {
+                return Err(AppError::bad(format!(
+                    "the GitHub account @{login} is already linked to another ClownNotes account"
+                )));
+            }
+            let changed = db.execute(
+                "UPDATE users SET github_id = ?2, github_login = ?3 WHERE id = ?1",
+                params![user_id, github_id, login],
+            )?;
+            if changed == 0 {
+                return Err(AppError::NotFound("user"));
+            }
+        }
+        self.user(user_id)
+    }
+
+    pub fn unlink_github(&self, user_id: &str) -> AppResult<User> {
+        self.db().execute("UPDATE users SET github_id = NULL, github_login = NULL WHERE id = ?1", [user_id])?;
+        self.user(user_id)
+    }
+
+    /// Stores a sign-in step under its random key; it is usable until
+    /// `expires_at`. Expired steps are dropped first.
+    pub fn put_oauth_state(&self, state: &OAuthState, expires_at: i64) -> AppResult<()> {
+        let db = self.db();
+        db.execute("DELETE FROM oauth_states WHERE expires_at <= ?1", [now_ms()])?;
+        let count: i64 = db.query_row("SELECT count(*) FROM oauth_states", [], |r| r.get(0))?;
+        if count >= MAX_OAUTH_STATES {
+            return Err(AppError::bad("too many sign-ins are under way; try again in a few minutes"));
+        }
+        if let Some(poll) = &state.poll {
+            let taken: bool =
+                db.query_row("SELECT EXISTS(SELECT 1 FROM oauth_states WHERE poll = ?1)", [poll], |r| r.get(0))?;
+            if taken {
+                return Err(AppError::bad("this sign-in was already started"));
+            }
+        }
+        db.execute(
+            "INSERT INTO oauth_states (state, purpose, user_id, return_to, poll, note, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![state.key, state.purpose, state.user_id, state.return_to, state.poll, state.note, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Takes a live sign-in step of one of `purposes` by its key, so each
+    /// key works once. A step a desktop app polls for is not removed but
+    /// becomes `pending` for `pending_ms`, so the app keeps waiting while
+    /// the server talks to GitHub; [`Store::settle_oauth_poll`] ends it.
+    pub fn take_oauth_state(&self, key: &str, purposes: &[&str], pending_ms: i64) -> AppResult<Option<OAuthState>> {
+        let db = self.db();
+        db.execute("DELETE FROM oauth_states WHERE expires_at <= ?1", [now_ms()])?;
+        let found = db
+            .query_row(
+                "SELECT state, purpose, user_id, return_to, poll, note FROM oauth_states WHERE state = ?1",
+                [key],
+                oauth_state_from,
+            )
+            .optional()?;
+        let Some(found) = found.filter(|found| purposes.contains(&found.purpose.as_str())) else {
+            return Ok(None);
+        };
+        if found.poll.is_some() {
+            db.execute(
+                "UPDATE oauth_states SET purpose = 'pending', expires_at = ?2 WHERE state = ?1",
+                params![key, now_ms() + pending_ms],
+            )?;
+        } else {
+            db.execute("DELETE FROM oauth_states WHERE state = ?1", [key])?;
+        }
+        Ok(Some(found))
+    }
+
+    /// Records how a desktop app's sign-in ended (`signed_in` with the user,
+    /// or `refused` with the reason), for its next poll.
+    pub fn settle_oauth_poll(
+        &self,
+        poll: &str,
+        purpose: &str,
+        user_id: Option<&str>,
+        note: Option<&str>,
+        expires_at: i64,
+    ) -> AppResult<()> {
+        self.db().execute(
+            "UPDATE oauth_states SET purpose = ?2, user_id = ?3, note = ?4, expires_at = ?5 WHERE poll = ?1",
+            params![poll, purpose, user_id, note, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// The live sign-in step a desktop app is waiting on, by the hash of its
+    /// poll secret. Finished steps (`signed_in`, `refused`) are removed as
+    /// they are read; others stay so the app keeps waiting.
+    pub fn poll_oauth_state(&self, poll: &str) -> AppResult<Option<OAuthState>> {
+        let db = self.db();
+        db.execute("DELETE FROM oauth_states WHERE expires_at <= ?1", [now_ms()])?;
+        let found = db
+            .query_row(
+                "SELECT state, purpose, user_id, return_to, poll, note FROM oauth_states WHERE poll = ?1",
+                [poll],
+                oauth_state_from,
+            )
+            .optional()?;
+        if let Some(found) = &found
+            && matches!(found.purpose.as_str(), "signed_in" | "refused")
+        {
+            db.execute("DELETE FROM oauth_states WHERE state = ?1", [&found.key])?;
+        }
+        Ok(found)
+    }
+
     // ---- Tokens ----
 
     /// Creates a session (`kind = "session"`) or a personal API token
@@ -421,10 +605,10 @@ impl Store {
         let now = now_ms();
         let found = db
             .query_row(
-                "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, t.id, t.expires_at
+                "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.github_login, t.id, t.expires_at
                  FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.hash = ?1",
                 [token_hash(token)],
-                |row| Ok((user_from(row)?, row.get::<_, Id>(5)?, row.get::<_, Option<i64>>(6)?)),
+                |row| Ok((user_from(row)?, row.get::<_, Id>(6)?, row.get::<_, Option<i64>>(7)?)),
             )
             .optional()?;
         let Some((user, token_id, expires_at)) = found else {
@@ -550,12 +734,12 @@ impl Store {
     pub fn org_members(&self, org_id: &str) -> AppResult<Vec<OrgMember>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, m.role
+            "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.github_login, m.role
              FROM org_members m JOIN users u ON u.id = m.user_id
              WHERE m.org_id = ?1 ORDER BY u.username",
         )?;
         let rows = stmt
-            .query_map([org_id], |row| Ok(OrgMember { user: user_from(row)?, role: row.get(5)? }))?
+            .query_map([org_id], |row| Ok(OrgMember { user: user_from(row)?, role: row.get(6)? }))?
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }

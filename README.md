@@ -75,6 +75,14 @@ desktop and browser run the same code.
   new organization from **Administration → Import**. Over the API:
   `POST /api/orgs/<id>/import?parent=<page id>&file=<name>` with the file as
   the body.
+- **Signing in with GitHub** (optional, off unless set up, see Settings).
+  There is no sign-up: a GitHub account signs in only to the ClownNotes
+  account it was linked to. After signing in with their password, people
+  link their own account from the menu at the top of the sidebar (**Link
+  GitHub account**) and can unlink it there; administrators see the linked
+  login in **Administration** and can unlink it too. Passwords keep working,
+  so unlinking never locks anyone out. The desktop app opens the sign-in in
+  the system browser and waits for it to finish.
 - **Addresses.** In the browser the address follows what is open
   (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
   on the same page, Back and Forward work, and a copied address opens that
@@ -85,7 +93,9 @@ desktop and browser run the same code.
   sidebar has a fixed choice.
 
 There is no billing, no telemetry and no call to any outside service: fonts
-and icons are served by your own server.
+and icons are served by your own server. (GitHub sign-in, when you turn it
+on, is the one exception: the server then talks to GitHub while someone
+signs in.)
 
 The browser app also works on a phone (page list and page take turns on a
 narrow screen; the whiteboard takes touch drags and pinch).
@@ -142,6 +152,17 @@ CLOWN_ADMIN_PASSWORD='choose-a-password' ./target/release/clown-server
 | `CLOWN_WEB_DIR` | `./web` | The built browser app to serve. |
 | `CLOWN_ADMIN_USER` | `admin` | Name of the first administrator. |
 | `CLOWN_ADMIN_PASSWORD` | generated | Its password. Used only when the database has no administrator yet; if unset, a password is generated and printed once in the log. |
+| `CLOWN_GITHUB_CLIENT_ID`, `CLOWN_GITHUB_CLIENT_SECRET` | unset | A GitHub OAuth app's credentials. Signing in with GitHub is on only when both are set. |
+| `CLOWN_PUBLIC_URL` | unset | The server's public address, such as `https://notes.example.com`. Required with GitHub. |
+| `CLOWN_GITHUB_URL`, `CLOWN_GITHUB_API_URL` | `https://github.com`, `https://api.github.com` | For GitHub Enterprise Server: its address, and its API (default `<CLOWN_GITHUB_URL>/api/v3`). |
+| `CLOWN_CLIENT_ORIGINS` | unset | Comma-separated origins of browser apps hosted elsewhere (see below) that may receive a GitHub sign-in, such as `https://app.example.org`. The server's own origin is always allowed. |
+
+To turn on GitHub sign-in, create an OAuth app at GitHub (**Settings →
+Developer settings → OAuth Apps**) with the callback URL
+`<CLOWN_PUBLIC_URL>/api/auth/github/callback`, and give the server its
+client id and a client secret. Keep the secret out of version control. The
+app asks GitHub for no permissions: it reads only the account's id and
+login.
 
 The server speaks plain HTTP. Put it behind a reverse proxy that terminates
 TLS (and forwards WebSocket upgrades for `/api/ws`) before exposing it beyond

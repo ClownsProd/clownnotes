@@ -183,7 +183,9 @@ pub fn run(
     Ok(report)
 }
 
-/// Reads an export, failing when it is not one.
+/// Reads an AFFiNE export, failing when it is not one. The server picks
+/// the reader in `import_md::read`; tests call this directly.
+#[cfg(test)]
 pub fn read(path: &Path) -> AppResult<Workspace> {
     let mut magic = [0u8; 16];
     let read = File::open(path).and_then(|mut f| f.read(&mut magic)).map_err(|e| AppError::Internal(e.to_string()))?;
@@ -1300,6 +1302,7 @@ mod tests {
             hub: std::sync::Arc::new(crate::hub::Hub::new(store.clone())),
             blobs: std::sync::Arc::new(crate::blobs::BlobStore::new(dir.clone(), 1 << 20).unwrap()),
             store,
+            github: None,
         };
         let user = state.store.create_user("ann", "", "hash", true).unwrap();
         let org = state.store.create_org("Acme").unwrap();
@@ -1365,6 +1368,7 @@ mod tests {
             hub: std::sync::Arc::new(crate::hub::Hub::new(store.clone())),
             blobs: std::sync::Arc::new(crate::blobs::BlobStore::new(dir.clone(), 1 << 20).unwrap()),
             store,
+            github: None,
         };
         let user = state.store.create_user("ann", "", "hash", true).unwrap();
         let org = state.store.create_org("Acme").unwrap();
@@ -1574,6 +1578,7 @@ mod tests {
             hub: std::sync::Arc::new(crate::hub::Hub::new(store.clone())),
             blobs: std::sync::Arc::new(crate::blobs::BlobStore::new(dir.join("blobs"), 1 << 20).unwrap()),
             store,
+            github: None,
         };
         let user = state.store.create_user("ann", "", "hash", true).unwrap();
         assert_eq!(read(&path).unwrap().name.as_deref(), Some("Team space"));

@@ -19,6 +19,12 @@ pub fn router() -> Router<AppState> {
         .route("/auth/logout", post(logout))
         .route("/me", get(me))
         .route("/me/password", post(change_password))
+        .route("/me/github", delete(crate::github::unlink_handler))
+        .route("/me/github/link", post(crate::github::link_handler))
+        .route("/auth/github/start", get(crate::github::start_handler))
+        .route("/auth/github/callback", get(crate::github::callback_handler))
+        .route("/auth/github/finish", post(crate::github::finish_handler))
+        .route("/auth/github/poll", post(crate::github::poll_handler))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(delete_token))
         .route("/admin/users", get(list_users).post(create_user))
@@ -180,7 +186,11 @@ async fn update_user(
         ),
         None => None,
     };
-    let user = state.store.update_user(&id, req.display_name.as_deref(), hash.as_deref(), req.is_admin, req.disabled)?;
+    let mut user =
+        state.store.update_user(&id, req.display_name.as_deref(), hash.as_deref(), req.is_admin, req.disabled)?;
+    if req.unlink_github == Some(true) {
+        user = state.store.unlink_github(&id)?;
+    }
     Ok(Json(user))
 }
 
@@ -381,6 +391,10 @@ async fn shared_page(
 }
 
 /// Lets a client check that an address is a ClownNotes server.
-async fn info() -> Json<ServerInfo> {
-    Json(ServerInfo { name: SERVER_NAME.into(), version: env!("CARGO_PKG_VERSION").into() })
+async fn info(State(state): State<AppState>) -> Json<ServerInfo> {
+    Json(ServerInfo {
+        name: SERVER_NAME.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        github: state.github.is_some(),
+    })
 }

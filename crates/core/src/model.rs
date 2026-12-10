@@ -13,6 +13,9 @@ pub struct User {
     pub display_name: String,
     pub is_admin: bool,
     pub disabled: bool,
+    /// The GitHub account linked for signing in, by its login name.
+    #[serde(default)]
+    pub github_login: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -143,12 +146,44 @@ pub struct UpdateUserRequest {
     pub password: Option<String>,
     pub is_admin: Option<bool>,
     pub disabled: Option<bool>,
+    /// `true` removes the user's linked GitHub account.
+    #[serde(default)]
+    pub unlink_github: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
+}
+
+/// Hands over a GitHub sign-in that came back to a browser client: the
+/// one-time ticket from the address `#/auth/github?ticket=…`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GithubFinishRequest {
+    pub ticket: String,
+}
+
+/// Asks whether a GitHub sign-in started by a desktop app has finished.
+/// `poll` is the secret whose SHA-256 (hex) the app put in the start address.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GithubPollRequest {
+    pub poll: String,
+}
+
+/// Starts linking the signed-in user's GitHub account. A browser client
+/// gives the address to come back to; a desktop app gives none and is shown
+/// a "you can close this window" page.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct GithubLinkRequest {
+    #[serde(default, rename = "return")]
+    pub return_to: Option<String>,
+}
+
+/// The GitHub address to open to approve a link.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GithubLinkResponse {
+    pub url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -308,6 +343,9 @@ pub const SERVER_NAME: &str = "clownnotes";
 pub struct ServerInfo {
     pub name: String,
     pub version: String,
+    /// Whether people can sign in with GitHub here.
+    #[serde(default)]
+    pub github: bool,
 }
 
 // ---- Uploaded files ----

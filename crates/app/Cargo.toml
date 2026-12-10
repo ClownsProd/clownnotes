@@ -39,3 +39,6 @@ web-sys = { version = "0.3.107", features = ["Window", "Location", "Storage", "H
 dirs = "7.0.0"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 ureq = "3.6.0"
+# The secret a desktop sign-in with GitHub is polled with.
+getrandom = "0.4.4"
+sha2 = "0.11.3"

@@ -1,9 +1,11 @@
 //! The sign-in screen.
 
-use clown_core::{LoginRequest, LoginResponse, MeResponse};
+use std::time::Duration;
+
+use clown_core::{LoginRequest, LoginResponse, MeResponse, ServerInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, StyledExt as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -23,6 +25,12 @@ pub struct LoginView {
     password: Entity<InputState>,
     busy: bool,
     error: Option<String>,
+    /// The server address that offers signing in with GitHub, once asked.
+    github: Option<String>,
+    /// Asking a typed server address whether it offers GitHub.
+    _github_check: Option<Task<()>>,
+    /// The desktop app waiting for a sign-in in the system browser.
+    waiting: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -49,23 +57,120 @@ impl LoginView {
         };
         let _subscriptions = vec![
             cx.subscribe_in(&server, window, submit_on_enter),
+            cx.subscribe_in(&server, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.check_github(Duration::from_millis(600), window, cx);
+                }
+            }),
             cx.subscribe_in(&username, window, submit_on_enter),
             cx.subscribe_in(&password, window, submit_on_enter),
         ];
         // Start in the first field that still needs filling in.
         let first = if fixed_server.is_none() && server.read(cx).value().is_empty() { &server } else { &username };
         first.update(cx, |state, cx| state.focus(window, cx));
-        Self { fixed_server, server, username, password, busy: false, error: notice, _subscriptions }
+        let mut view = Self {
+            fixed_server,
+            server,
+            username,
+            password,
+            busy: false,
+            error: notice,
+            github: None,
+            _github_check: None,
+            waiting: None,
+            _subscriptions,
+        };
+        view.check_github(Duration::ZERO, window, cx);
+        view
+    }
+
+    /// The server address to use: the fixed one, or the one typed.
+    fn server_address(&self, cx: &App) -> String {
+        match &self.fixed_server {
+            Some(server) => server.clone(),
+            None => with_scheme(self.server.read(cx).value().trim()),
+        }
+    }
+
+    /// Asks the server, after `delay` (to let typing settle), whether it
+    /// offers signing in with GitHub; the button shows only if it does.
+    fn check_github(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let server = self.server_address(cx);
+        if self.github.as_ref().is_some_and(|github| *github != server) {
+            self.github = None;
+            cx.notify();
+        }
+        if server.is_empty() {
+            self._github_check = None;
+            return;
+        }
+        let api = Api::new(&server, None, cx.background_executor().clone());
+        self._github_check = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let offers = api.get::<ServerInfo>("/api/info").await.is_ok_and(|info| info.github);
+            let _ = this.update(cx, |this, cx| {
+                this.github = offers.then_some(server);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Signs in with GitHub: a browser client goes to GitHub and comes back
+    /// with a ticket (see `app.rs`); the desktop app opens GitHub in the
+    /// system browser and asks the server every two seconds whether the
+    /// sign-in has finished.
+    fn sign_in_with_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.github.clone() else { return };
+        let server = server.trim_end_matches('/').to_owned();
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = window;
+            let Some(client) = net::launch().client else { return };
+            // Coming back, the app needs to know which server signed it in.
+            net::save_setting(crate::app::SETTING_SERVER, Some(&server));
+            let url = format!("{server}/api/auth/github/start?return={}", crate::page::percent_encode(&client));
+            net::navigate(&url, cx);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (secret, hash) = net::poll_secret();
+            net::navigate(&format!("{server}/api/auth/github/start?poll={hash}"), cx);
+            self.error = None;
+            let api = Api::new(&server, None, cx.background_executor().clone());
+            self.waiting = Some(cx.spawn_in(window, async move |this, cx| {
+                let request = clown_core::GithubPollRequest { poll: secret };
+                // Up to the five minutes the server keeps a sign-in open.
+                let mut outcome = Err(net::NetError::Message("The sign-in with GitHub took too long; try again.".into()));
+                for _ in 0..150 {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    match api.post::<Option<LoginResponse>>("/api/auth/github/poll", &request).await {
+                        Ok(None) => continue,
+                        Ok(Some(login)) => {
+                            let api = api.with_token(Some(login.token));
+                            outcome = api.get::<MeResponse>("/api/me").await.map(|me| (api, me));
+                        }
+                        Err(error) => outcome = Err(error),
+                    }
+                    break;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.waiting = None;
+                    match outcome {
+                        Ok((api, me)) => cx.emit(SignedIn { api, me }),
+                        Err(error) => this.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+        }
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let server = match &self.fixed_server {
-            Some(server) => server.clone(),
-            None => with_scheme(self.server.read(cx).value().trim()),
-        };
+        let server = self.server_address(cx);
         let username = self.username.read(cx).value().trim().to_owned();
         let password = self.password.read(cx).value().to_string();
         if server.is_empty() || username.is_empty() || password.is_empty() {
@@ -129,9 +234,37 @@ impl Render for LoginView {
                     Button::new("sign-in")
                         .primary()
                         .label(if self.busy { "Signing in…" } else { "Sign in" })
-                        .disabled(self.busy)
+                        .disabled(self.busy || self.waiting.is_some())
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
+                )
+                .when(self.github.is_some(), |this| match self.waiting {
+                    Some(_) => this.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Finish signing in with GitHub in your browser…"),
+                            )
+                            .child(Button::new("github-cancel").ghost().small().label("Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.waiting = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+                    None => this.child(
+                        Button::new("github")
+                            .outline()
+                            .icon(Icon::new(gpui_kit::assets::IconName::Github))
+                            .label("Sign in with GitHub")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.sign_in_with_github(window, cx))),
+                    ),
+                }),
         )
     }
 }

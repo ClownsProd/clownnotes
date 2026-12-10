@@ -81,6 +81,10 @@ pub struct Workspace {
     connected: bool,
     search: Entity<InputState>,
     hits: Option<Vec<SearchHit>>,
+    /// Whether the server offers signing in with GitHub (and so linking).
+    github: bool,
+    /// The desktop app watching for a GitHub link made in the browser.
+    _github_task: Option<Task<()>>,
     _page_events: Option<Subscription>,
     _admin_events: Option<Subscription>,
     _graph_events: Option<Subscription>,
@@ -140,6 +144,8 @@ impl Workspace {
             connected: false,
             search,
             hits: None,
+            github: false,
+            _github_task: None,
             _page_events: None,
             _admin_events: None,
             _graph_events: None,
@@ -150,6 +156,13 @@ impl Workspace {
         };
         this.connect(window, cx);
         this.reload_pages(window, cx);
+        let api = this.api.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(info) = api.get::<ServerInfo>("/api/info").await {
+                let _ = this.update(cx, |this, _| this.github = info.github);
+            }
+        })
+        .detach();
         if this.org.is_none() {
             // No pages will arrive to wait for.
             this.follow_wanted(window, cx);
@@ -196,7 +209,7 @@ impl Workspace {
     fn follow_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(route) = self.wanted.take() else { return };
         match route {
-            Route::Home | Route::Share { .. } => self.main_to_empty(cx),
+            Route::Home | Route::Share { .. } | Route::GithubTicket { .. } => self.main_to_empty(cx),
             Route::Admin if self.me.is_admin => self.show_admin(window, cx),
             Route::Admin => self.record(false, cx),
             Route::Graph if self.org.is_some() => {
@@ -710,6 +723,75 @@ impl Workspace {
         .detach();
     }
 
+    // ---- GitHub ----
+
+    /// Starts linking a GitHub account: the browser client goes to GitHub
+    /// and comes back here; the desktop app opens GitHub in the system
+    /// browser and watches for the link to appear, for up to five minutes.
+    fn link_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        let return_to = net::launch().client;
+        #[cfg(not(target_family = "wasm"))]
+        let return_to = None;
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = api.post::<GithubLinkResponse>("/api/me/github/link", &GithubLinkRequest { return_to }).await;
+            let _ = this.update_in(cx, |this, window, cx| match answer {
+                Ok(link) => {
+                    net::navigate(&link.url, cx);
+                    if cfg!(not(target_family = "wasm")) {
+                        this.watch_github_link(window, cx);
+                    }
+                }
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn watch_github_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        self._github_task = Some(cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..150 {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(me) = api.get::<MeResponse>("/api/me").await else { continue };
+                if me.user.github_login.is_some() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let note = format!("Linked to GitHub as @{}.", me.user.github_login.as_deref().unwrap_or(""));
+                        window.push_notification((NotificationType::Success, SharedString::from(note)), cx);
+                        this.me = me.user;
+                        this.refresh_admin(window, cx);
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn unlink_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = api.call_delete::<User>("/api/me/github").await;
+            let _ = this.update_in(cx, |this, window, cx| match answer {
+                Ok(user) => {
+                    this.me = user;
+                    this.refresh_admin(window, cx);
+                    cx.notify();
+                }
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// An open Administration screen lists the user too: keep it current.
+    fn refresh_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Main::Admin(admin) = &self.main {
+            admin.update(cx, |admin, cx| admin.reload(window, cx));
+        }
+    }
+
     fn open_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let already_open = matches!(self.main, Main::Admin(_));
         self.show_admin(window, cx);
@@ -780,6 +862,8 @@ impl Workspace {
         let orgs = self.orgs.clone();
         let is_admin = self.me.is_admin;
         let has_org = self.org.is_some();
+        let github = self.github;
+        let github_login = self.me.github_login.clone();
 
         let org_switcher = Button::new("org-switcher")
             .ghost()
@@ -846,6 +930,18 @@ impl Workspace {
                         &view,
                         |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
                     )))
+                    .when(github, |menu| match &github_login {
+                        None => menu.item(PopupMenuItem::new("Link GitHub account").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| this.link_github(window, cx),
+                        ))),
+                        Some(login) => menu.item(
+                            PopupMenuItem::new(format!("GitHub: @{login} · Unlink")).on_click(window.listener_for(
+                                &view,
+                                |this, _, window, cx| this.unlink_github(window, cx),
+                            )),
+                        ),
+                    })
                     .item(PopupMenuItem::new("Change password").on_click(window.listener_for(
                         &view,
                         |this, _, window, cx| crate::admin::open_password_dialog(this.api.clone(), window, cx),

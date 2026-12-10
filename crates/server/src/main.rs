@@ -9,12 +9,16 @@
 //! - `CLOWN_ADMIN_USER`, `CLOWN_ADMIN_PASSWORD` — the first administrator,
 //!   created only while there are no users. Without them a random password is
 //!   generated and printed once.
+//! - `CLOWN_GITHUB_CLIENT_ID`, `CLOWN_GITHUB_CLIENT_SECRET`, `CLOWN_PUBLIC_URL`,
+//!   `CLOWN_CLIENT_ORIGINS`, `CLOWN_GITHUB_URL`, `CLOWN_GITHUB_API_URL` —
+//!   signing in with GitHub, see [`github`].
 
 mod api;
 mod auth;
 mod blobs;
 mod error;
 mod export;
+mod github;
 mod hub;
 mod import;
 mod import_md;
@@ -42,6 +46,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub hub: Arc<Hub>,
     pub blobs: Arc<blobs::BlobStore>,
+    /// Set when GitHub sign-in is configured.
+    pub github: Option<Arc<github::Github>>,
 }
 
 pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
@@ -134,10 +140,15 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    let github = github::GithubConfig::from_env(env).map_err(|e| anyhow::anyhow!(e))?.map(|config| {
+        tracing::info!("GitHub sign-in is on; its callback is {}/api/auth/github/callback", config.public_url);
+        Arc::new(github::Github::new(config))
+    });
+
     let addr: SocketAddr = env("CLOWN_BIND").unwrap_or_else(|| "0.0.0.0:8787".to_owned()).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on http://{addr}");
-    let state = AppState { store, hub: hub.clone(), blobs };
+    let state = AppState { store, hub: hub.clone(), blobs, github };
     axum::serve(listener, app(state, web_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await?;

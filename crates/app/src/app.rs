@@ -1,7 +1,7 @@
 //! The window's root view: decides between the sign-in screen, the workspace
 //! and a public link.
 
-use clown_core::{MeResponse, SERVER_NAME, ServerInfo};
+use clown_core::{GithubFinishRequest, LoginResponse, MeResponse, SERVER_NAME, ServerInfo};
 use futures::StreamExt as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
@@ -92,6 +92,10 @@ impl ClownApp {
             cx.notify();
             return;
         }
+        if let Route::GithubTicket { ticket } = launch.route {
+            self.finish_github(api(None), ticket, window, cx);
+            return;
+        }
         self.route = launch.route;
         match net::load_setting(SETTING_TOKEN).filter(|_| !self.server.is_empty()) {
             Some(token) => {
@@ -116,6 +120,38 @@ impl ClownApp {
         }
     }
 
+    /// Back from GitHub with a one-time ticket: swaps it for a session.
+    fn finish_github(&mut self, api: Api, ticket: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The ticket must not stay in the address bar or in the history.
+        net::set_route(&Route::Home, false);
+        if self.server.is_empty() {
+            self.show_login(Some("Enter the server address, then sign in with GitHub again.".into()), window, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = async {
+                let login: LoginResponse = api.post("/api/auth/github/finish", &GithubFinishRequest { ticket }).await?;
+                let api = api.with_token(Some(login.token));
+                let me: MeResponse = api.get("/api/me").await?;
+                Ok::<_, NetError>((api, me))
+            }
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok((api, me)) => this.signed_in(api, me, window, cx),
+                Err(error) => this.show_login(Some(error.to_string()), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Keeps a new session and opens the workspace.
+    fn signed_in(&mut self, api: Api, me: MeResponse, window: &mut Window, cx: &mut Context<Self>) {
+        self.server = api.base().to_owned();
+        net::save_setting(SETTING_SERVER, Some(api.base()));
+        net::save_setting(SETTING_TOKEN, api.token());
+        self.show_workspace(api, me, window, cx);
+    }
+
     /// Follows a route that came from the browser, not from a click in the app.
     fn go_to(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.screen, &route) {
@@ -137,10 +173,7 @@ impl ClownApp {
         let (server, fixed) = (self.server.clone(), self.server_is_fixed);
         let login = cx.new(|cx| LoginView::new(notice, server, fixed, window, cx));
         self._subscription = Some(cx.subscribe_in(&login, window, |this, _, event: &SignedIn, window, cx| {
-            this.server = event.api.base().to_owned();
-            net::save_setting(SETTING_SERVER, Some(event.api.base()));
-            net::save_setting(SETTING_TOKEN, event.api.token());
-            this.show_workspace(event.api.clone(), event.me.clone(), window, cx);
+            this.signed_in(event.api.clone(), event.me.clone(), window, cx);
         }));
         self.screen = Screen::Login(login);
         cx.notify();

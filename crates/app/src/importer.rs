@@ -99,7 +99,7 @@ fn start(api: Api, org: Org, parent: Option<PageMeta>, file: PickedFile, window:
     }
     cx.spawn(async move |cx| {
         let outcome = api.upload::<ImportReport>(&path, &file).await;
-        let _ = view.update(cx, |view, cx| {
+        view.update(cx, |view, cx| {
             view.outcome = Some(outcome.map_err(|error| error.to_string().into()));
             cx.notify();
         });

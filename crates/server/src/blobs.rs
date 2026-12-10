@@ -436,6 +436,7 @@ mod tests {
             hub: Arc::new(crate::hub::Hub::new(store.clone())),
             blobs: Arc::new(BlobStore::new(dir.clone(), 1 << 20).unwrap()),
             store,
+            github: None,
         };
         let user = state.store.create_user("ann", "", "hash", true).unwrap();
         let (ours, theirs) = (state.store.create_org("Ours").unwrap(), state.store.create_org("Theirs").unwrap());

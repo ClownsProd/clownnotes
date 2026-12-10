@@ -884,6 +884,7 @@ mod tests {
             hub: Arc::new(crate::hub::Hub::new(store.clone())),
             blobs: Arc::new(crate::blobs::BlobStore::new(dir.clone(), 1 << 20).unwrap()),
             store,
+            github: None,
         };
         (state, dir)
     }

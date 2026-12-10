@@ -176,7 +176,9 @@ impl AdminView {
         .detach();
     }
 
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fetches the people and organizations again, also for a change made
+    /// elsewhere (such as one's own GitHub link, from the account menu).
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.request(
             window,
             cx,
@@ -520,7 +522,10 @@ impl AdminView {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(format!("@{}", user.username)),
+                                    .child(match &user.github_login {
+                                        Some(login) => format!("@{} · GitHub @{login}", user.username),
+                                        None => format!("@{}", user.username),
+                                    }),
                             ),
                     )
                     .when(is_me, |this| this.child(badge("you", cx)))
@@ -554,6 +559,15 @@ impl AdminView {
                                             this.update_user(id.clone(), request, window, cx);
                                         })),
                                 );
+                            }
+                            if user.github_login.is_some() {
+                                let id = user.id.clone();
+                                menu = menu.item(PopupMenuItem::new("Unlink GitHub account").on_click(
+                                    window.listener_for(&view, move |this, _, window, cx| {
+                                        let request = UpdateUserRequest { unlink_github: Some(true), ..Default::default() };
+                                        this.update_user(id.clone(), request, window, cx);
+                                    }),
+                                ));
                             }
                             menu
                         },
