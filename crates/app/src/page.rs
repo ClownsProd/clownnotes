@@ -110,6 +110,10 @@ pub struct PageView {
     viewers: Vec<Viewer>,
     /// Whether the relations panel is shown; `None` follows the window width.
     show_relations: Option<bool>,
+    /// The heading last chosen in the panel's contents, until the note is
+    /// scrolled by hand: near the end of a page it cannot reach the top of
+    /// the view, yet it is the one being read.
+    contents_pick: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -218,6 +222,7 @@ impl PageView {
             shared,
             viewers: Vec::new(),
             show_relations: None,
+            contents_pick: None,
             _subscriptions,
         }
     }
@@ -940,6 +945,7 @@ impl PageView {
             .h_full()
             .track_scroll(&self.note_scroll)
             .overflow_y_scroll()
+            .on_scroll(cx.listener(|this, _, _, _| this.contents_pick = None))
             .vertical_scrollbar(&self.note_scroll)
             .child(column)
     }
@@ -974,8 +980,83 @@ impl PageView {
             )
     }
 
+    /// The "On this page" section of the panel: the note's headings, indented
+    /// by level. A click scrolls the note to one; the one being read (the
+    /// last whose top has passed near the top of the view) is drawn brighter.
+    fn render_contents(&self, beside: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let note = self.note.read(cx);
+        let headings = note.headings();
+        let Some(top_level) = headings.iter().map(|h| h.level).min() else { return Vec::new() };
+        let view = self.note_scroll.bounds();
+        let reading_line = view.top() + px(64.);
+        let top_of = |block: usize| note.block_bounds(block).map(|bounds| bounds.top());
+        let in_view = |block: usize| top_of(block).is_some_and(|top| top >= view.top() && top < view.bottom());
+        // Above the first heading, the first one in view is the one coming up.
+        let current = self
+            .contents_pick
+            .filter(|&block| in_view(block))
+            .or_else(|| {
+                headings.iter().rev().find(|h| top_of(h.block).is_some_and(|top| top <= reading_line)).map(|h| h.block)
+            })
+            .or_else(|| headings.iter().find(|h| in_view(h.block)).map(|h| h.block));
+        // The note is laid out after this panel: once it has been, look again.
+        // Beside the note only; in its place, the note is not drawn at all.
+        if beside && top_of(headings[0].block).is_none() {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        let mut rows = Vec::new();
+        for heading in headings {
+            let block = heading.block;
+            let color = if current == Some(block) { cx.theme().foreground } else { cx.theme().muted_foreground };
+            rows.push(
+                div()
+                    .id(("heading", block))
+                    .pl(px(8. + 12. * f32::from(heading.level - top_level)))
+                    .pr_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().accent))
+                    .text_sm()
+                    .text_color(color)
+                    .truncate()
+                    .child(heading.text)
+                    .on_click(cx.listener(move |this, _, window, cx| this.scroll_to_block(block, window, cx)))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// Scrolls the note so block `ix` is near the top of the view. On a
+    /// narrow window the panel stands in for the note: it closes first, and
+    /// the note scrolls once it has been drawn again.
+    fn scroll_to_block(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.contents_pick = Some(ix);
+        if !ui::is_compact(window) {
+            self.reveal_block(ix, cx);
+            return;
+        }
+        self.show_relations = Some(false);
+        cx.notify();
+        // The first callback runs as the next frame starts, before the note
+        // is drawn; the second, after it has been.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| this.reveal_block(ix, cx));
+        });
+    }
+
+    fn reveal_block(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(bounds) = self.note.read(cx).block_bounds(ix) else { return };
+        let view = self.note_scroll.bounds();
+        let mut offset = self.note_scroll.offset();
+        offset.y = (offset.y - (bounds.top() - view.top() - px(16.))).min(px(0.));
+        self.note_scroll.set_offset(offset);
+        cx.notify();
+    }
+
     /// The panel of sub-pages and links; `beside` the note, or instead of it.
-    fn render_relations(&self, beside: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_relations(&self, beside: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = |title: &'static str, cx: &mut Context<Self>| {
             div().pt_3().pb_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title)
         };
@@ -1015,6 +1096,11 @@ impl PageView {
             .when(beside, |this| this.w(px(260.)).flex_shrink_0().border_l_1().border_color(cx.theme().border))
             .when(!beside, |this| this.flex_1().min_w_0())
             .overflow_y_scrollbar();
+
+        let contents = if self.mode == Mode::Page { self.render_contents(beside, window, cx) } else { Vec::new() };
+        if !contents.is_empty() {
+            panel = panel.child(section("ON THIS PAGE", cx)).children(contents);
+        }
 
         panel = panel.child(section("SUB-PAGES", cx));
         if self.relations.children.is_empty() {
@@ -1069,7 +1155,7 @@ impl Render for PageView {
             self.render_board(window, cx).into_any_element()
         } else if relations && ui::is_compact(window) {
             // No room for both: the panel takes the note's place until it is closed.
-            h_flex().flex_1().min_h_0().child(self.render_relations(false, cx)).into_any_element()
+            h_flex().flex_1().min_h_0().child(self.render_relations(false, window, cx)).into_any_element()
         } else {
             let note = match self.mode {
                 Mode::Source => self.render_source(window, cx).into_any_element(),
@@ -1079,7 +1165,7 @@ impl Render for PageView {
                 .flex_1()
                 .min_h_0()
                 .child(note)
-                .when(relations, |this| this.child(self.render_relations(true, cx)))
+                .when(relations, |this| this.child(self.render_relations(true, window, cx)))
                 .into_any_element()
         };
         v_flex().size_full().child(header).child(body)

@@ -26,8 +26,9 @@ desktop and browser run the same code.
   note as one text. Deleting moves a page and its sub-pages to the trash, from
   which they can be restored.
 - **Links.** `[[Page title]]`, `[[Page title|shown text]]` and
-  `[text](page:ID)` link pages. Renaming a page updates the links to it. Each
-  page lists its sub-pages, the pages it links to and the pages linking to it.
+  `[text](page:ID)` link pages. Renaming a page updates the links to it. The
+  panel beside a page lists its headings (**On this page**: click one to go
+  to it), its sub-pages, the pages it links to and the pages linking to it.
 - **Whiteboard.** The page's own note lies on its whiteboard as the first
   card; editing it there edits the page. Around it go further notes (markdown
   too), cards for other pages, labelled connectors, and freehand drawing with

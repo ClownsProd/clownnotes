@@ -679,6 +679,29 @@ fn static_text(block: &Block, cx: &App) -> AnyElement {
 }
 
 /// A note shown formatted, as the editor would show it, without editing.
+/// A heading of a note: the index of its block, its level (1 to 6) and its
+/// text as shown, without markdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    pub block: usize,
+    pub level: u8,
+    pub text: String,
+}
+
+/// The headings among `blocks`, in order; empty ones are left out. Block
+/// indices are those of the blocks as laid out, so they find their bounds.
+pub fn headings_of(blocks: &[Block]) -> Vec<Heading> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(block, b)| match b.kind {
+            Kind::Heading(level) => Some(Heading { block, level, text: b.text.text.trim().to_owned() }),
+            _ => None,
+        })
+        .filter(|heading| !heading.text.is_empty())
+        .collect()
+}
+
 pub fn render_static(markdown: &str, cx: &mut App) -> AnyElement {
     let blocks = model::parse(markdown);
     load_media(&blocks, cx);
@@ -740,6 +763,16 @@ impl RichEditor {
 
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    /// The note's headings, for a table of contents: see [`headings_of`].
+    pub fn headings(&self) -> Vec<Heading> {
+        headings_of(&self.blocks)
+    }
+
+    /// Where the text of block `ix` was drawn last, in window coordinates.
+    pub fn block_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.layout_of(ix).map(|(bounds, _)| *bounds)
     }
 
     pub(crate) fn record_layout(&mut self, id: u64, bounds: Bounds<Pixels>, layout: Rc<TextLayout>) {
@@ -2606,5 +2639,29 @@ impl Render for RichEditor {
             .children(menu)
             .children(toolbar)
             .children(link_bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: that brings in GPUI's own `test` attribute.
+    use super::headings_of;
+    use super::model::{self, Kind};
+
+    #[test]
+    fn headings_list_levels_and_plain_text() {
+        let blocks = model::parse(
+            "# Intro\n\nSome text.\n\n## The **bold** part\n\n- an item\n\n### With [a link](https://example.com) and `code`\n\n#\n\n###### Last",
+        );
+        let headings = headings_of(&blocks);
+        let found: Vec<(u8, &str)> = headings.iter().map(|h| (h.level, h.text.as_str())).collect();
+        assert_eq!(
+            found,
+            [(1, "Intro"), (2, "The bold part"), (3, "With a link and code"), (6, "Last")]
+        );
+        // Indices point at the heading blocks themselves.
+        for heading in &headings {
+            assert_eq!(blocks[heading.block].kind, Kind::Heading(heading.level));
+        }
     }
 }
