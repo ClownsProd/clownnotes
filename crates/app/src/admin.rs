@@ -19,6 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::importer::plural;
 use crate::media;
 use crate::net::{self, Api, NetError, NetResult, PickedFile};
 use crate::ui::{self, format_date};
@@ -283,7 +284,7 @@ impl AdminView {
         if self.importing.is_some() {
             return;
         }
-        let files = net::pick_files(net::Accept::Affine, false, cx);
+        let files = net::pick_files(net::Accept::Import, false, cx);
         cx.spawn_in(window, async move |this, cx| {
             let files = files.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -300,6 +301,7 @@ impl AdminView {
             Some(org) => format!("org={org}"),
             None => format!("name={}", crate::page::percent_encode(self.import_name.read(cx).value().trim())),
         };
+        let query = format!("{query}&file={}", crate::page::percent_encode(&file.name));
         self.importing = Some(format!("{} ({})", file.name, media::format_size(file.size as i64)));
         self.import_report = None;
         cx.notify();
@@ -894,17 +896,21 @@ impl AdminView {
         let mut panel = v_flex()
             .gap_4()
             .max_w(px(640.))
-            .child(heading("Import from AFFiNE", cx))
+            .child(heading("Import", cx))
             .child(
                 v_flex()
                     .gap_1()
                     .text_sm()
-                    .child("Bring a whole AFFiNE workspace over: its documents, folders, pictures and attachments.")
+                    .child("Bring a whole workspace over: its pages, folders, pictures and attachments.")
+                    .child(div().text_color(muted).child(crate::importer::FORMATS_HELP))
                     .child(div().text_color(muted).child(
-                        "In the AFFiNE desktop app, open Settings → Workspace → Storage and export the workspace; that gives a .affine file. A snapshot archive (.zip) from AFFiNE works too, but has no folders.",
+                        "A ClownNotes export comes back exactly, whiteboards included. From AFFiNE, export the \
+                         workspace in the desktop app (Settings → Workspace → Storage) for a .affine file with its \
+                         folders. In markdown, folders become pages holding their files and relative links become \
+                         links between pages.",
                     ))
                     .child(div().text_color(muted).child(
-                        "Documents become pages and folders become pages holding them. Whiteboard (edgeless) drawings and database columns are not brought over.",
+                        "Members can import into their own organization from the menu at the top of the sidebar.",
                     )),
             )
             .child(h_flex().gap_2().items_center().child(div().text_sm().child("Import into")).child(chooser))
@@ -923,38 +929,12 @@ impl AdminView {
                 }),
             );
         if let Some(report) = &self.import_report {
-            let org = report.org.as_ref().map_or(String::new(), |o| format!(" into “{}”", o.name));
-            let mut result = v_flex()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(div().text_sm().font_medium().child(format!(
-                    "Imported {} and {}{org}.",
-                    plural(report.pages, "page"),
-                    plural(report.files, "file")
-                )));
-            if !report.warnings.is_empty() {
-                result = result.child(div().text_xs().text_color(muted).child("Not everything came over as it was:"));
-                for warning in report.warnings.iter().take(30) {
-                    result = result.child(div().text_xs().text_color(muted).child(format!("• {warning}")));
-                }
-                if report.warnings.len() > 30 {
-                    result = result.child(
-                        div().text_xs().text_color(muted).child(format!("…and {} more.", report.warnings.len() - 30)),
-                    );
-                }
-            }
-            panel = panel.child(result);
+            panel = panel.child(crate::importer::report_view(report, cx));
         }
         panel
     }
 }
 
-fn plural(count: usize, what: &str) -> String {
-    if count == 1 { format!("1 {what}") } else { format!("{count} {what}s") }
-}
 
 fn heading(text: &'static str, cx: &App) -> impl IntoElement {
     div().text_lg().font_semibold().text_color(cx.theme().foreground).child(text)

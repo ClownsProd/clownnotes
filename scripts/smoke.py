@@ -33,6 +33,19 @@ def call(method, path, body=None, token=None, expect=200):
     return json.loads(raw) if raw else None
 
 
+def upload(path, data, token, expect=200):
+    request = urllib.request.Request(base + path, data=data, method="POST")
+    request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status, raw = error.code, error.read()
+    if status != expect:
+        raise AssertionError(f"POST {path}: expected {expect}, got {status}: {raw[:300]!r}")
+    return json.loads(raw) if raw else None
+
+
 def check(name, condition, detail=""):
     print(("ok   " if condition else "FAIL ") + name + (f"  {detail}" if detail and not condition else ""))
     if not condition:
@@ -185,6 +198,19 @@ check(
 project_md = exported.read(next(n for n in names if n.endswith("/Project.md"))).decode()
 check("the export writes whiteboard notes into the page", "Is the scope right?" in project_md, project_md)
 call("GET", ticket["path"], expect=404)
+
+# Import: the export comes back exactly under a page; a markdown file too.
+with urllib.request.urlopen(base + call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, user)["path"]) as response:
+    archive = response.read()
+upload(f"/api/orgs/{org['id']}/import", archive, stranger, expect=403)
+holder = call("POST", pages_url, {"title": "Restored"}, user)
+report = upload(f"/api/orgs/{org['id']}/import?parent={holder['id']}", archive, user)
+tree_after = call("GET", pages_url, token=user)
+restored = [p for p in tree_after if p.get("parent_id") == holder["id"]]
+check("an export imports back under a page", report["pages"] >= 4 and {p["title"] for p in restored} >= {"Project"}, str(report))
+report = upload(f"/api/orgs/{org['id']}/import?file=Field%20notes.md", b"# Field notes\n\nSeen [[Spec]].\n", user)
+titles = {p["title"] for p in call("GET", pages_url, token=user)}
+check("a markdown file imports as a page", report["pages"] == 1 and "Field notes" in titles, str(report))
 
 # Clean up what this run created.
 call("DELETE", f"/api/admin/orgs/{org['id']}", token=admin)

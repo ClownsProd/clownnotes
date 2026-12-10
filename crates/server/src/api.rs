@@ -42,6 +42,7 @@ pub fn router() -> Router<AppState> {
         .route("/orgs/{org}/search", get(search))
         .route("/orgs/{org}/graph", get(graph))
         .route("/orgs/{org}/trash", get(trash))
+        .route("/orgs/{org}/import", post(crate::import_md::import).layer(DefaultBodyLimit::disable()))
         .route("/orgs/{org}/export", get(crate::export::export))
         .route("/orgs/{org}/export-ticket", post(crate::export::ticket))
         .route("/export/{ticket}", get(crate::export::download))

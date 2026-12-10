@@ -54,6 +54,20 @@ desktop and browser run the same code.
   with positions, sizes, colours, connectors and drawings, and settings) for
   importing back. Pages in the trash are left out. Over the API:
   `GET /api/orgs/<id>/export` with the usual token.
+- **Import.** **Import…** in the same menu, or **Import here…** on a page's
+  menu (to bring the pages in under it), takes any of: a ClownNotes export,
+  which comes back exactly (whiteboards, icons, files and links included);
+  an AFFiNE workspace backup (`.affine`) or snapshot archive; a zip of
+  markdown files, such as an Obsidian vault or a Notion "Markdown & CSV"
+  export; or a single `.md` file. In markdown, folders become pages holding
+  their files, relative links and `[[wikilinks]]` become links between the
+  new pages, pictures and other linked files (also Obsidian's
+  `![[picture.png]]`) are uploaded, front matter gives the title and icon,
+  and Notion's ids are taken off the names. What could not come over as it
+  was is listed when the import ends. Administrators can also import into a
+  new organization from **Administration → Import**. Over the API:
+  `POST /api/orgs/<id>/import?parent=<page id>&file=<name>` with the file as
+  the body.
 - **Addresses.** In the browser the address follows what is open
   (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
   on the same page, Back and Forward work, and a copied address opens that

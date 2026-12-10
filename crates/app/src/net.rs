@@ -205,8 +205,8 @@ pub enum Accept {
     Any,
     /// Pictures and videos.
     Media,
-    /// AFFiNE exports.
-    Affine,
+    /// Anything that can be imported: exports, archives, markdown.
+    Import,
 }
 
 /// Asks the user for files. Resolves to nothing when they cancel.
@@ -911,7 +911,7 @@ mod platform {
         input.set_accept(match accept {
             super::Accept::Any => "",
             super::Accept::Media => "image/*,video/*",
-            super::Accept::Affine => ".affine,.zip",
+            super::Accept::Import => ".affine,.zip,.md,.markdown,.txt",
         });
         let sender = std::cell::RefCell::new(Some(sender));
         let target = input.clone();

@@ -17,6 +17,7 @@ mod error;
 mod export;
 mod hub;
 mod import;
+mod import_md;
 mod mcp;
 mod ops;
 mod store;

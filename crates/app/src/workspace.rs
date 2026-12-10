@@ -558,6 +558,12 @@ impl Workspace {
                     crate::share::open_share_dialog(this.api.clone(), page, window, cx);
                 }
             }))
+            .item(item("Import here…", id, |this, id, window, cx| {
+                if let (Some(org), Some(page)) = (this.org.clone(), this.pages.iter().find(|p| p.id == id).cloned()) {
+                    this.expanded.insert(id);
+                    crate::importer::import_into(this.api.clone(), org, Some(page), window, cx);
+                }
+            }))
             .separator()
             .item(item("Delete…", id, Self::confirm_delete))
     }
@@ -803,6 +809,14 @@ impl Workspace {
                             |this, _, window, cx| {
                                 if let Some(org) = this.org.clone() {
                                     crate::trash::open_trash_dialog(this.api.clone(), org, window, cx);
+                                }
+                            },
+                        )))
+                        .item(PopupMenuItem::new("Import…").on_click(window.listener_for(
+                            &view,
+                            |this, _, window, cx| {
+                                if let Some(org) = this.org.clone() {
+                                    crate::importer::import_into(this.api.clone(), org, None, window, cx);
                                 }
                             },
                         )))

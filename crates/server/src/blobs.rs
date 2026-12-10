@@ -368,29 +368,28 @@ pub async fn delete(State(state): State<AppState>, _: Admin, Path(id): Path<Id>)
 pub struct ImportQuery {
     /// An existing organization to add the pages to.
     org: Option<Id>,
-    /// Or the name of a new one; the workspace's own name when both are left out.
+    /// Or the name of a new one; the name the file suggests when both are
+    /// left out.
     name: Option<String>,
+    /// The uploaded file's name, which names a single markdown file's page.
+    file: Option<String>,
 }
 
-/// `POST /api/admin/import?org=…|name=…` with an AFFiNE export as the body.
+/// `POST /api/admin/import?org=…|name=…&file=…` with the file as the body:
+/// anything [`crate::import_md::read`] accepts.
 pub async fn import(
     State(state): State<AppState>,
     Admin(admin): Admin,
     Query(query): Query<ImportQuery>,
     body: Body,
 ) -> AppResult<Json<ImportReport>> {
-    let path = state.blobs.dir.join(format!("upload-import-{}", new_id()));
-    let written = state.blobs.write(body, &path).await;
-    if let Err(e) = written {
-        let _ = tokio::fs::remove_file(&path).await;
-        return Err(e);
-    }
+    let path = crate::import_md::receive(&state, body).await?;
     let task_state = state.clone();
     let task_path = path.clone();
     let outcome = tokio::task::spawn_blocking(move || -> AppResult<ImportReport> {
         let state = task_state;
         // Read first, so that a wrong file leaves no empty organization behind.
-        let workspace = crate::import::read(&task_path)?;
+        let import = crate::import_md::read(&task_path, query.file.as_deref(), crate::import_md::unpack_limit(&state))?;
         let org = match query.org.filter(|o| !o.is_empty()) {
             Some(id) => state
                 .store
@@ -403,8 +402,8 @@ pub async fn import(
                     .name
                     .map(|n| n.trim().to_owned())
                     .filter(|n| !n.is_empty())
-                    .or_else(|| workspace.name.clone())
-                    .unwrap_or_else(|| "Imported from AFFiNE".to_owned());
+                    .or_else(|| import.name())
+                    .unwrap_or_else(|| "Imported".to_owned());
                 let org = state.store.create_org(&name)?;
                 // The administrator who imported it can see it anyway; making
                 // them its owner lists them among its members.
@@ -412,7 +411,7 @@ pub async fn import(
                 org
             }
         };
-        crate::import::run(&state, &admin, workspace, &org)
+        crate::import_md::run(&state, &admin, import, &org, None)
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()));

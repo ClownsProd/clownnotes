@@ -85,9 +85,15 @@ impl Source {
     }
 }
 
-/// Imports the export at `path` into `org`, as `user`.
-/// Brings a workspace, already read with [`read`], into an organization.
-pub fn run(state: &AppState, user: &User, mut workspace: Workspace, org: &Org) -> AppResult<ImportReport> {
+/// Brings a workspace, already read with [`read`], into an organization,
+/// as `user`: at its top level, or under the page `under`.
+pub fn run(
+    state: &AppState,
+    user: &User,
+    mut workspace: Workspace,
+    org: &Org,
+    under: Option<&str>,
+) -> AppResult<ImportReport> {
     let mut report = ImportReport { org: Some(org.clone()), ..Default::default() };
     report.warnings.append(&mut workspace.warnings);
 
@@ -132,7 +138,10 @@ pub fn run(state: &AppState, user: &User, mut workspace: Workspace, org: &Org) -
     // First every page, so that links between them can be written.
     let mut pages: HashMap<String, PageMeta> = HashMap::new();
     for (item, parent) in &ordered {
-        let parent_id = parent.and_then(|p| pages.get(p)).map(|p| p.id.clone());
+        let parent_id = match parent {
+            Some(p) => pages.get(*p).map(|p| p.id.clone()),
+            None => under.map(str::to_owned),
+        };
         let page = state.store.create_page(&org.id, parent_id.as_deref(), &item.title, &user.id)?;
         pages.insert(item.key.clone(), page);
         report.pages += 1;
@@ -191,7 +200,7 @@ pub fn read(path: &Path) -> AppResult<Workspace> {
 
 // ---- The desktop backup (.affine) ----
 
-fn read_sqlite(path: &Path) -> AppResult<Workspace> {
+pub(crate) fn read_sqlite(path: &Path) -> AppResult<Workspace> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| AppError::bad(format!("the backup could not be opened: {e}")))?;
     let has = |table: &str| -> bool {
@@ -445,7 +454,7 @@ fn any_to_json(any: &yrs::Any) -> Value {
 
 // ---- The snapshot archive (.zip) ----
 
-fn read_zip(path: &Path) -> AppResult<Workspace> {
+pub(crate) fn read_zip(path: &Path) -> AppResult<Workspace> {
     let file = File::open(path).map_err(|e| AppError::Internal(e.to_string()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| AppError::bad(format!("the archive could not be read: {e}")))?;
     let mut items = Vec::new();
@@ -1569,7 +1578,7 @@ mod tests {
         let user = state.store.create_user("ann", "", "hash", true).unwrap();
         assert_eq!(read(&path).unwrap().name.as_deref(), Some("Team space"));
         let org = state.store.create_org("Team space").unwrap();
-        let report = run(&state, &user, read(&path).unwrap(), &org).unwrap();
+        let report = run(&state, &user, read(&path).unwrap(), &org, None).unwrap();
         assert_eq!((report.pages, report.files), (3, 1), "{:?}", report.warnings);
 
         let pages = state.store.pages(&org.id).unwrap();
