@@ -42,6 +42,33 @@ pub trait Transport: Send + Sync {
     fn connect(&self, events: UnboundedSender<SocketEvent>) -> Box<dyn Fn(String) -> bool + Send>;
 }
 
+/// How syncing local notes with Google Drive is going (`GET /api/sync` of
+/// the local backend).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SyncStatus {
+    pub state: SyncState,
+    /// What went wrong, for `Offline`, or a sign-in that did not work.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// The Google account's email.
+    #[serde(default)]
+    pub account: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    /// Local notes that are not synced anywhere.
+    #[default]
+    Off,
+    Syncing,
+    Synced,
+    /// Google Drive cannot be reached; edits are kept and sent later.
+    Offline,
+    /// Google no longer accepts the sign-in; sign in again to sync.
+    SignedOut,
+}
+
 /// A server address plus the session token, cheap to clone into tasks; or a
 /// local [`Transport`].
 #[derive(Clone)]

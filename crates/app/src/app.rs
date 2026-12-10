@@ -6,19 +6,20 @@ use futures::StreamExt as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 
-use crate::login::{LoginView, OpenLocal, SignedIn};
+use crate::login::{LoginView, OpenDrive, OpenLocal, SignedIn};
 use crate::net::{self, Api, Launch, NetError, Route};
 use crate::shared::SharedView;
 use crate::workspace::{SignedOut, Workspace};
 
 pub const SETTING_SERVER: &str = "server";
 pub const SETTING_TOKEN: &str = "token";
-/// `local` while the desktop app is on local notes instead of a server.
+/// `local` while the desktop app is on local notes instead of a server,
+/// `drive` while it is on notes synced through Google Drive.
 pub const SETTING_MODE: &str = "mode";
 
 enum Screen {
-    /// Finding the server and checking a remembered session.
-    Starting,
+    /// Finding the server and checking a remembered session, or loading.
+    Starting(SharedString),
     Login(Entity<LoginView>),
     Main(Entity<Workspace>),
     /// A public link: read-only, no account.
@@ -69,7 +70,7 @@ impl ClownApp {
         })
         .detach();
         Self {
-            screen: Screen::Starting,
+            screen: Screen::Starting("Connecting…".into()),
             server: String::new(),
             server_is_fixed: false,
             route: Route::Home,
@@ -102,9 +103,10 @@ impl ClownApp {
             return;
         }
         self.route = launch.route;
-        if net::load_setting(SETTING_MODE).as_deref() == Some("local") {
-            self.open_local(window, cx);
-            return;
+        match net::load_setting(SETTING_MODE).as_deref() {
+            Some("local") => return self.open_local(window, cx),
+            Some("drive") => return self.open_drive(window, cx),
+            _ => {}
         }
         match net::load_setting(SETTING_TOKEN).filter(|_| !self.server.is_empty()) {
             Some(token) => {
@@ -183,6 +185,83 @@ impl ClownApp {
         self.show_login(Some("Local notes are only in the desktop app for now.".into()), window, cx);
     }
 
+    /// Opens notes synced through Google Drive: the signed-in account's
+    /// copy on this computer, at once, while sync catches up in the
+    /// background. The first time on this computer, the notes are first
+    /// loaded from Drive (or a first workspace is made when there are none).
+    fn open_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use crate::{google, sync};
+            let leave = |this: &mut Self, message: String, window: &mut Window, cx: &mut Context<Self>| {
+                net::save_setting(SETTING_MODE, None);
+                this._on_quit = None;
+                this.show_login(Some(message), window, cx);
+            };
+            let signed_in = (google::client(), net::load_setting(sync::SETTING_REFRESH), sync::saved_account());
+            let (Some(client), Some(refresh), Some(account)) = signed_in else {
+                return leave(self, "Sign in to Google to open your notes.".into(), window, cx);
+            };
+            let Some(root) = sync::account_root(&account) else {
+                return leave(self, "This system has no data folder.".into(), window, cx);
+            };
+            let backend = match crate::local::LocalBackend::open(root.clone(), false) {
+                Ok(backend) => backend,
+                Err(error) => return leave(self, format!("Could not open your notes: {error}"), window, cx),
+            };
+            net::save_setting(SETTING_MODE, Some("drive"));
+            backend.set_user(clown_core::User {
+                id: account.id.clone(),
+                username: account.email.clone(),
+                display_name: if account.name.is_empty() { account.email.clone() } else { account.name.clone() },
+                is_admin: false,
+                disabled: false,
+                github_login: None,
+            });
+            let drive = std::sync::Arc::new(crate::drive::DriveHttp::new(client.clone(), refresh, None));
+            backend.set_sync(sync::start(&backend, &root, drive, client, account));
+            let saver = backend.clone();
+            self._on_quit = Some(cx.on_app_quit(move |_, _| {
+                saver.flush();
+                async {}
+            }));
+            let ready = !backend.spaces().is_empty();
+            if !ready {
+                self.screen = Screen::Starting("Loading your notes from Google Drive…".into());
+                cx.notify();
+            }
+            let api = Api::local(backend.clone(), cx.background_executor().clone());
+            cx.spawn_in(window, async move |this, cx| {
+                // The first time here: wait for Drive's answer.
+                if !ready {
+                    loop {
+                        match backend.first_sync() {
+                            None => cx.background_executor().timer(std::time::Duration::from_millis(200)).await,
+                            Some(Ok(())) => {
+                                backend.ensure_space();
+                                break;
+                            }
+                            Some(Err(error)) => {
+                                let message = format!("Could not load your notes from Google Drive: {error}");
+                                let _ = this.update_in(cx, |this, window, cx| leave(this, message, window, cx));
+                                return;
+                            }
+                        }
+                    }
+                }
+                drop(backend);
+                let me = api.get::<MeResponse>("/api/me").await;
+                let _ = this.update_in(cx, |this, window, cx| match me {
+                    Ok(me) => this.show_workspace(api, me, window, cx),
+                    Err(error) => leave(this, error.to_string(), window, cx),
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_family = "wasm")]
+        self.show_login(Some("Google Drive notes are only in the desktop app for now.".into()), window, cx);
+    }
+
     /// Keeps a new session and opens the workspace.
     fn signed_in(&mut self, api: Api, me: MeResponse, window: &mut Window, cx: &mut Context<Self>) {
         self.server = api.base().to_owned();
@@ -202,7 +281,7 @@ impl ClownApp {
                 workspace.update(cx, |workspace, cx| workspace.go_to(route, window, cx));
             }
             // Not signed in yet: go there once that is done.
-            (Screen::Login(_) | Screen::Starting, route) if !matches!(route, Route::Share { .. }) => self.route = route.clone(),
+            (Screen::Login(_) | Screen::Starting(_), route) if !matches!(route, Route::Share { .. }) => self.route = route.clone(),
             // Between a public link and the workspace the whole client changes.
             _ => net::reload(),
         }
@@ -220,6 +299,12 @@ impl ClownApp {
             this.open_local(window, cx);
         })
         .detach();
+        cx.subscribe_in(&login, window, |this, _, _: &OpenDrive, window, cx| {
+            this.route = Route::Home;
+            net::save_setting(crate::workspace::SETTING_ORG, None);
+            this.open_drive(window, cx);
+        })
+        .detach();
         self.screen = Screen::Login(login);
         cx.notify();
     }
@@ -229,6 +314,10 @@ impl ClownApp {
         let workspace = cx.new(|cx| Workspace::new(api, me, route, window, cx));
         self._subscription = Some(cx.subscribe_in(&workspace, window, |this, _, event: &SignedOut, window, cx| {
             net::save_setting(SETTING_TOKEN, None);
+            #[cfg(not(target_family = "wasm"))]
+            if net::load_setting(SETTING_MODE).as_deref() == Some("drive") {
+                crate::sync::forget_sign_in();
+            }
             net::save_setting(SETTING_MODE, None);
             if this._on_quit.take().is_some() {
                 // Leaving local notes: what was open there means nothing to a server.
@@ -245,12 +334,12 @@ impl ClownApp {
 impl Render for ClownApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.screen {
-            Screen::Starting => v_flex()
+            Screen::Starting(message) => v_flex()
                 .size_full()
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child("Connecting…")
+                .child(message.clone())
                 .into_any_element(),
             Screen::Login(view) => view.clone().into_any_element(),
             Screen::Main(view) => view.clone().into_any_element(),

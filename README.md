@@ -85,6 +85,9 @@ desktop and browser run the same code.
   the system browser and waits for it to finish.
 - **Local notes.** The desktop app also works without a server, with the
   notes in files on the computer (see [Local notes](#local-notes)).
+- **Google Drive sync.** Or without a server but on several computers: the
+  desktop app keeps the notes on each computer and syncs them through the
+  person's own Google Drive (see [Google Drive](#google-drive)).
 - **Addresses.** In the browser the address follows what is open
   (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
   on the same page, Back and Forward work, and a copied address opens that
@@ -199,7 +202,8 @@ cargo run --release -p clown-app --bin clownnotes
 ```
 
 On first start it asks for the server address, or offers **Use without a
-server**: local notes, kept only on this computer (see below). On Debian or
+server** (local notes, kept only on this computer) and **Use Google Drive**
+(local notes synced through Google Drive); see below. On Debian or
 Ubuntu the build needs these packages:
 
 ```sh
@@ -224,8 +228,48 @@ sidebar.
 The files are in `clownnotes/workspaces/<id>/` in your data directory
 (`~/.local/share` on Linux): `workspace.loro` holds the page tree,
 `pages/<id>.loro` each page, and `blobs/` the uploaded files. Copy that
-folder to back it up. Syncing local notes between devices through Google
-Drive is planned.
+folder to back it up.
+
+### Google Drive
+
+**Use Google Drive** on the sign-in screen signs in to Google in the system
+browser, then works like local notes, synced through that Google account's
+Drive: edits on one computer show up on the others within about 20 seconds,
+also in a page that is open there, and edits made offline merge when the
+computers are back online. The first computer makes a workspace "My notes";
+the others load it from Drive. The line at the bottom of the sidebar says
+whether everything is synced. If Google stops accepting the sign-in (access
+removed in the Google account, password changed), it says **Not syncing**
+with a **Sign in** button; edits keep being saved on the computer meanwhile
+and go up once signed in again. **Sign out of Google Drive** in the sidebar
+menu forgets the sign-in; the notes stay on the computer, in
+`clownnotes/drive/<account>/` in your data directory.
+
+ClownNotes asks only for the `drive.file` permission: it sees the files it
+made and nothing else in the Drive. Its files are in a folder **ClownNotes**
+in My Drive: per workspace, each computer writes its own copy of the
+documents it changed under `replicas/`, and uploaded files are in `blobs/`.
+Leave them as they are; deleting them there loses what was only on Drive.
+
+Drive sync needs a Google OAuth client, made once by whoever builds or runs
+the app:
+
+1. In the [Google Cloud console](https://console.cloud.google.com), create a
+   project and enable the **Google Drive API** for it.
+2. In **Google Auth Platform**, set up the consent screen (audience
+   **External**, or **Internal** with Google Workspace), add the scope
+   `https://www.googleapis.com/auth/drive.file`, and under **Audience**
+   publish the app. A project left in "Testing" signs people out every 7
+   days.
+3. Under **Clients**, create a client of type **Desktop app**.
+4. Build with the client built in:
+   `CLOWN_GOOGLE_CLIENT_ID=… CLOWN_GOOGLE_CLIENT_SECRET=… cargo build --release -p clown-app --bin clownnotes`.
+   The **Desktop app** workflow does this with repository secrets of the
+   same names. Google treats a desktop client's secret as not confidential,
+   since it ships inside the app. Without a built-in client, or to use a
+   different one, enter it under **Google client…** on the sign-in screen.
+
+Drive sync in the browser app is planned.
 
 ## Agents over MCP
 
@@ -259,7 +303,7 @@ The agent can do what the token's owner can do.
 | --- | --- |
 | `crates/core` | Shared types, link parsing, tree ordering, the page document (text and whiteboard) and the sync messages. |
 | `crates/server` | HTTP API, WebSocket sync, MCP endpoint, SQLite store. |
-| `crates/app` | The GPUI client; builds as a desktop binary and as WebAssembly. |
+| `crates/app` | The GPUI client; builds as a desktop binary and as WebAssembly. Local notes are in `local.rs`, Google sign-in in `google.rs`, Drive in `drive.rs` and sync in `sync.rs`. |
 | `web` | The page that hosts the browser app. |
 | `scripts/build-web.sh` | Builds the browser app. |
 | `scripts/smoke.py` | End-to-end check of a running server: `smoke.py URL ADMIN_USER ADMIN_PASSWORD`. |

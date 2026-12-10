@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use crate::admin::AdminView;
 use crate::graph::{GraphEvent, GraphView};
-use crate::net::{self, Api, NetError, Route, Socket, SocketEvent};
+use crate::net::{self, Api, NetError, Route, Socket, SocketEvent, SyncState, SyncStatus};
 use crate::page::{Mode, PageEvent, PageView};
 use crate::theme;
 use crate::ui::{self, PagePicker, Picked};
@@ -85,6 +85,9 @@ pub struct Workspace {
     github: bool,
     /// The desktop app watching for a GitHub link made in the browser.
     _github_task: Option<Task<()>>,
+    /// Local notes: whether and how they sync with Google Drive.
+    sync: SyncStatus,
+    _sync_task: Option<Task<()>>,
     _page_events: Option<Subscription>,
     _admin_events: Option<Subscription>,
     _graph_events: Option<Subscription>,
@@ -146,6 +149,8 @@ impl Workspace {
             hits: None,
             github: false,
             _github_task: None,
+            sync: SyncStatus::default(),
+            _sync_task: None,
             _page_events: None,
             _admin_events: None,
             _graph_events: None,
@@ -156,6 +161,9 @@ impl Workspace {
         };
         this.connect(window, cx);
         this.reload_pages(window, cx);
+        if this.api.is_local() {
+            this.watch_sync(window, cx);
+        }
         let api = this.api.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(info) = api.get::<ServerInfo>("/api/info").await {
@@ -732,6 +740,54 @@ impl Workspace {
         .detach();
     }
 
+    // ---- Google Drive ----
+
+    /// Keeps the sync status shown up to date (it is in this process: asking
+    /// costs nothing), and asks for changes when the window comes back.
+    fn watch_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        self._sync_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if let Ok(status) = api.get::<SyncStatus>("/api/sync").await {
+                    let changed = this.update(cx, |this, cx| {
+                        if this.sync != status {
+                            this.sync = status;
+                            cx.notify();
+                        }
+                    });
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        }));
+        self._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.sync.state != SyncState::Off {
+                let api = this.api.clone();
+                cx.spawn(async move |_, _| api.post::<()>("/api/sync/now", &()).await).detach();
+            }
+        }));
+    }
+
+    /// Signs in to Google again in the system browser, after Google stopped
+    /// accepting the sign-in; sync picks up once it is done.
+    fn sign_in_to_google(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[derive(serde::Deserialize)]
+        struct Started {
+            url: String,
+        }
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = api.post::<Started>("/api/sync/sign-in", &()).await;
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(started) => net::navigate(&started.url, cx),
+                Err(error) => this.fail(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
     // ---- GitHub ----
 
     /// Starts linking a GitHub account: the browser client goes to GitHub
@@ -875,6 +931,7 @@ impl Workspace {
         let github_login = self.me.github_login.clone();
         // Local notes have no server: no accounts, sharing, import or export.
         let local = self.api.is_local();
+        let drive = local && self.sync.state != SyncState::Off;
 
         let org_switcher = Button::new("org-switcher")
             .ghost()
@@ -964,7 +1021,13 @@ impl Workspace {
                         )))
                     })
                     .item(
-                        PopupMenuItem::new(if local { "Close local notes" } else { "Sign out" })
+                        PopupMenuItem::new(if drive {
+                            "Sign out of Google Drive"
+                        } else if local {
+                            "Close local notes"
+                        } else {
+                            "Sign out"
+                        })
                             .on_click(window.listener_for(&view, |this, _, window, cx| this.sign_out(window, cx))),
                     )
                 }
@@ -1026,24 +1089,53 @@ impl Workspace {
                 ))
             })
             .child(list)
+            .child(self.render_status(cx))
+    }
+
+    /// The line at the bottom of the sidebar: how the notes are kept in step.
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (color, label): (Hsla, SharedString) = if !self.api.is_local() {
+            if self.connected { (theme.success, "Synced".into()) } else { (theme.warning, "Reconnecting…".into()) }
+        } else {
+            match self.sync.state {
+                SyncState::Off => (theme.success, "On this computer".into()),
+                SyncState::Syncing => (theme.success, "Syncing…".into()),
+                SyncState::Synced => (theme.success, "Synced".into()),
+                SyncState::Offline => (theme.warning, "Offline · saved here".into()),
+                SyncState::SignedOut => (theme.danger, "Not syncing".into()),
+            }
+        };
+        let signed_out = self.api.is_local() && self.sync.state == SyncState::SignedOut;
+        // Why it is offline, or what to do to sync again.
+        let detail = self.sync.message.clone().filter(|_| matches!(self.sync.state, SyncState::Offline | SyncState::SignedOut));
+        v_flex()
+            .px_3()
+            .py_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(theme.sidebar_border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
             .child(
                 h_flex()
-                    .px_3()
-                    .py_2()
                     .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().size_2().rounded_full().bg(if self.connected {
-                        cx.theme().success
-                    } else {
-                        cx.theme().warning
-                    }))
-                    .child(if self.connected { "Synced" } else { "Reconnecting…" })
+                    .items_center()
+                    .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
+                    .child(div().min_w_0().truncate().child(label))
                     .child(div().flex_1())
-                    .child(self.me.display_name.clone()),
+                    .when(signed_out, |this| {
+                        this.child(
+                            Button::new("google-sign-in")
+                                .xsmall()
+                                .outline()
+                                .label("Sign in")
+                                .on_click(cx.listener(|this, _, window, cx| this.sign_in_to_google(window, cx))),
+                        )
+                    })
+                    .when(!signed_out, |this| this.child(div().truncate().child(self.me.display_name.clone()))),
             )
+            .when_some(detail, |this, detail| this.child(div().child(detail)))
     }
 
     fn render_hits(&self, hits: &[SearchHit], cx: &mut Context<Self>) -> impl IntoElement {

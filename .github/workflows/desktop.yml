@@ -58,6 +58,12 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build
+        env:
+          # The Google OAuth client built in for Drive mode (repository
+          # secrets). Without them the app asks for a client when someone
+          # chooses Google Drive.
+          CLOWN_GOOGLE_CLIENT_ID: ${{ secrets.CLOWN_GOOGLE_CLIENT_ID }}
+          CLOWN_GOOGLE_CLIENT_SECRET: ${{ secrets.CLOWN_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked -p clown-app --bin clownnotes --target ${{ matrix.target }}
 
       - name: Package (Linux)

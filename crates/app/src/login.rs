@@ -1,5 +1,7 @@
 //! The sign-in screen.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clown_core::{LoginRequest, LoginResponse, MeResponse, ServerInfo};
@@ -31,14 +33,27 @@ pub struct LoginView {
     _github_check: Option<Task<()>>,
     /// The desktop app waiting for a sign-in in the system browser.
     waiting: Option<Task<()>>,
+    /// Whom the sign-in in the browser is with: GitHub or Google.
+    waiting_for: &'static str,
+    /// Stops waiting for Google's answer.
+    cancel: Option<Arc<AtomicBool>>,
+    /// The Google OAuth client to use instead of the built-in one.
+    google_client: Entity<InputState>,
+    google_secret: Entity<InputState>,
+    show_google_client: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 /// Asks to use local notes instead of a server (desktop app only).
 pub struct OpenLocal;
 
+/// Signed in to Google (the sign-in is in the settings): open the notes
+/// synced through Google Drive (desktop app only).
+pub struct OpenDrive;
+
 impl EventEmitter<SignedIn> for LoginView {}
 impl EventEmitter<OpenLocal> for LoginView {}
+impl EventEmitter<OpenDrive> for LoginView {}
 
 impl LoginView {
     pub fn new(
@@ -54,6 +69,17 @@ impl LoginView {
         });
         let username = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true));
+        let google_client = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Client ID (….apps.googleusercontent.com)")
+                .default_value(net::load_setting("google_client_id").unwrap_or_default())
+        });
+        let google_secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Client secret")
+                .masked(true)
+                .default_value(net::load_setting("google_client_secret").unwrap_or_default())
+        });
         let submit_on_enter = |this: &mut Self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit(window, cx);
@@ -82,6 +108,11 @@ impl LoginView {
             github: None,
             _github_check: None,
             waiting: None,
+            waiting_for: "GitHub",
+            cancel: None,
+            google_client,
+            google_secret,
+            show_google_client: false,
             _subscriptions,
         };
         view.check_github(Duration::ZERO, window, cx);
@@ -140,6 +171,7 @@ impl LoginView {
             let (secret, hash) = net::poll_secret();
             net::navigate(&format!("{server}/api/auth/github/start?poll={hash}"), cx);
             self.error = None;
+            self.waiting_for = "GitHub";
             let api = Api::new(&server, None, cx.background_executor().clone());
             self.waiting = Some(cx.spawn_in(window, async move |this, cx| {
                 let request = clown_core::GithubPollRequest { poll: secret };
@@ -168,6 +200,81 @@ impl LoginView {
             }));
             cx.notify();
         }
+    }
+
+    /// Keeps the Google client typed in, or forgets it when the field is
+    /// left empty (the built-in one is used then).
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn save_google_client(&self, cx: &App) {
+        if !self.show_google_client {
+            return;
+        }
+        let id = self.google_client.read(cx).value().trim().to_owned();
+        let secret = self.google_secret.read(cx).value().trim().to_owned();
+        net::save_setting("google_client_id", Some(id.as_str()).filter(|id| !id.is_empty()));
+        net::save_setting("google_client_secret", (!id.is_empty()).then_some(secret.as_str()));
+    }
+
+    /// Signs in to Google in the system browser for Drive mode, then
+    /// learns which account it is and opens its notes.
+    #[cfg(not(target_family = "wasm"))]
+    fn sign_in_with_google(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::drive::{Drive as _, DriveHttp};
+        use crate::{google, sync};
+        self.save_google_client(cx);
+        let Some(client) = google::client() else {
+            self.show_google_client = true;
+            self.error = Some("This app was built without a Google client. Enter the one you made (see the README).".into());
+            cx.notify();
+            return;
+        };
+        let sign_in = match google::SignIn::start(client.clone()) {
+            Ok(sign_in) => sign_in,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        net::navigate(&sign_in.url, cx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        self.waiting_for = "Google";
+        self.error = None;
+        let (answer, answered) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let outcome = sign_in.wait(&cancel).and_then(|tokens| {
+                let drive = DriveHttp::new(client, tokens.refresh.clone(), Some((tokens.access.clone(), tokens.expires)));
+                let account = drive.about().map_err(|e| e.to_string())?;
+                Ok((tokens.refresh, account))
+            });
+            let _ = answer.send(outcome);
+        });
+        self.waiting = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = answered.await.unwrap_or_else(|_| Err("The sign-in stopped.".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.waiting = None;
+                this.cancel = None;
+                match outcome {
+                    Ok((refresh, account)) => {
+                        net::save_setting(sync::SETTING_REFRESH, Some(&refresh));
+                        sync::save_account(Some(&account));
+                        cx.emit(OpenDrive);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn stop_waiting(&mut self, cx: &mut Context<Self>) {
+        self.waiting = None;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -241,8 +348,8 @@ impl Render for LoginView {
                         .disabled(self.busy || self.waiting.is_some())
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 )
-                .when(self.github.is_some(), |this| match self.waiting {
-                    Some(_) => this.child(
+                .when(self.waiting.is_some(), |this| {
+                    this.child(
                         h_flex()
                             .gap_2()
                             .items_center()
@@ -251,23 +358,26 @@ impl Render for LoginView {
                                 div()
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Finish signing in with GitHub in your browser…"),
+                                    .child(format!("Finish signing in with {} in your browser…", self.waiting_for)),
                             )
-                            .child(Button::new("github-cancel").ghost().small().label("Cancel").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.waiting = None;
-                                    cx.notify();
-                                },
-                            ))),
-                    ),
-                    None => this.child(
+                            .child(
+                                Button::new("sign-in-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop_waiting(cx))),
+                            ),
+                    )
+                })
+                .when(self.github.is_some() && self.waiting.is_none(), |this| {
+                    this.child(
                         Button::new("github")
                             .outline()
                             .icon(Icon::new(gpui_kit::assets::IconName::Github))
                             .label("Sign in with GitHub")
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.sign_in_with_github(window, cx))),
-                    ),
+                    )
                 })
                 // The desktop app also works without any server.
                 .when(cfg!(not(target_family = "wasm")), |this| {
@@ -290,10 +400,60 @@ impl Render for LoginView {
                                     .text_color(cx.theme().muted_foreground)
                                     .text_center()
                                     .child("Notes stay on this computer."),
-                            ),
+                            )
+                            .child(self.render_google(cx)),
                     )
                 }),
         )
+    }
+}
+
+impl LoginView {
+    /// Drive mode: the button, and the Google client to use, when asked for.
+    fn render_google(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.busy || self.waiting.is_some();
+        v_flex()
+            .gap_1()
+            .pt_1()
+            .child(
+                Button::new("google-drive")
+                    .ghost()
+                    .label("Use Google Drive")
+                    .disabled(busy)
+                    .on_click(cx.listener(|_this, _, _window, _cx| {
+                        #[cfg(not(target_family = "wasm"))]
+                        _this.sign_in_with_google(_window, _cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .text_center()
+                    .child("Notes stay on this computer and sync through your Google Drive."),
+            )
+            .child(
+                h_flex().justify_center().child(
+                    Button::new("google-client")
+                        .ghost()
+                        .xsmall()
+                        .label(if self.show_google_client { "Hide Google client" } else { "Google client…" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_google_client = !this.show_google_client;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(self.show_google_client, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Leave empty to use the one this app came with."),
+                )
+                .child(Input::new(&self.google_client).small())
+                .child(Input::new(&self.google_secret).small())
+            })
     }
 }
 

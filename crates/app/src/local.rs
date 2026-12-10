@@ -17,14 +17,18 @@
 //! What only a server has (accounts, sharing, page history, publishing,
 //! import and export, GitHub) answers `404`; the views hide those entries
 //! when [`net::Api::is_local`] says so.
+//!
+//! In Google Drive mode the same backend keeps the notes, in a folder per
+//! Google account, and [`crate::sync`] exchanges them with Drive through
+//! [`LocalBackend::import`], [`LocalBackend::export`] and friends.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clown_core::derive::{Corpus, PageContent};
-use clown_core::doc::DocError;
+use clown_core::doc::{DocError, VersionVector};
 use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
 use clown_core::workspace_doc::WorkspaceDoc;
 use clown_core::*;
@@ -48,11 +52,42 @@ pub struct LocalBackend {
     me: Weak<LocalBackend>,
 }
 
-#[derive(Default)]
 struct State {
     spaces: Vec<Space>,
     /// Open sync connections (the app has one).
     listeners: Vec<UnboundedSender<SocketEvent>>,
+    /// The person, as `/api/me` tells: the Google account in Drive mode.
+    user: User,
+    /// When this device's notes were first and last changed since sync
+    /// last took them (Drive mode).
+    changed: Option<(Instant, Instant)>,
+    /// Syncing with Google Drive, in Drive mode.
+    sync: Option<crate::sync::Sync>,
+}
+
+impl State {
+    /// Notes a change made here, for sync to send.
+    fn changed_here(&mut self) {
+        let now = Instant::now();
+        self.changed = Some((self.changed.map_or(now, |(first, _)| first), now));
+    }
+}
+
+/// A document of a workspace, as sync tells them apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Doc {
+    /// The page tree.
+    Tree,
+    Page(Id),
+}
+
+impl Doc {
+    pub fn key(&self) -> String {
+        match self {
+            Doc::Tree => "tree".into(),
+            Doc::Page(id) => format!("page:{id}"),
+        }
+    }
 }
 
 /// One workspace, loaded.
@@ -84,6 +119,16 @@ impl Space {
         self.content.insert(page.to_owned(), content);
         self.dirty.insert(page.to_owned());
         changed
+    }
+
+    /// A new, empty first workspace.
+    fn first(root: &Path) -> Result<Self, String> {
+        let id = random_hex(8);
+        Self::new(root.join(&id), WorkspaceDoc::new(&id, "My notes").map_err(|e| e.0)?)
+    }
+
+    fn new(dir: PathBuf, tree: WorkspaceDoc) -> Result<Self, String> {
+        Ok(Space { dir, tree, docs: HashMap::new(), content: HashMap::new(), tree_dirty: true, dirty: HashSet::new() })
     }
 
     fn load(dir: PathBuf) -> Result<Self, String> {
@@ -126,7 +171,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Answer> {
     serde_json::from_slice(body).map_err(|e| fail(400, format!("bad request: {e}")))
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("the operating system provides randomness");
     buf.iter().map(|b| format!("{b:02x}")).collect()
@@ -160,10 +205,12 @@ impl LocalBackend {
     /// "My notes", when there is none. Starts writing changes to disk.
     pub fn open_default() -> Result<Arc<Self>, String> {
         let root = dirs::data_dir().ok_or("this system has no data folder")?.join("clownnotes").join("workspaces");
-        Self::open(root)
+        Self::open(root, true)
     }
 
-    pub fn open(root: PathBuf) -> Result<Arc<Self>, String> {
+    /// The workspaces in `root`. With `first`, makes "My notes" when there
+    /// is none (Drive mode looks in Drive first, then [`Self::ensure_space`]).
+    pub fn open(root: PathBuf, first: bool) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&root).map_err(|e| format!("could not create {}: {e}", root.display()))?;
         let mut spaces = Vec::new();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
@@ -179,21 +226,12 @@ impl LocalBackend {
                 Err(e) => log::error!("could not open the workspace in {}: {e}", dir.display()),
             }
         }
-        if spaces.is_empty() {
-            let id = random_hex(8);
-            let tree = WorkspaceDoc::new(&id, "My notes").map_err(|e| e.0)?;
-            spaces.push(Space {
-                dir: root.join(&id),
-                tree,
-                docs: HashMap::new(),
-                content: HashMap::new(),
-                tree_dirty: true,
-                dirty: HashSet::new(),
-            });
+        if spaces.is_empty() && first {
+            spaces.push(Space::first(&root)?);
         }
         let this = Arc::new_cyclic(|me| Self {
             root,
-            state: Mutex::new(State { spaces, listeners: Vec::new() }),
+            state: Mutex::new(State { spaces, listeners: Vec::new(), user: local_user(), changed: None, sync: None }),
             me: me.clone(),
         });
         this.flush();
@@ -236,6 +274,156 @@ impl LocalBackend {
         state.listeners.retain(|listener| listener.unbounded_send(SocketEvent::Message(msg.clone())).is_ok());
     }
 
+    // ---- For Drive mode ----
+
+    /// Shows this person instead of the computer's user.
+    pub fn set_user(&self, user: User) {
+        self.state().user = user;
+    }
+
+    /// Keeps the sync engine; it stops when the backend goes.
+    pub fn set_sync(&self, sync: crate::sync::Sync) {
+        self.state().sync = Some(sync);
+    }
+
+    /// How the first round of sync went, once it has (`None` while it runs
+    /// or without sync).
+    pub fn first_sync(&self) -> Option<Result<(), String>> {
+        self.state().sync.as_ref().and_then(|sync| sync.first_round())
+    }
+
+    /// Makes the first workspace if there is none; true if it did.
+    pub fn ensure_space(&self) -> bool {
+        let mut state = self.state();
+        if !state.spaces.is_empty() {
+            return false;
+        }
+        match Space::first(&self.root) {
+            Ok(space) => {
+                state.spaces.push(space);
+                state.changed_here();
+                true
+            }
+            Err(e) => {
+                log::error!("could not make a workspace: {e}");
+                false
+            }
+        }
+    }
+
+    /// The workspaces: id and name.
+    pub(crate) fn spaces(&self) -> Vec<(Id, String)> {
+        self.state().spaces.iter().map(|s| (s.id(), s.tree.name())).collect()
+    }
+
+    /// When notes were first and last changed here since the last
+    /// [`Self::take_local_changes`].
+    pub(crate) fn local_changes(&self) -> Option<(Instant, Instant)> {
+        self.state().changed
+    }
+
+    pub(crate) fn take_local_changes(&self) {
+        self.state().changed = None;
+    }
+
+    /// Asks for another sync round soon (one that failed).
+    pub(crate) fn mark_local_change(&self) {
+        self.state().changed_here();
+    }
+
+    /// Every document of a workspace and its version.
+    pub(crate) fn versions(&self, space: &str) -> Vec<(Doc, VersionVector)> {
+        let state = self.state();
+        let Some(space) = state.spaces.iter().find(|s| s.id() == space) else { return Vec::new() };
+        let mut out = vec![(Doc::Tree, space.tree.version())];
+        out.extend(space.docs.iter().map(|(id, doc)| (Doc::Page(id.clone()), doc.version())));
+        out
+    }
+
+    /// A document's snapshot and the version it holds.
+    pub(crate) fn export(&self, space: &str, doc: &Doc) -> Option<(Vec<u8>, VersionVector)> {
+        let state = self.state();
+        let space = state.spaces.iter().find(|s| s.id() == space)?;
+        match doc {
+            Doc::Tree => Some((space.tree.snapshot(), space.tree.version())),
+            Doc::Page(id) => space.docs.get(id).map(|doc| (doc.snapshot(), doc.version())),
+        }
+    }
+
+    /// Merges another device's copy of a document, and tells the app what
+    /// changed. A workspace's tree from elsewhere makes the workspace here.
+    /// Returns the document's version before and after.
+    pub(crate) fn import(&self, space: &str, doc: &Doc, bytes: &[u8]) -> Result<(VersionVector, VersionVector), String> {
+        let mut state = self.state();
+        let state = &mut *state;
+        let at = match state.spaces.iter().position(|s| s.id() == space) {
+            Some(at) => at,
+            None if *doc == Doc::Tree => {
+                let tree = WorkspaceDoc::from_bytes(bytes).map_err(|e| e.0)?;
+                if tree.id() != space {
+                    return Err(format!("the file says it belongs to workspace {}", tree.id()));
+                }
+                let version = tree.version();
+                state.spaces.push(Space::new(self.root.join(space), tree)?);
+                return Ok((VersionVector::default(), version));
+            }
+            None => return Err("its workspace is not here yet".into()),
+        };
+        let space = &mut state.spaces[at];
+        match doc {
+            Doc::Tree => {
+                let before = space.tree.version();
+                space.tree.import(bytes).map_err(|e| e.0)?;
+                let after = space.tree.version();
+                if after != before {
+                    space.tree_dirty = true;
+                    let org = space.id();
+                    Self::broadcast(state, ServerMsg::TreeChanged { org });
+                }
+                Ok((before, after))
+            }
+            Doc::Page(page) => {
+                let page_doc = space.doc(page);
+                let before = page_doc.version();
+                page_doc.import(bytes).map_err(|e| e.0)?;
+                let update = page_doc.updates_since(&before);
+                let after = page_doc.version();
+                if !update.is_empty() {
+                    let relations_changed = space.refresh(page);
+                    // Open pages merge it like an edit from the server.
+                    Self::broadcast(state, ServerMsg::Update { page: page.clone(), data: b64_encode(&update) });
+                    if relations_changed {
+                        Self::broadcast(state, ServerMsg::RelationsChanged { page: page.clone() });
+                    }
+                }
+                Ok((before, after))
+            }
+        }
+    }
+
+    /// A workspace's files and whether each is on this computer.
+    pub(crate) fn blobs(&self, space: &str) -> Vec<(BlobInfo, bool)> {
+        let state = self.state();
+        let Some(space) = state.spaces.iter().find(|s| s.id() == space) else { return Vec::new() };
+        space.tree.blobs().into_iter().map(|info| {
+            let here = space.dir.join("blobs").join(&info.id).is_file();
+            (info, here)
+        }).collect()
+    }
+
+    pub(crate) fn blob_bytes(&self, space: &str, id: &str) -> Option<Vec<u8>> {
+        let dir = self.state().spaces.iter().find(|s| s.id() == space)?.dir.clone();
+        std::fs::read(dir.join("blobs").join(id)).ok()
+    }
+
+    /// Keeps a file that came from another device.
+    pub(crate) fn put_blob(&self, space: &str, id: &str, bytes: &[u8]) {
+        let Some(dir) = self.state().spaces.iter().find(|s| s.id() == space).map(|s| s.dir.clone()) else { return };
+        if let Err(e) = write_atomically(&dir.join("blobs").join(id), bytes) {
+            log::error!("could not save file {id}: {e}");
+        }
+    }
+
     fn handle(&self, method: &str, path: &str, body: &[u8]) -> Result<Answer, Answer> {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let param = |name: &str| {
@@ -256,6 +444,7 @@ impl LocalBackend {
         };
         let tree_changed = |state: &mut State, at: usize| {
             state.spaces[at].tree_dirty = true;
+            state.changed_here();
             let org = state.spaces[at].id();
             Self::broadcast(state, ServerMsg::TreeChanged { org });
         };
@@ -268,10 +457,21 @@ impl LocalBackend {
                 github: false,
             }),
             ("GET", ["me"]) => json(&MeResponse {
-                user: local_user(),
+                user: state.user.clone(),
                 orgs: state.spaces.iter().map(|s| Org { id: s.id(), name: s.tree.name() }).collect(),
             }),
             ("POST", ["auth", "logout"]) => (200, Vec::new()),
+            ("GET", ["sync"]) => json(&state.sync.as_ref().map(|sync| sync.status()).unwrap_or_default()),
+            ("POST", ["sync", "sign-in"]) => {
+                let sync = state.sync.as_ref().ok_or_else(|| fail(404, NOT_HERE))?;
+                json(&serde_json::json!({ "url": sync.sign_in_again().map_err(|e| fail(500, e))? }))
+            }
+            ("POST", ["sync", "now"]) => {
+                if let Some(sync) = &state.sync {
+                    sync.wake();
+                }
+                (200, Vec::new())
+            }
             ("GET", ["orgs", org, "pages"]) => json(&state.spaces[space_of(&state.spaces, org)?].tree.pages()),
             ("GET", ["orgs", org, "shares"]) => {
                 space_of(&state.spaces, org)?;
@@ -317,11 +517,12 @@ impl LocalBackend {
                     name,
                     size: body.len() as i64,
                     created_at: now,
-                    created_by: Some(local_user().display_name),
+                    created_by: Some(state.user.display_name.clone()),
                     used_in: Vec::new(),
                 };
                 space.tree.add_blob(&info).map_err(bad)?;
                 space.tree_dirty = true;
+                state.changed_here();
                 json(&info)
             }
             ("GET", ["blobs", id, ..]) => {
@@ -445,6 +646,7 @@ impl LocalBackend {
                 if space.tree.touch(&page, net::now_ms()).is_ok() {
                     space.tree_dirty = true;
                 }
+                state.changed_here();
                 if relations_changed {
                     Self::broadcast(state, ServerMsg::RelationsChanged { page });
                 }
@@ -454,6 +656,13 @@ impl LocalBackend {
             }
             ClientMsg::Unsubscribe { .. } | ClientMsg::WatchOrg { .. } => {}
         }
+    }
+}
+
+impl Drop for LocalBackend {
+    /// Leaving local notes (or the app) saves what the last half second changed.
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -516,7 +725,7 @@ mod tests {
     #[test]
     fn answers_like_a_server_and_keeps_notes_on_disk() {
         let root = temp_root();
-        let backend = LocalBackend::open(root.clone()).unwrap();
+        let backend = LocalBackend::open(root.clone(), true).unwrap();
         let me: MeResponse = call(&backend, "GET", "/api/me", ());
         assert_eq!(me.orgs.len(), 1);
         assert_eq!(me.orgs[0].name, "My notes");
@@ -590,7 +799,7 @@ mod tests {
         backend.flush();
         drop(send);
         drop(backend);
-        let again = LocalBackend::open(root.clone()).unwrap();
+        let again = LocalBackend::open(root.clone(), true).unwrap();
         let pages: Vec<PageMeta> = call(&again, "GET", &format!("/api/orgs/{org}/pages"), ());
         let titles: Vec<_> = pages.iter().map(|p| (p.title.as_str(), p.parent_id.is_some())).collect();
         assert_eq!(titles, [("Alpha one", false), ("Beta", false)]);

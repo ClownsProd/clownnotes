@@ -348,6 +348,14 @@ impl WorkspaceDoc {
     pub fn blob(&self, id: &str) -> Option<BlobInfo> {
         string(&self.doc.get_map(BLOBS), id).and_then(|json| serde_json::from_str(&json).ok())
     }
+
+    /// Every file added to the workspace.
+    pub fn blobs(&self) -> Vec<BlobInfo> {
+        let map = self.doc.get_map(BLOBS);
+        let mut out: Vec<BlobInfo> = map.keys().filter_map(|id| self.blob(id.as_ref())).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
 }
 
 fn clean_title(title: &str) -> String {
@@ -490,7 +498,8 @@ mod tests {
             used_in: Vec::new(),
         };
         doc.add_blob(&info).unwrap();
-        assert_eq!(doc.blob("abc"), Some(info));
+        assert_eq!(doc.blob("abc"), Some(info.clone()));
         assert_eq!(doc.blob("nope"), None);
+        assert_eq!(doc.blobs(), [info]);
     }
 }

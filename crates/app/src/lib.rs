@@ -3,6 +3,10 @@
 mod admin;
 mod app;
 mod board;
+#[cfg(not(target_family = "wasm"))]
+mod drive;
+#[cfg(not(target_family = "wasm"))]
+mod google;
 mod graph;
 mod history;
 mod ime;
@@ -17,6 +21,8 @@ mod publish;
 mod rich;
 mod share;
 mod shared;
+#[cfg(not(target_family = "wasm"))]
+mod sync;
 mod theme;
 mod trash;
 mod ui;
