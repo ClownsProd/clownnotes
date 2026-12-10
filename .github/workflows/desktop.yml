@@ -1,5 +1,6 @@
 # Builds the desktop app for Linux, Windows and macOS. Every run keeps the
-# builds as workflow artifacts; a tag v* also attaches them to a GitHub release.
+# builds as workflow artifacts (GitHub zips each one, so they are uploaded
+# unpacked); a tag v* also packs them and attaches them to a GitHub release.
 name: Desktop app
 
 on:
@@ -66,22 +67,13 @@ jobs:
           CLOWN_GOOGLE_CLIENT_SECRET: ${{ secrets.CLOWN_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked -p clown-app --bin clownnotes --target ${{ matrix.target }}
 
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
+      - name: Collect (Linux, Windows)
+        if: runner.os != 'macOS'
+        shell: bash
         run: |
           mkdir -p dist/clownnotes
-          cp target/${{ matrix.target }}/release/clownnotes dist/clownnotes/
+          cp target/${{ matrix.target }}/release/clownnotes${{ runner.os == 'Windows' && '.exe' || '' }} dist/clownnotes/
           cp README.md LICENSE dist/clownnotes/
-          tar -C dist -czf clownnotes-${{ matrix.name }}.tar.gz clownnotes
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist/clownnotes | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/clownnotes.exe dist/clownnotes/
-          Copy-Item README.md, LICENSE dist/clownnotes/
-          Compress-Archive -Path dist/clownnotes -DestinationPath clownnotes-${{ matrix.name }}.zip
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -113,10 +105,14 @@ jobs:
           codesign --force --deep --sign - "$app"
           ditto -c -k --keepParent "$app" clownnotes-${{ matrix.name }}.zip
 
+      # Linux and Windows: the folder as it is; GitHub zips the artifact.
+      # macOS: the app bundle has to stay intact (permissions, signature),
+      # so it is already a zip and is stored without compressing it again.
       - uses: actions/upload-artifact@v4
         with:
           name: clownnotes-${{ matrix.name }}
-          path: clownnotes-${{ matrix.name }}.*
+          path: ${{ runner.os == 'macOS' && format('clownnotes-{0}.zip', matrix.name) || 'dist/clownnotes' }}
+          compression-level: ${{ runner.os == 'macOS' && '0' || '6' }}
           if-no-files-found: error
 
   release:
@@ -126,10 +122,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      # One folder per build, named after its artifact.
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: artifacts
+
+      # Release downloads are single files: pack Linux and Windows here.
+      - name: Pack
+        run: |
+          mkdir -p dist pack
+          cp -r artifacts/clownnotes-linux-x86_64 pack/clownnotes
+          # Artifacts do not keep file permissions.
+          chmod +x pack/clownnotes/clownnotes
+          tar -C pack -czf dist/clownnotes-linux-x86_64.tar.gz clownnotes
+          rm -rf pack/clownnotes
+          cp -r artifacts/clownnotes-windows-x86_64 pack/clownnotes
+          (cd pack && zip -qr ../dist/clownnotes-windows-x86_64.zip clownnotes)
+          cp artifacts/clownnotes-macos-*/*.zip dist/
+          ls -l dist
 
       - uses: softprops/action-gh-release@v2
         with:

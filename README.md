@@ -192,8 +192,10 @@ origin; access is by token, not by cookie.
 
 Builds for Linux, Windows and macOS are attached to each
 [release](https://github.com/ClownsProd/clownnotes/releases); builds of the
-latest `main` are under the **Desktop app** workflow in the Actions tab. The
-macOS app is not notarized: open it the first time with right-click → **Open**.
+latest `main` are under the **Desktop app** workflow in the Actions tab
+(those do not keep file permissions: on Linux, run `chmod +x clownnotes`
+after unzipping). The macOS app is not notarized: open it the first time
+with right-click → **Open**.
 
 To build it yourself:
 
