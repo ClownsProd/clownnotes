@@ -768,6 +768,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                         existing.handle_resize();
 
                         refresh_safe_area(app, &existing);
+                        refresh_appearance(&existing);
 
                         INIT_WINDOW_DONE.store(true, Ordering::Relaxed);
                     } else {
@@ -780,6 +781,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                                 );
 
                                 refresh_safe_area(app, &win);
+                                refresh_appearance(&win);
                             }
                             Err(e) => {
                                 log::error!("failed to open window: {e:#}");
@@ -811,14 +813,8 @@ pub fn run_event_loop(app: &AndroidApp) {
             }
             if let Some(platform) = PLATFORM.get() {
                 platform.notify_keyboard_layout_change();
-                let is_dark = query_night_mode_via_jni();
                 if let Some(win) = platform.primary_window() {
-                    let appearance = if is_dark {
-                        crate::android::window::WindowAppearance::Dark
-                    } else {
-                        crate::android::window::WindowAppearance::Light
-                    };
-                    win.set_appearance(appearance);
+                    refresh_appearance(&win);
                 }
             }
         }
@@ -848,6 +844,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                     win.set_active(true);
                     // The root insets may only be known once the window has focus.
                     refresh_safe_area(app, &win);
+                    refresh_appearance(&win);
                 }
             }
             // Resume platform views
@@ -1101,6 +1098,17 @@ fn query_system_bar_insets() -> Option<(i32, i32, i32, i32)> {
         ))
     })
     .ok()
+}
+
+/// ClownNotes: set the window's light/dark appearance from the system's
+/// night mode. A new window starts out Light; asking only on configuration
+/// changes left a dark phone with a light app until it was rotated.
+fn refresh_appearance(win: &super::window::AndroidWindow) {
+    win.set_appearance(if query_night_mode_via_jni() {
+        super::window::WindowAppearance::Dark
+    } else {
+        super::window::WindowAppearance::Light
+    });
 }
 
 /// Recompute the window's safe area from the content rect and the system bars.

@@ -131,6 +131,16 @@ shot landscape
 adb shell settings put system user_rotation 0
 sleep 4
 
+# A fresh start on a phone in dark mode is dark at once (no rotation needed).
+adb shell cmd uimode night yes
+adb shell am force-stop org.clwn.clownnotes
+sleep 2
+adb shell am start -n org.clwn.clownnotes/dev.gpui.mobile.GpuiActivity
+sleep 12
+shot dark-start
+adb shell cmd uimode night no
+sleep 4
+
 adb shell pidof org.clwn.clownnotes > "$out/pid.txt" && check alive-at-end yes || check alive-at-end NO
 adb logcat -d > "$out/logcat.txt"
 # Back on the page list leaves the app, as elsewhere on Android.

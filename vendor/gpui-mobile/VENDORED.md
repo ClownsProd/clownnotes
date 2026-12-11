@@ -18,6 +18,9 @@ ClownNotes changes, each marked "ClownNotes" in the code:
   out, and asked for again when a tap leaves a text input focused
   (`GpuiInputActivity.java`, `jni.rs` `reveal_keyboard_android`,
   `window.rs` `set_input_handler`).
+- A new window takes the system's light/dark mode at once, and again on
+  resume, not only after a configuration change (`jni.rs`,
+  `refresh_appearance`).
 - Back that closes the soft keyboard no longer also sends the app an
   Escape (`text_input.rs`, `drain`): the next Back does.
 
