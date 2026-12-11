@@ -136,7 +136,7 @@ fn android_main(app: android_activity::AndroidApp) {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         log::info!("android_main: GPUI already ran in this process, exiting");
-        std::process::exit(0);
+        end_process();
     }
     // A panic ends the process: GPUI cannot start again in it, and a process
     // without its UI thread would leave the next start of the app stuck.
@@ -158,7 +158,21 @@ fn android_main(app: android_activity::AndroidApp) {
     // cannot start again in this process, so end the process: the next
     // start of the app gets a new one.
     log::info!("android_main: activity destroyed, exiting");
-    std::process::exit(0);
+    end_process();
+}
+
+/// Ends the process without running the C library's exit handlers: the
+/// graphics driver's own (on the emulator, EGL tearing its display down)
+/// abort when the surface they used is already gone, which Android reports
+/// as a crash. Nothing of ours needs them: local notes were written when the
+/// activity paused.
+#[cfg(target_os = "android")]
+fn end_process() -> ! {
+    unsafe extern "C" {
+        fn _exit(status: std::ffi::c_int) -> !;
+    }
+    // SAFETY: `_exit` ends the process at once; nothing runs after it.
+    unsafe { _exit(0) }
 }
 
 #[cfg(target_family = "wasm")]

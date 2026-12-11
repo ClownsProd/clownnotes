@@ -174,5 +174,13 @@ adb shell input keyevent KEYCODE_BACK
 sleep 3
 shot back-from-list
 adb shell dumpsys window | grep -E 'mCurrentFocus' >> "$out/focus.txt" || true
+# Leaving the app (Back, or the restart above) ends its process: without a
+# crash report.
+adb logcat -d > "$out/logcat-end.txt"
+if grep -E 'Fatal signal .*\(clwn\.clownnotes|>>> org\.clwn\.clownnotes' "$out/logcat-end.txt" | tee "$out/crashes.txt" | grep -q .; then
+  check native-crash YES
+else
+  check native-crash none
+fi
 grep -E 'clownnotes|gpui|panic|FATAL|wgpu' "$out/logcat.txt" | tail -60
 echo; cat "$out/checks.txt"
