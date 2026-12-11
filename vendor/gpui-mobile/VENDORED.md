@@ -23,6 +23,8 @@ ClownNotes changes, each marked "ClownNotes" in the code:
   `refresh_appearance`).
 - Back that closes the soft keyboard no longer also sends the app an
   Escape (`text_input.rs`, `drain`): the next Back does.
+- `open_url` opens addresses with the system (`url_launcher`), and hands
+  `file://` addresses to the activity's `gpuiOpenFile` (`platform.rs`).
 
 Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
 (Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see

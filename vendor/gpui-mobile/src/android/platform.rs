@@ -1139,9 +1139,17 @@ impl Platform for AndroidPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        // A full implementation would call startActivity with an ACTION_VIEW
-        // Intent via JNI.  For now, log the request.
-        log::info!("AndroidPlatform::open_url({url}) — Intent launch not yet implemented");
+        // ClownNotes: addresses go to the system (ACTION_VIEW). Android
+        // refuses to hand `file://` addresses to other apps, so a file of the
+        // app goes to the activity's `gpuiOpenFile(String path)`, which shares
+        // it through a FileProvider (the app's MainActivity has one).
+        let result = match url.strip_prefix("file://") {
+            Some(path) => open_file(path),
+            None => launch(url),
+        };
+        if let Err(error) = result {
+            log::warn!("open_url({url}): {error}");
+        }
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
@@ -1805,3 +1813,38 @@ mod tests {
         headless().tick();
     }
 }
+
+/// ClownNotes: opens an address with whichever app handles it.
+#[cfg(feature = "url_launcher")]
+fn launch(url: &str) -> std::result::Result<(), String> {
+    match crate::packages::url_launcher::launch_url(url)? {
+        true => Ok(()),
+        false => Err("no app opens this address".into()),
+    }
+}
+
+#[cfg(not(feature = "url_launcher"))]
+fn launch(_url: &str) -> std::result::Result<(), String> {
+    Err("built without the url_launcher feature".into())
+}
+
+/// ClownNotes: asks the activity to open one of the app's files.
+fn open_file(path: &str) -> std::result::Result<(), String> {
+    use super::jni::{activity, with_env};
+    with_env(|env| {
+        let activity = activity(env)?;
+        let path = env.new_string(path).map_err(|e| e.to_string())?;
+        let called = env.call_method(
+            &activity,
+            jni::jni_str!("gpuiOpenFile"),
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::objects::JValue::Object(&path)],
+        );
+        if let Err(error) = called {
+            env.exception_clear();
+            return Err(format!("the activity cannot open files: {error}"));
+        }
+        Ok(())
+    })
+}
+

@@ -72,4 +72,6 @@ android {
 dependencies {
     // GpuiActivity holds the splash screen until the native side is ready.
     implementation("androidx.core:core-splashscreen:1.0.1")
+    // FileProvider: MainActivity hands the app's files to other apps.
+    implementation("androidx.core:core:1.13.1")
 }

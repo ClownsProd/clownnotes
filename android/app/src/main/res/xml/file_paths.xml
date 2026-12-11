@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What MainActivity.gpuiOpenFile may hand to another app: only a file it
+     names, with read access to that file alone. Local notes keep the copies
+     they open under their folder in the app's files. -->
+<paths>
+    <files-path name="files" path="." />
+</paths>

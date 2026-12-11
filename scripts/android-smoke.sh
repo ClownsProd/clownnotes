@@ -116,6 +116,21 @@ sleep 3
 keyboard_shown && check keyboard-after-second-tap yes || check keyboard-after-second-tap NO
 shot keyboard-again
 
+# A link: tapping it shows its address, tapping that asks Android to open
+# it (the emulator may have no browser: the request in the log is enough).
+adb shell input keyevent KEYCODE_BACK  # hides the keyboard
+sleep 2
+tap_text "link to example" 40 33
+sleep 2
+shot link
+tap_text "https://example.org" 40 38
+sleep 4
+shot link-opened
+adb logcat -d | grep -E 'act=android.intent.action.VIEW dat=https://example.org|open_url\(https://example.org' | tee "$out/link.txt" | grep -q . \
+  && check link-opens yes || check link-opens NO
+adb shell input keyevent KEYCODE_BACK  # leaves the browser, if one opened
+sleep 3
+
 # Background and back.
 adb shell input keyevent KEYCODE_HOME
 sleep 5

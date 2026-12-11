@@ -118,7 +118,7 @@ jobs:
           curl -s $api/admin/orgs/$org/members -H "authorization: Bearer $token" -H 'content-type: application/json' \
             -d "{\"user_id\":\"$(jq -r .user.id <<<"$login")\",\"role\":\"owner\"}" || true
           curl -sf $api/orgs/$org/pages -H "authorization: Bearer $token" -H 'content-type: application/json' \
-            -d '{"title":"Welcome","markdown":"Tap here to write."}' | jq -c '{id, title}'
+            -d '{"title":"Welcome","markdown":"Tap here to write.\n\nA [link to example.org](https://example.org/clownnotes-test)."}' | jq -c '{id, title}'
 
       - uses: reactivecircus/android-emulator-runner@v2
         with:
