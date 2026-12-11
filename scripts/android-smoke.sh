@@ -234,11 +234,10 @@ adb shell am force-stop org.clwn.clownnotes
 adb shell am start -n org.clwn.clownnotes/.MainActivity
 sleep 12
 shot local-after-stop
-# The page's file holds the text (Loro keeps it readable in its snapshot).
-for text in "Kept on the phone" "Still here"; do
-  adb shell run-as org.clwn.clownnotes sh -c "grep -rlF '$text' files" 2>/dev/null | tr -d '\r' | grep -q . \
-    && check "local-saved '$text'" yes || check "local-saved '$text'" "not found in the files"
-done
+# The page has its own file (Loro compresses the text, so the screenshots
+# above are what show it came back).
+adb shell run-as org.clwn.clownnotes find files -path '*/pages/*.loro' 2>/dev/null | tr -d '\r' | grep -q . \
+  && check local-page-file yes || check local-page-file NO
 adb shell run-as org.clwn.clownnotes find files -type f 2>/dev/null | tr -d '\r' > "$out/local-files.txt"
 adb logcat -d > "$out/logcat-local.txt"
 
