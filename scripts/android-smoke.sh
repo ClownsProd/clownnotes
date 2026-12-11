@@ -32,6 +32,10 @@ shot start
 adb shell dumpsys window | grep -E 'mCurrentFocus|mInputMethod' > "$out/focus.txt" || true
 adb logcat -d > "$out/logcat-start.txt"
 
+# The server field starts filled in (focus is then on Username): go back to
+# it and replace its text.
+adb shell input keycombination KEYCODE_SHIFT_LEFT KEYCODE_TAB
+adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A
 type_text "$server"
 sleep 2
 shot server-typed

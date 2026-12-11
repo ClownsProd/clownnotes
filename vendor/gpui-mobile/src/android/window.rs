@@ -1606,7 +1606,35 @@ impl PlatformWindow for AndroidPlatformWindow {
                     super::text_input::drain(&input_handler, &mut callback);
                     super::text_input::finish_composition(&input_handler);
                 }
-                callback(event)
+                // ClownNotes: a key from a hardware keyboard (or `adb shell
+                // input text`) reaches GPUI only as a KeyDown; as on desktop,
+                // its character is typed into the focused input when no
+                // binding handled the key. Soft-keyboard text comes through
+                // the InputConnection instead (text_input.rs).
+                let typed = match &event {
+                    gpui::PlatformInput::KeyDown(key) => {
+                        let m = &key.keystroke.modifiers;
+                        key.keystroke
+                            .key_char
+                            .clone()
+                            .filter(|c| !c.is_empty() && !c.chars().any(char::is_control))
+                            .filter(|_| !(m.control || m.alt || m.platform || m.function))
+                    }
+                    _ => None,
+                };
+                let result = callback(event);
+                if let Some(text) = typed.filter(|_| result.propagate) {
+                    // No RefCell borrow spans the GPUI update.
+                    let handler = input_handler.borrow_mut().take();
+                    if let Some(mut handler) = handler {
+                        handler.replace_text_in_range(None, &text);
+                        let mut current = input_handler.borrow_mut();
+                        if current.is_none() {
+                            *current = Some(handler);
+                        }
+                    }
+                }
+                result
             },
         );
         // Bridge AndroidWindow touch/key callbacks → gpui::PlatformInput.

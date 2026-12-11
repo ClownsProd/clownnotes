@@ -2139,7 +2139,17 @@ impl WgpuRenderer {
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
         if let Some(mode) = config.preferred_present_mode {
-            self.surface_config.present_mode = mode;
+            // ClownNotes: only a mode the new surface supports, as when the
+            // renderer was created (Android's OpenGL ES has only Fifo, and
+            // configuring Mailbox there panics after the app comes back).
+            let supported = self.context.as_ref().and_then(|context| {
+                let context = context.borrow();
+                let context = context.as_ref()?;
+                Some(surface.get_capabilities(&context.adapter).present_modes.contains(&mode))
+            });
+            if supported != Some(false) {
+                self.surface_config.present_mode = mode;
+            }
         }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
