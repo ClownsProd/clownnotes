@@ -6,6 +6,8 @@ mod board;
 #[cfg(not(target_family = "wasm"))]
 mod drive;
 #[cfg(not(target_family = "wasm"))]
+mod folders;
+#[cfg(not(target_family = "wasm"))]
 mod google;
 mod graph;
 mod history;
@@ -122,6 +124,9 @@ fn android_main(app: android_activity::AndroidApp) {
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("clownnotes"),
     );
     jni::install_panic_hook();
+    if let Some(files) = app.internal_data_path() {
+        folders::set_android_files_dir(files);
+    }
     let _platform = jni::init_platform(&app);
     let Some(shared) = jni::shared_platform() else {
         log::error!("android_main: no platform");

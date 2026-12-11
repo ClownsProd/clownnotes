@@ -237,7 +237,7 @@ impl LocalBackend {
     /// The local workspaces in the app's data folder; makes a first one,
     /// "My notes", when there is none. Starts writing changes to disk.
     pub fn open_default() -> Result<Arc<Self>, String> {
-        let root = dirs::data_dir().ok_or("this system has no data folder")?.join("clownnotes").join("workspaces");
+        let root = crate::folders::data_dir().ok_or("this system has no data folder")?.join("clownnotes").join("workspaces");
         Self::open(root, true)
     }
 

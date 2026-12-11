@@ -614,7 +614,7 @@ pub fn forget_sign_in() {
 /// Where a Google account's workspaces are kept on this computer.
 pub fn account_root(account: &Account) -> Option<PathBuf> {
     let name: String = account.id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    Some(dirs::data_dir()?.join("clownnotes").join("drive").join(if name.is_empty() { "account".into() } else { name }))
+    Some(crate::folders::data_dir()?.join("clownnotes").join("drive").join(if name.is_empty() { "account".into() } else { name }))
 }
 
 #[cfg(test)]

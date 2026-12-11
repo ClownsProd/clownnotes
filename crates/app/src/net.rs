@@ -854,7 +854,7 @@ mod platform {
     }
 
     fn settings_path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("clownnotes").join("settings.json"))
+        Some(crate::folders::config_dir()?.join("clownnotes").join("settings.json"))
     }
 
     fn read_settings() -> BTreeMap<String, String> {
