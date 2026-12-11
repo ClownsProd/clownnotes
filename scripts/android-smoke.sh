@@ -12,6 +12,7 @@ n=0
 ADB=$(command -v adb)
 adb() { timeout "${ADB_TIMEOUT:-60}" "$ADB" "$@"; }
 shot() {
+  alive
   n=$((n + 1))
   adb exec-out screencap -p > "$out/$(printf %02d "$n")-$1.png"
 }
@@ -21,6 +22,9 @@ type_text() {
 }
 
 ADB_TIMEOUT=300 adb install -r "$apk"
+# Stop at once when the device is gone (an emulator crash) instead of
+# timing out on every later step.
+alive() { adb get-state >/dev/null 2>&1 || { echo "device is gone"; exit 1; }; }
 adb logcat -c
 adb shell am start -n dev.clownnotes.app/dev.gpui.mobile.GpuiActivity
 sleep 20

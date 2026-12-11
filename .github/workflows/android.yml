@@ -99,7 +99,9 @@ jobs:
           arch: x86_64
           target: google_apis
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          # The emulator's Vulkan (SwiftShader) takes the whole emulator down
+          # when wgpu draws with it; without it wgpu uses OpenGL ES.
+          emulator-options: -no-window -gpu swiftshader_indirect -feature -Vulkan -no-snapshot -noaudio -no-boot-anim
           script: OUT=android-smoke scripts/android-smoke.sh artifacts/clownnotes-android-debug/app-debug.apk http://10.0.2.2:8787 admin android-test
 
       - uses: actions/upload-artifact@v4
