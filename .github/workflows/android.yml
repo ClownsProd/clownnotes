@@ -92,6 +92,15 @@ jobs:
             nohup artifacts/clown-server-linux/clown-server > server.log 2>&1 &
           sleep 3
           curl -s -o /dev/null -w "server answers %{http_code}\n" http://127.0.0.1:8787/
+          # An organization with a page, for the test to open.
+          api=http://127.0.0.1:8787/api
+          login=$(curl -sf $api/auth/login -H 'content-type: application/json' -d '{"username":"admin","password":"android-test"}')
+          token=$(jq -r .token <<<"$login")
+          org=$(curl -sf $api/admin/orgs -H "authorization: Bearer $token" -H 'content-type: application/json' -d '{"name":"Android test"}' | jq -r .id)
+          curl -s $api/admin/orgs/$org/members -H "authorization: Bearer $token" -H 'content-type: application/json' \
+            -d "{\"user_id\":\"$(jq -r .user.id <<<"$login")\",\"role\":\"owner\"}" || true
+          curl -sf $api/orgs/$org/pages -H "authorization: Bearer $token" -H 'content-type: application/json' \
+            -d '{"title":"Welcome","markdown":"Tap here to write."}' | jq -c '{id, title}'
 
       - uses: reactivecircus/android-emulator-runner@v2
         with:

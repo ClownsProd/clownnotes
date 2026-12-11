@@ -1777,6 +1777,26 @@ pub fn show_keyboard_android(keyboard_type: crate::KeyboardType) {
     }
 }
 
+/// ClownNotes: show the keyboard again for the input that has it, without a
+/// new IME session (the user hid it, then tapped the input again).
+pub fn reveal_keyboard_android() {
+    if SHOWN_KEYBOARD.lock().expect("poisoned").is_none() {
+        return;
+    }
+    let _ = with_env(|env| {
+        let activity = activity(env)?;
+        let result = env.call_method(
+            &activity,
+            jni::jni_str!("gpuiRevealKeyboard"),
+            jni::jni_sig!("()V"),
+            &[],
+        );
+        env.exception_clear();
+        result.map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
 /// Hide the software keyboard on Android.
 ///
 /// Invalidates queued IME callbacks and clears the native composition buffer.

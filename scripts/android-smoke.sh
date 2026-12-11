@@ -57,17 +57,64 @@ adb shell input keyevent KEYCODE_ENTER
 sleep 15
 shot signed-in
 
-# Typing through the soft keyboard: tap the middle of the screen (the page
-# list, or the editor on a wide screen) and type.
 size=$(adb shell wm size | grep -oE '[0-9]+x[0-9]+' | tail -1)
 size=${size:-320x640}
 w=${size%x*} h=${size#*x}
-adb shell input tap $((w / 2)) $((h / 3))
+# Taps what shows TEXT, found in the accessibility tree that GPUI gives
+# Android; else taps the fallback point X Y (fractions of the screen, %).
+tap_text() {
+  local text=$1 fx=$2 fy=$3 bounds
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+  adb exec-out cat /sdcard/ui.xml > "$out/ui-$n.xml" 2>/dev/null
+  bounds=$(grep -oE "(text|content-desc)=\"[^\"]*$text[^\"]*\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" "$out/ui-$n.xml" \
+    | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | tail -1)
+  if [[ $bounds =~ \[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\] ]]; then
+    echo "tap '$text' at $bounds"
+    adb shell input tap $(((BASH_REMATCH[1] + BASH_REMATCH[3]) / 2)) $(((BASH_REMATCH[2] + BASH_REMATCH[4]) / 2))
+  else
+    echo "'$text' not in the accessibility tree; tapping at $fx%,$fy%"
+    adb shell input tap $((w * fx / 100)) $((h * fy / 100))
+  fi
+}
+keyboard_shown() {
+  adb shell dumpsys input_method | grep -qE 'mInputShown=true|isInputViewShown=true'
+}
+check() { echo "$1: $2" | tee -a "$out/checks.txt"; }
+
+# Open the page from the list (the test server has an organization with
+# a page "Welcome"), then tap into its text: the soft keyboard must show.
+tap_text Welcome 30 17
+sleep 4
+shot page
+tap_text "Tap here" 50 25
 sleep 3
-shot tapped
-type_text "Hello from Android"
+keyboard_shown && check keyboard-after-tap yes || check keyboard-after-tap NO
+shot keyboard
+type_text " Hello from Android"
 sleep 2
 shot typed
+
+# Back: the first press hides the keyboard, the next goes from the page to
+# the list, the app stays open.
+adb shell input keyevent KEYCODE_BACK
+sleep 2
+keyboard_shown && check keyboard-after-back still-shown || check keyboard-after-back hidden
+adb shell input keyevent KEYCODE_BACK
+sleep 3
+shot back-to-list
+adb shell pidof org.clwn.clownnotes >/dev/null && check back-from-page app-open || check back-from-page APP-CLOSED
+
+# Tapping the focused text again brings a hidden keyboard back.
+tap_text Welcome 30 17
+sleep 3
+tap_text "Tap here" 50 25
+sleep 2
+adb shell input keyevent KEYCODE_BACK  # hides the keyboard only
+sleep 2
+tap_text "Tap here" 50 25
+sleep 3
+keyboard_shown && check keyboard-after-second-tap yes || check keyboard-after-second-tap NO
+shot keyboard-again
 
 # Background and back.
 adb shell input keyevent KEYCODE_HOME
@@ -84,10 +131,12 @@ shot landscape
 adb shell settings put system user_rotation 0
 sleep 4
 
+adb shell pidof org.clwn.clownnotes > "$out/pid.txt" && check alive-at-end yes || check alive-at-end NO
+adb logcat -d > "$out/logcat.txt"
+# Back on the page list leaves the app, as elsewhere on Android.
 adb shell input keyevent KEYCODE_BACK
 sleep 3
-shot back
-
-adb shell pidof org.clwn.clownnotes > "$out/pid.txt" && echo "app still running" || echo "app NOT running"
-adb logcat -d > "$out/logcat.txt"
+shot back-from-list
+adb shell dumpsys window | grep -E 'mCurrentFocus' >> "$out/focus.txt" || true
 grep -E 'clownnotes|gpui|panic|FATAL|wgpu' "$out/logcat.txt" | tail -60
+echo; cat "$out/checks.txt"

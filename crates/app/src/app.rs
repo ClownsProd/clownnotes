@@ -332,7 +332,9 @@ impl ClownApp {
 }
 
 impl Render for ClownApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "android")]
+        system_bar_icons(cx.theme().mode.is_dark());
         let content = match &self.screen {
             Screen::Starting(message) => v_flex()
                 .size_full()
@@ -345,11 +347,33 @@ impl Render for ClownApp {
             Screen::Main(view) => view.clone().into_any_element(),
             Screen::Shared(view) => view.clone().into_any_element(),
         };
+        // On a phone the window runs under the status bar, the navigation
+        // bar and the keyboard; the content keeps clear of them (zero on
+        // desktop and in the browser).
+        let insets = window.insets().effective();
         div()
             .size_full()
+            .pt(insets.top)
+            .pb(insets.bottom)
+            .pl(insets.left)
+            .pr(insets.right)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .child(content)
     }
+}
+
+/// Dark status-bar and navigation-bar icons on the light theme, light ones
+/// on the dark theme. Only tells Android when the theme changed.
+#[cfg(target_os = "android")]
+fn system_bar_icons(dark_theme: bool) {
+    use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
+    thread_local!(static APPLIED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+    if APPLIED.with(|applied| applied.replace(Some(dark_theme))) == Some(dark_theme) {
+        return;
+    }
+    let icons = if dark_theme { StatusBarContentStyle::Light } else { StatusBarContentStyle::Dark };
+    let style = SystemChromeStyle { status_bar_style: icons, ..Default::default() };
+    gpui_mobile::set_system_chrome_with_navigation_bar_style(&style, icons);
 }

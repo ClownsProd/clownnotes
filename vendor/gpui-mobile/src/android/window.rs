@@ -1304,6 +1304,14 @@ fn merge_safe_area(
     }
 }
 
+thread_local! {
+    /// ClownNotes: where the touch in progress started, while it is still a tap.
+    static TAP_START: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> =
+        const { std::cell::Cell::new(None) };
+    /// ClownNotes: a tap just ended; show the keyboard if a text input has focus.
+    static REVEAL_KEYBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The safe area as GPUI's window insets.
 fn window_insets(safe_area: SafeAreaInsets) -> gpui::WindowInsets {
     gpui::WindowInsets {
@@ -1468,6 +1476,12 @@ impl PlatformWindow for AndroidPlatformWindow {
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
         *self.input_handler.borrow_mut() = Some(input_handler);
+        // ClownNotes: GPUI hands the handler over on every frame a text input
+        // has focus. The first frame after a tap that left one focused is when
+        // to bring back a keyboard the user had hidden.
+        if REVEAL_KEYBOARD.with(|reveal| reveal.replace(false)) {
+            super::jni::reveal_keyboard_android();
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
@@ -1496,7 +1510,10 @@ impl PlatformWindow for AndroidPlatformWindow {
             gpui::TextInputStateChange::FocusGained => {
                 super::jni::show_keyboard_android(crate::KeyboardType::Default);
             }
-            gpui::TextInputStateChange::FocusLost => super::jni::hide_keyboard_android(),
+            gpui::TextInputStateChange::FocusLost => {
+                REVEAL_KEYBOARD.with(|reveal| reveal.set(false));
+                super::jni::hide_keyboard_android();
+            }
             _ => {}
         }
     }
@@ -1605,6 +1622,32 @@ impl PlatformWindow for AndroidPlatformWindow {
                     // change focus. A new native session rejects late IME callbacks.
                     super::text_input::drain(&input_handler, &mut callback);
                     super::text_input::finish_composition(&input_handler);
+                }
+                // ClownNotes: remember a tap (a touch that ends near where
+                // it started), so the next frame with a focused text input
+                // shows the keyboard again (see `set_input_handler`).
+                if let gpui::PlatformInput::Touch(touch) = &event {
+                    TAP_START.with(|start| match touch.phase {
+                        gpui::TouchPhase::Started => {
+                            start.set(Some(touch.position));
+                            REVEAL_KEYBOARD.with(|reveal| reveal.set(false));
+                        }
+                        gpui::TouchPhase::Moved => {
+                            let far = start.get().map_or(true, |p| {
+                                let d = touch.position - p;
+                                f32::from(d.x).hypot(f32::from(d.y)) > 16.
+                            });
+                            if far {
+                                start.set(None);
+                            }
+                        }
+                        gpui::TouchPhase::Ended => {
+                            if start.take().is_some() {
+                                REVEAL_KEYBOARD.with(|reveal| reveal.set(true));
+                            }
+                        }
+                        gpui::TouchPhase::Cancelled => start.set(None),
+                    });
                 }
                 // ClownNotes: a key from a hardware keyboard (or `adb shell
                 // input text`) reaches GPUI only as a KeyDown; as on desktop,

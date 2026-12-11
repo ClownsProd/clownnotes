@@ -55,6 +55,7 @@ fn launch(cx: &mut App) {
         .expect("bundled fonts load");
     gpui_kit::init(cx);
     rich::bind_keys(cx);
+    workspace::bind_keys(cx);
     // In a browser, Ctrl+V has to stay with the browser: it then hands the
     // clipboard over in its own paste event, which needs no permission.
     // Handling the key ourselves means asking for the clipboard, and the

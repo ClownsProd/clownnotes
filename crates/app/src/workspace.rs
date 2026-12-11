@@ -28,6 +28,15 @@ use crate::ui::{self, PagePicker, Picked};
 pub(crate) const SETTING_ORG: &str = "org";
 const SIDEBAR_WIDTH: f32 = 272.;
 
+const CONTEXT: &str = "Workspace";
+
+actions!(workspace, [GoBack]);
+
+/// Android's Back button reaches GPUI as Escape.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", GoBack, Some(CONTEXT))]);
+}
+
 /// Emitted when the session ends, by choice or because the server rejected it.
 pub struct SignedOut {
     pub notice: Option<String>,
@@ -75,6 +84,9 @@ pub struct Workspace {
     wanted: Option<Route>,
     /// On a narrow window: whether the page list is shown instead of what is open.
     navigation_open: bool,
+    /// Holds the focus while nothing in the workspace has it, so that keys
+    /// (Android's Back among them) still reach the workspace's own actions.
+    focus: FocusHandle,
     /// The dialog for choosing a page's new parent, while it is open.
     picker: Option<(Entity<PagePicker>, Subscription)>,
     socket: Option<Socket>,
@@ -142,6 +154,7 @@ impl Workspace {
             main: Main::Empty,
             wanted: Some(route).filter(|route| *route != Route::Home),
             navigation_open: false,
+            focus: cx.focus_handle(),
             picker: None,
             socket: None,
             connected: false,
@@ -1356,6 +1369,33 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let content = self.render_content(window, cx);
+        div()
+            .size_full()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::go_back))
+            .child(content)
+    }
+}
+
+impl Workspace {
+    /// Back (Android's Back button, or Escape): on a narrow window, from what
+    /// is open to the page list. Anywhere else the key goes on, and on Android
+    /// Back then leaves the app as usual.
+    fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
+        if ui::is_compact(window) && !self.navigation_open && !matches!(self.main, Main::Empty) {
+            self.navigation_open = true;
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let compact = ui::is_compact(window);
         let nothing_open = matches!(self.main, Main::Empty);
         if compact && (self.navigation_open || nothing_open) {

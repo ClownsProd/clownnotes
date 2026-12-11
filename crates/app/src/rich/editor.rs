@@ -2549,6 +2549,11 @@ impl Render for RichEditor {
                     this.move_to(head, false, window, cx);
                 } else {
                     window.blur(cx);
+                    // On Android this is the Back button: with nothing to
+                    // cancel it goes on to the workspace (back to the list).
+                    if cfg!(target_os = "android") {
+                        cx.propagate();
+                    }
                 }
             }))
             .when(!self.read_only, |this| {

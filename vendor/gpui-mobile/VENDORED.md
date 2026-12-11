@@ -10,11 +10,15 @@ ClownNotes changes, each marked "ClownNotes" in the code:
 - Built on gpui-pre 0.3.16 (upstream pins 0.3.12) and accesskit_android 0.9.
 - No packages are on by default; the app turns on the ones it uses.
 - Only the `rlib` crate type: the app crate builds the shared library.
-
-Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
-(Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see
-the `android` module at the end of its `wgpu_context.rs`.
 - Hardware keys (also `adb shell input`) go to key bindings first and type
   their character into the focused input when no binding takes them, as
   GPUI's X11 backend does (`window.rs`, `on_input` and the key bridge).
 - `PlatformAtlas::remove_where` / `texture_bytes` on the fallback atlas.
+- The soft keyboard is asked for explicitly once its input proxy is laid
+  out, and asked for again when a tap leaves a text input focused
+  (`GpuiInputActivity.java`, `jni.rs` `reveal_keyboard_android`,
+  `window.rs` `set_input_handler`).
+
+Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
+(Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see
+the `android` module at the end of its `wgpu_context.rs`.

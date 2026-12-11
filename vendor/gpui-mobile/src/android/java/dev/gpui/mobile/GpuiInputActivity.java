@@ -88,8 +88,25 @@ public class GpuiInputActivity extends NativeActivity {
             input.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             imm.restartInput(input);
-            imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            // ClownNotes: an explicit request (SHOW_IMPLICIT is a hint that
+            // phones may ignore), made again once the proxy is laid out and
+            // focused: right after addContentView it is not yet, and the
+            // keyboard came up late or not at all.
+            imm.showSoftInput(input, 0);
+            input.post(this::revealKeyboard);
         });
+    }
+
+    /** ClownNotes: brings the keyboard back for the focused input, e.g. after
+     *  the user hid it and taps the input again. No new IME session. */
+    public void gpuiRevealKeyboard() {
+        runOnUiThread(this::revealKeyboard);
+    }
+
+    private void revealKeyboard() {
+        if (input == null || !input.hasFocus()) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        imm.showSoftInput(input, 0);
     }
 
     public void gpuiHideKeyboard(long session) {
