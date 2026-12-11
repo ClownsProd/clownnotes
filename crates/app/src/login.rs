@@ -433,7 +433,7 @@ impl Render for LoginView {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .text_center()
-                                    .child("Notes stay on this computer."),
+                                    .child(format!("Notes stay on {}.", crate::ui::THIS_DEVICE)),
                             )
                             .child(self.render_google(cx)),
                     )
@@ -483,7 +483,7 @@ impl LoginView {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .text_center()
-                    .child("Notes stay on this computer and sync through your Google Drive."),
+                    .child(format!("Notes stay on {} and sync through your Google Drive.", crate::ui::THIS_DEVICE)),
             )
             .child(
                 h_flex().justify_center().child(

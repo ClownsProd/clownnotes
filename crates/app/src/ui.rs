@@ -14,6 +14,12 @@ use gpui_kit::*;
 /// the window, as on a phone.
 const COMPACT_BELOW: f32 = 720.;
 
+/// What the app runs on, as the notes' place is named: "this computer",
+/// or on a phone "this device".
+pub const THIS_DEVICE: &str = if cfg!(target_os = "android") { "this device" } else { "this computer" };
+/// The same, for "your other …".
+pub const DEVICES: &str = if cfg!(target_os = "android") { "devices" } else { "computers" };
+
 pub fn is_compact(window: &Window) -> bool {
     f32::from(window.viewport_size().width) < COMPACT_BELOW
 }

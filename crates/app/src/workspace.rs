@@ -1283,7 +1283,7 @@ impl Workspace {
             if self.connected { (theme.success, "Synced".into()) } else { (theme.warning, "Reconnecting…".into()) }
         } else {
             match self.sync.state {
-                SyncState::Off => (theme.success, "On this computer".into()),
+                SyncState::Off => (theme.success, format!("On {}", ui::THIS_DEVICE).into()),
                 SyncState::Syncing => (theme.success, "Syncing…".into()),
                 SyncState::Synced => (theme.success, "Synced".into()),
                 SyncState::Offline => (theme.warning, "Offline · saved here".into()),

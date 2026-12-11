@@ -197,5 +197,50 @@ if grep -E 'Fatal signal .*\(clwn\.clownnotes|>>> org\.clwn\.clownnotes' "$out/l
 else
   check native-crash none
 fi
+
+# Local notes, no server. The app's data is cleared, so it starts on the
+# sign-in screen; "Use without a server" opens local notes. A page written
+# there must survive Android killing the app in the background, and the app
+# being stopped right after typing. (Taps are at screen fractions: GPUI's
+# accessibility tree is empty on the emulator.)
+tap_at() { adb shell input tap $((w * $1 / 100)) $((h * $2 / 100)); }
+adb shell pm clear org.clwn.clownnotes >/dev/null
+adb shell am start -n org.clwn.clownnotes/.MainActivity
+sleep 15
+tap_at 50 44   # Use without a server
+sleep 8
+shot local-notes
+tap_at 85 7    # + (new page)
+sleep 4
+type_text "Phone note"
+adb shell input keyevent KEYCODE_ENTER
+type_text "Kept on the phone"
+sleep 2
+shot local-typed
+adb shell input keyevent KEYCODE_HOME
+sleep 3
+adb shell am kill org.clwn.clownnotes
+sleep 2
+adb shell pidof org.clwn.clownnotes >/dev/null && check local-killed-in-background NO || check local-killed-in-background yes
+adb shell am start -n org.clwn.clownnotes/.MainActivity
+sleep 12
+shot local-after-kill
+# Typing, then stopped at once (no pause first): the half-second writer has it.
+tap_at 90 21   # the end of the body's line
+sleep 2
+type_text " Still here"
+sleep 2
+adb shell am force-stop org.clwn.clownnotes
+adb shell am start -n org.clwn.clownnotes/.MainActivity
+sleep 12
+shot local-after-stop
+# The page's file holds the text (Loro keeps it readable in its snapshot).
+for text in "Kept on the phone" "Still here"; do
+  adb shell run-as org.clwn.clownnotes sh -c "grep -rlF '$text' files" 2>/dev/null | tr -d '\r' | grep -q . \
+    && check "local-saved '$text'" yes || check "local-saved '$text'" "not found in the files"
+done
+adb shell run-as org.clwn.clownnotes find files -type f 2>/dev/null | tr -d '\r' > "$out/local-files.txt"
+adb logcat -d > "$out/logcat-local.txt"
+
 grep -E 'clownnotes|gpui|panic|FATAL|wgpu' "$out/logcat.txt" | tail -60
 echo; cat "$out/checks.txt"

@@ -226,7 +226,7 @@ fn local_user() -> User {
     User {
         id: "local".into(),
         username: if name.is_empty() { "local".into() } else { name.clone() },
-        display_name: if name.is_empty() { "On this computer".into() } else { name },
+        display_name: if name.is_empty() { format!("On {}", crate::ui::THIS_DEVICE) } else { name },
         is_admin: false,
         disabled: false,
         github_login: None,

@@ -267,7 +267,11 @@ impl AdminView {
     fn deleting_means(&self, several: bool) -> String {
         let (they, them) = if several { ("They are", "them") } else { ("It is", "it") };
         if self.files_only {
-            format!("{they} removed from this computer and, with Google Drive, from your other computers; Drive keeps {them} in its trash for 30 days.")
+            format!(
+                "{they} removed from {} and, with Google Drive, from your other {}; Drive keeps {them} in its trash for 30 days.",
+                crate::ui::THIS_DEVICE,
+                crate::ui::DEVICES
+            )
         } else {
             format!("This cannot be undone; saved page versions that show {them} lose {them} too.")
         }
