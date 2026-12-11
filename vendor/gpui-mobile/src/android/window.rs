@@ -748,6 +748,14 @@ impl AndroidWindow {
                 state.resize_callback = Some(cb);
             }
         }
+
+        // ClownNotes: the reconfigured swapchain is as empty as a new one, and
+        // nothing else asks for a frame: without this a rotation left the old
+        // portrait frame showing in a corner of the landscape window until
+        // something else redrew (as `init_window` does for a new surface).
+        self.force_render_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        super::frame_source::resume();
     }
 
     // ── drawing ───────────────────────────────────────────────────────────────

@@ -80,6 +80,13 @@ keyboard_shown() {
   adb shell dumpsys input_method | grep -qE 'mInputShown=true|isInputViewShown=true'
 }
 check() { echo "$1: $2" | tee -a "$out/checks.txt"; }
+# The window was drawn again at its new size after turning: an app that
+# did not redraw leaves the right part of the last screenshot black.
+landscape_drawn() {
+  local black
+  black=$(python3 "$(dirname "$0")/png-black.py" "$out/$(printf %02d "$n")-landscape.png" 2>&1)
+  [[ $black =~ ^[0-9]+$ && $black -lt 50 ]] && check "$1" yes || check "$1" "NO ($black% black)"
+}
 
 # Open the page from the list (the test server has an organization with
 # a page "Welcome"), then tap into its text: the soft keyboard must show.
@@ -143,6 +150,7 @@ adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
 sleep 6
 shot landscape
+landscape_drawn landscape-drawn
 adb shell settings put system user_rotation 0
 sleep 4
 
@@ -179,6 +187,7 @@ adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
 sleep 6
 shot landscape
+landscape_drawn landscape-drawn-fresh
 adb shell settings put system user_rotation 0
 sleep 6
 shot portrait-again

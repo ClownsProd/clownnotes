@@ -25,6 +25,9 @@ ClownNotes changes, each marked "ClownNotes" in the code:
   Escape (`text_input.rs`, `drain`): the next Back does.
 - `open_url` opens addresses with the system (`url_launcher`), and hands
   `file://` addresses to the activity's `gpuiOpenFile` (`platform.rs`).
+- A resize (turning the phone) repaints the whole window and asks for the
+  frame itself, as a new surface does; before, the old frame stayed in a
+  corner of the turned window (`window.rs` `handle_resize`).
 
 Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
 (Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see
