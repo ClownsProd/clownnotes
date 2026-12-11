@@ -95,6 +95,13 @@ desktop and browser run the same code.
 - **Google Drive sync.** Or without a server but on several computers: the
   desktop app keeps the notes on each computer and syncs them through the
   person's own Google Drive (see [Google Drive](#google-drive)).
+- **Accounts.** The app keeps several servers signed in at once, besides the
+  local notes and Google Drive: the menu at the top of the sidebar lists
+  them under **Accounts**. Each one opens again on the organization and page
+  it was left on. **Add account…** signs in to another server, and the
+  sign-in screen offers the accounts already on the device. **Sign out**
+  removes only the account that is open. A browser client served by its own
+  server stays with that server.
 - **Addresses.** In the browser the address follows what is open
   (`#/page/<id>`, `#/page/<id>/board`, `#/share/<token>`), so reloading stays
   on the same page, Back and Forward work, and a copied address opens that

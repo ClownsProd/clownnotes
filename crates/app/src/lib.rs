@@ -1,5 +1,6 @@
 //! ClownNotes client: one GPUI application for desktop and the browser.
 
+mod accounts;
 mod admin;
 mod app;
 mod board;

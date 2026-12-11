@@ -60,11 +60,20 @@ impl Global for Media {}
 /// Sets who fetches files: a signed-in session, or a public link.
 pub fn set_source(api: Api, share: Option<String>, cx: &mut App) {
     let media = cx.default_global::<Media>();
-    if media.share != share || media.api.as_ref().map(Api::token) != Some(api.token()) {
+    let source = |api: &Api| (api.base().to_owned(), api.token().map(str::to_owned), api.is_local());
+    if media.share != share || media.api.as_ref().map(source) != Some(source(&api)) {
         media.images.clear();
     }
     media.api = Some(api);
     media.share = share;
+}
+
+/// Forgets the account being left, so that its local notes can close.
+pub fn clear_source(cx: &mut App) {
+    let media = cx.default_global::<Media>();
+    media.images.clear();
+    media.api = None;
+    media.share = None;
 }
 
 /// The server path that fetches `url` for whoever is reading.

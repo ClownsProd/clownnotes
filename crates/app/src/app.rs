@@ -6,10 +6,11 @@ use futures::StreamExt as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 
-use crate::login::{LoginView, OpenDrive, OpenLocal, SignedIn};
+use crate::accounts::{self, Account, Kind};
+use crate::login::{Cancelled, LoginView, OpenAccount, OpenDrive, OpenLocal, SignedIn};
 use crate::net::{self, Api, Launch, NetError, Route};
 use crate::shared::SharedView;
-use crate::workspace::{SignedOut, Workspace};
+use crate::workspace::{SETTING_ORG, SignedOut, SwitchAccount, Workspace};
 
 pub const SETTING_SERVER: &str = "server";
 pub const SETTING_TOKEN: &str = "token";
@@ -35,6 +36,10 @@ pub struct ClownApp {
     server_is_fixed: bool,
     /// Where to go once signed in: what the address asked for.
     route: Route,
+    /// The account open now, once its workspace shows.
+    account: Option<Account>,
+    /// While adding an account: the one left for it, to return to on Cancel.
+    adding_from: Option<Account>,
     _subscription: Option<Subscription>,
     /// Saves local notes once more when the app quits.
     _on_quit: Option<Subscription>,
@@ -74,6 +79,8 @@ impl ClownApp {
             server: String::new(),
             server_is_fixed: false,
             route: Route::Home,
+            account: None,
+            adding_from: None,
             _subscription: None,
             _on_quit: None,
         }
@@ -103,6 +110,13 @@ impl ClownApp {
             return;
         }
         self.route = launch.route;
+        self.open_saved(window, cx);
+    }
+
+    /// Opens the account the settings describe: local notes, Drive notes,
+    /// or the server with the remembered session (the sign-in screen when
+    /// there is none).
+    fn open_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match net::load_setting(SETTING_MODE).as_deref() {
             Some("local") => return self.open_local(window, cx),
             Some("drive") => return self.open_drive(window, cx),
@@ -111,7 +125,7 @@ impl ClownApp {
         match net::load_setting(SETTING_TOKEN).filter(|_| !self.server.is_empty()) {
             Some(token) => {
                 // Resume the remembered session if the server still accepts it.
-                let api = api(Some(token));
+                let api = Api::new(&self.server, Some(token.clone()), cx.background_executor().clone());
                 cx.spawn_in(window, async move |this, cx| {
                     let me = api.get::<MeResponse>("/api/me").await;
                     let _ = this.update_in(cx, |this, window, cx| match me {
@@ -119,6 +133,7 @@ impl ClownApp {
                         Err(error) => {
                             if error == NetError::Unauthorized {
                                 net::save_setting(SETTING_TOKEN, None);
+                                accounts::drop_token(&token);
                             }
                             let notice = (error != NetError::Unauthorized).then(|| error.to_string());
                             this.show_login(notice, window, cx);
@@ -265,9 +280,65 @@ impl ClownApp {
     /// Keeps a new session and opens the workspace.
     fn signed_in(&mut self, api: Api, me: MeResponse, window: &mut Window, cx: &mut Context<Self>) {
         self.server = api.base().to_owned();
+        net::save_setting(SETTING_MODE, None);
         net::save_setting(SETTING_SERVER, Some(api.base()));
         net::save_setting(SETTING_TOKEN, api.token());
+        // Signing in again to an account known here returns to what it had open.
+        let known = accounts::find_server(api.base(), &me.user.id);
+        net::save_setting(SETTING_ORG, known.as_ref().and_then(|account| account.org.as_deref()));
+        if self.route == Route::Home
+            && let Some(route) = known.and_then(|account| account.route)
+        {
+            self.route = Route::parse(&route);
+        }
         self.show_workspace(api, me, window, cx);
+    }
+
+    /// Leaves the open account: remembers what it had open, and closes it
+    /// (local notes are saved as they go).
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if let (Some(account), Screen::Main(workspace)) = (self.account.take(), &self.screen) {
+            let workspace = workspace.read(cx);
+            accounts::remember_open(&account, workspace.org_id(), Some(workspace.route(cx).fragment()));
+        }
+        self.screen = Screen::Starting("Opening…".into());
+        self._subscription = None;
+        self._on_quit = None;
+        crate::media::clear_source(cx);
+        cx.notify();
+    }
+
+    /// Opens another account where it was left.
+    fn switch_to(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave(cx);
+        self.adding_from = None;
+        // What it had open is in its stored entry (the copy given may be older).
+        let account = accounts::load().into_iter().find(|stored| stored.same(&account)).unwrap_or(account);
+        let mode = match account.kind {
+            Kind::Server => None,
+            Kind::Local => Some("local"),
+            Kind::Drive => Some("drive"),
+        };
+        net::save_setting(SETTING_MODE, mode);
+        if account.kind == Kind::Server {
+            self.server = account.server.clone();
+            net::save_setting(SETTING_SERVER, Some(&account.server));
+            net::save_setting(SETTING_TOKEN, account.token.as_deref());
+        }
+        net::save_setting(SETTING_ORG, account.org.as_deref());
+        self.route = account.route.as_deref().map(Route::parse).unwrap_or_default();
+        net::set_route(&self.route, false);
+        self.open_saved(window, cx);
+    }
+
+    /// Shows the sign-in screen for another account, with Cancel back to
+    /// this one. Until a sign-in succeeds the settings still name this one,
+    /// so quitting meanwhile reopens it.
+    fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.adding_from = self.account.clone();
+        self.leave(cx);
+        self.route = Route::Home;
+        self.show_login(None, window, cx);
     }
 
     /// Follows a route that came from the browser, not from a click in the app.
@@ -288,21 +359,41 @@ impl ClownApp {
     }
 
     fn show_login(&mut self, notice: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let (server, fixed) = (self.server.clone(), self.server_is_fixed);
-        let login = cx.new(|cx| LoginView::new(notice, server, fixed, window, cx));
+        let adding = self.adding_from.is_some();
+        // A new account starts from an empty address, not the one left.
+        let server = if adding && !self.server_is_fixed { String::new() } else { self.server.clone() };
+        let fixed = self.server_is_fixed;
+        // Accounts kept here open with one click (local notes have their own button).
+        let saved = if fixed { Vec::new() } else { accounts::offered_here() };
+        let saved = saved.into_iter().filter(|account| account.kind != Kind::Local).collect();
+        let login = cx.new(|cx| LoginView::new(notice, server, fixed, saved, adding, window, cx));
         self._subscription = Some(cx.subscribe_in(&login, window, |this, _, event: &SignedIn, window, cx| {
             this.signed_in(event.api.clone(), event.me.clone(), window, cx);
         }));
         cx.subscribe_in(&login, window, |this, _, _: &OpenLocal, window, cx| {
-            // A page remembered from a server is not in local notes.
-            this.route = Route::Home;
-            this.open_local(window, cx);
+            let local = accounts::load().into_iter().find(|account| account.kind == Kind::Local);
+            this.switch_to(local.unwrap_or_else(Account::local), window, cx);
         })
         .detach();
         cx.subscribe_in(&login, window, |this, _, _: &OpenDrive, window, cx| {
-            this.route = Route::Home;
-            net::save_setting(crate::workspace::SETTING_ORG, None);
-            this.open_drive(window, cx);
+            // The Google account signed in to: where it was left if it is
+            // the one this device knew.
+            #[cfg(not(target_family = "wasm"))]
+            let email = crate::sync::saved_account().map(|account| account.email).unwrap_or_default();
+            #[cfg(target_family = "wasm")]
+            let email = String::new();
+            let known = accounts::load().into_iter().find(|account| account.kind == Kind::Drive && account.name == email);
+            this.switch_to(known.unwrap_or_else(|| Account::drive(&email)), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&login, window, |this, _, event: &OpenAccount, window, cx| {
+            this.switch_to(event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&login, window, |this, _, _: &Cancelled, window, cx| {
+            if let Some(account) = this.adding_from.take() {
+                this.switch_to(account, window, cx);
+            }
         })
         .detach();
         self.screen = Screen::Login(login);
@@ -310,22 +401,50 @@ impl ClownApp {
     }
 
     fn show_workspace(&mut self, api: Api, me: MeResponse, window: &mut Window, cx: &mut Context<Self>) {
+        let account = if !api.is_local() {
+            Account::server(api.base(), &me.user.id, &me.user.username, api.token().map(str::to_owned))
+        } else if net::load_setting(SETTING_MODE).as_deref() == Some("drive") {
+            Account::drive(&me.user.username)
+        } else {
+            Account::local()
+        };
+        accounts::remember(&account);
+        self.adding_from = None;
+        // A client served by its server stays with it: nothing to switch to.
+        let switcher = (!self.server_is_fixed).then(|| account.clone());
+        self.account = Some(account);
         let route = std::mem::take(&mut self.route);
-        let workspace = cx.new(|cx| Workspace::new(api, me, route, window, cx));
+        let workspace = cx.new(|cx| Workspace::new(api, me, route, switcher, window, cx));
         self._subscription = Some(cx.subscribe_in(&workspace, window, |this, _, event: &SignedOut, window, cx| {
+            let account = this.account.clone();
+            this.leave(cx);
             net::save_setting(SETTING_TOKEN, None);
-            #[cfg(not(target_family = "wasm"))]
-            if net::load_setting(SETTING_MODE).as_deref() == Some("drive") {
-                crate::sync::forget_sign_in();
+            match account {
+                // The server rejected the session: signing in again returns to what was open.
+                Some(account) if account.kind == Kind::Server && event.notice.is_some() => {
+                    if let Some(token) = &account.token {
+                        accounts::drop_token(token);
+                    }
+                }
+                Some(account) if account.kind == Kind::Server => accounts::forget(&account),
+                Some(account) if account.kind == Kind::Drive => {
+                    #[cfg(not(target_family = "wasm"))]
+                    crate::sync::forget_sign_in();
+                    accounts::forget(&account);
+                }
+                _ => {}
             }
             net::save_setting(SETTING_MODE, None);
-            if this._on_quit.take().is_some() {
-                // Leaving local notes: what was open there means nothing to a server.
-                net::save_setting(crate::workspace::SETTING_ORG, None);
-                net::set_route(&Route::Home, false);
-            }
+            net::save_setting(SETTING_ORG, None);
+            this.route = Route::Home;
+            net::set_route(&Route::Home, false);
             this.show_login(event.notice.clone(), window, cx);
         }));
+        cx.subscribe_in(&workspace, window, |this, _, event: &SwitchAccount, window, cx| match &event.to {
+            Some(account) => this.switch_to(account.clone(), window, cx),
+            None => this.add_account(window, cx),
+        })
+        .detach();
         self.screen = Screen::Main(workspace);
         cx.notify();
     }

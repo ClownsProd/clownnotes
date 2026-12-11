@@ -11,6 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::accounts::Account;
 use crate::net::{self, Api};
 
 /// Emitted once the server has accepted the credentials.
@@ -41,6 +42,10 @@ pub struct LoginView {
     google_client: Entity<InputState>,
     google_secret: Entity<InputState>,
     show_google_client: bool,
+    /// Accounts kept on this device, to open without signing in.
+    saved: Vec<Account>,
+    /// Adding an account from the menu: Cancel returns to the one left.
+    cancellable: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,15 +56,25 @@ pub struct OpenLocal;
 /// synced through Google Drive (desktop app only).
 pub struct OpenDrive;
 
+/// Asks to open an account kept on this device.
+pub struct OpenAccount(pub Account);
+
+/// Gives up adding an account.
+pub struct Cancelled;
+
 impl EventEmitter<SignedIn> for LoginView {}
 impl EventEmitter<OpenLocal> for LoginView {}
 impl EventEmitter<OpenDrive> for LoginView {}
+impl EventEmitter<OpenAccount> for LoginView {}
+impl EventEmitter<Cancelled> for LoginView {}
 
 impl LoginView {
     pub fn new(
         notice: Option<String>,
         server: String,
         server_is_fixed: bool,
+        saved: Vec<Account>,
+        cancellable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -113,6 +128,8 @@ impl LoginView {
             google_client,
             google_secret,
             show_google_client: false,
+            saved,
+            cancellable,
             _subscriptions,
         };
         view.check_github(Duration::ZERO, window, cx);
@@ -334,7 +351,12 @@ impl Render for LoginView {
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background)
                 .child(div().text_xl().font_semibold().child("ClownNotes"))
-                .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Sign in to your workspace"))
+                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(if self.cancellable {
+                    "Add an account"
+                } else {
+                    "Sign in to your workspace"
+                }))
+                .when(!self.saved.is_empty(), |this| this.child(self.render_saved(cx)))
                 .when(self.fixed_server.is_none(), |this| this.child(Input::new(&self.server)))
                 .child(Input::new(&self.username))
                 .child(Input::new(&self.password))
@@ -348,6 +370,18 @@ impl Render for LoginView {
                         .disabled(self.busy || self.waiting.is_some())
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 )
+                .when(self.cancellable, |this| {
+                    this.child(
+                        Button::new("add-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_waiting(cx);
+                                cx.emit(Cancelled);
+                            })),
+                    )
+                })
                 .when(self.waiting.is_some(), |this| {
                     this.child(
                         h_flex()
@@ -409,6 +443,25 @@ impl Render for LoginView {
 }
 
 impl LoginView {
+    /// The accounts kept here, each a button that opens it.
+    fn render_saved(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.busy || self.waiting.is_some();
+        v_flex()
+            .gap_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Open an account on this device"))
+            .children(self.saved.iter().enumerate().map(|(i, account)| {
+                let account = account.clone();
+                Button::new(("saved-account", i))
+                    .outline()
+                    .label(account.label())
+                    .disabled(busy)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenAccount(account.clone()))))
+            }))
+    }
+
     /// Drive mode: the button, and the Google client to use, when asked for.
     fn render_google(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy || self.waiting.is_some();

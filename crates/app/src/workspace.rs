@@ -18,6 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::accounts::{self, Account};
 use crate::admin::AdminView;
 use crate::graph::{GraphEvent, GraphView};
 use crate::net::{self, Api, NetError, Route, Socket, SocketEvent, SyncState, SyncStatus};
@@ -40,6 +41,11 @@ pub fn bind_keys(cx: &mut App) {
 /// Emitted when the session ends, by choice or because the server rejected it.
 pub struct SignedOut {
     pub notice: Option<String>,
+}
+
+/// Asks to open another account, or (with `None`) to add one.
+pub struct SwitchAccount {
+    pub to: Option<Account>,
 }
 
 enum Main {
@@ -73,6 +79,8 @@ impl Render for DraggedPage {
 pub struct Workspace {
     api: Api,
     me: User,
+    /// The account this is, when the menu offers switching to others.
+    account: Option<Account>,
     orgs: Vec<Org>,
     org: Option<Org>,
     pages: Vec<PageMeta>,
@@ -110,9 +118,17 @@ pub struct Workspace {
 }
 
 impl EventEmitter<SignedOut> for Workspace {}
+impl EventEmitter<SwitchAccount> for Workspace {}
 
 impl Workspace {
-    pub fn new(api: Api, me: MeResponse, route: Route, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        api: Api,
+        me: MeResponse,
+        route: Route,
+        account: Option<Account>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let remembered = net::load_setting(SETTING_ORG);
         let org = me
             .orgs
@@ -146,6 +162,7 @@ impl Workspace {
         let mut this = Self {
             api,
             me: me.user,
+            account,
             orgs: me.orgs,
             org,
             pages: Vec::new(),
@@ -193,8 +210,13 @@ impl Workspace {
 
     // ---- The address ----
 
+    /// The organization open, to return to.
+    pub(crate) fn org_id(&self) -> Option<String> {
+        self.org.as_ref().map(|org| org.id.clone())
+    }
+
     /// The route of what is on screen.
-    fn route(&self, cx: &App) -> Route {
+    pub(crate) fn route(&self, cx: &App) -> Route {
         match &self.main {
             Main::Empty => Route::Home,
             Main::Admin(_) => Route::Admin,
@@ -948,6 +970,7 @@ impl Workspace {
         // Local notes have no server: no accounts, sharing, import or export.
         let local = self.api.is_local();
         let drive = local && self.sync.state != SyncState::Off;
+        let account = self.account.clone();
 
         let org_switcher = Button::new("org-switcher")
             .ghost()
@@ -956,6 +979,28 @@ impl Workspace {
             .dropdown_menu({
                 let view = view.clone();
                 move |mut menu, window, _| {
+                    // The accounts on this device, read when the menu opens.
+                    if let Some(current) = &account {
+                        menu = menu.label("Accounts");
+                        for other in accounts::offered_here() {
+                            let open = other.same(current);
+                            let label = other.label();
+                            menu = menu.item(PopupMenuItem::new(label).checked(open).on_click(window.listener_for(
+                                &view,
+                                move |_, _, _, cx| {
+                                    if !open {
+                                        cx.emit(SwitchAccount { to: Some(other.clone()) });
+                                    }
+                                },
+                            )));
+                        }
+                        menu = menu
+                            .item(PopupMenuItem::new("Add account…").on_click(window.listener_for(
+                                &view,
+                                |_, _, _, cx| cx.emit(SwitchAccount { to: None }),
+                            )))
+                            .separator();
+                    }
                     for org in &orgs {
                         let org = org.clone();
                         menu = menu.item(PopupMenuItem::new(org.name.clone()).on_click(window.listener_for(
