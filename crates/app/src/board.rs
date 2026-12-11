@@ -15,6 +15,8 @@ use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::assets::IconName as Lucide;
+#[cfg(not(target_family = "wasm"))]
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
@@ -1261,18 +1263,46 @@ impl PageView {
             return;
         }
         let at = self.paste_point();
-        if let Some(text) = item.text() {
-            let copied = COPIED.with(|slot| slot.borrow().clone()).filter(|copied| copied.text.trim() == text.trim());
-            match copied {
-                Some(copied) => self.paste_copied(copied, Placement::At(at), cx),
-                None if !text.trim().is_empty() => self.paste_note(text.trim().to_owned(), at, cx),
-                None => {}
+        match crate::media::pasted(&item) {
+            crate::media::Pasted::Text(text) => {
+                let copied =
+                    COPIED.with(|slot| slot.borrow().clone()).filter(|copied| copied.text.trim() == text.trim());
+                match copied {
+                    Some(copied) => self.paste_copied(copied, Placement::At(at), cx),
+                    None if !text.trim().is_empty() => self.paste_note(text.trim().to_owned(), at, cx),
+                    None => {}
+                }
             }
-        } else if let Some(image) = item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(image) => Some(image.clone()),
-            _ => None,
-        }) {
-            self.upload_image_onto_board(std::sync::Arc::new(image), at, window, cx);
+            crate::media::Pasted::Image(image) => self.upload_image_onto_board(image, at, window, cx),
+            crate::media::Pasted::Files(paths) => self.board_files(paths, at, window, cx),
+            crate::media::Pasted::Nothing => {}
+        }
+    }
+
+    /// Files pasted or dropped on the board: each picture becomes a note
+    /// showing it, a little below the one before.
+    #[cfg_attr(target_family = "wasm", allow(unused_variables))]
+    fn board_files(&mut self, paths: Vec<std::path::PathBuf>, at: (f64, f64), window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut skipped = Vec::new();
+            let mut placed = 0.;
+            for path in paths {
+                match crate::media::image_file(&path) {
+                    Some(image) => {
+                        self.upload_image_onto_board(std::sync::Arc::new(image), (at.0 + placed, at.1 + placed), window, cx);
+                        placed += 40.;
+                    }
+                    None => skipped.push(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                }
+            }
+            if !skipped.is_empty() {
+                let message = format!(
+                    "Only pictures go on a whiteboard; {} can be attached in a page.",
+                    skipped.join(", ")
+                );
+                window.push_notification((NotificationType::Warning, message), cx);
+            }
         }
     }
 
@@ -2435,6 +2465,15 @@ impl PageView {
             })
             .when(!self.board.panning() && !matches!(self.board.tool, Tool::Select) && !read_only, |this| {
                 this.cursor_crosshair()
+            })
+            // Files dropped from the file manager: pictures land where dropped.
+            .when(!read_only, |this| {
+                this.drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target)).on_drop(cx.listener(
+                    |this, paths: &ExternalPaths, window, cx| {
+                        let at = this.paste_point();
+                        this.board_files(paths.paths().to_vec(), at, window, cx);
+                    },
+                ))
             })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.board_key(event, window, cx)))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {

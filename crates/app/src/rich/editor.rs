@@ -1247,6 +1247,17 @@ impl RichEditor {
         }
     }
 
+    /// A paste: a picture or files go up to the page's files (the page
+    /// puts them in), text goes in here.
+    fn paste_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) {
+        match media::pasted(item) {
+            media::Pasted::Image(image) => cx.emit(RichEvent::PasteImage(image)),
+            media::Pasted::Files(paths) => cx.emit(RichEvent::DropFiles(paths)),
+            media::Pasted::Text(text) => self.paste_text(&text, cx),
+            media::Pasted::Nothing => {}
+        }
+    }
+
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.read_only || text.is_empty() {
             return;
@@ -2211,14 +2222,7 @@ impl EntityInputHandler for RichEditor {
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.paste_text(&text, cx);
-        } else if let Some(image) = item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(image) => Some(image.clone()),
-            _ => None,
-        }) {
-            cx.emit(RichEvent::PasteImage(Arc::new(image)));
-        }
+        self.paste_item(&item, cx);
     }
 
     fn replace_text_in_range(
@@ -2565,8 +2569,8 @@ impl Render for RichEditor {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &PasteText, _, cx| {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        this.paste_text(&text, cx);
+                    if let Some(item) = cx.read_from_clipboard() {
+                        this.paste_item(&item, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &DeleteBack, _, cx| this.delete_back(false, cx)))

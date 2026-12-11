@@ -198,10 +198,89 @@ pub fn format_size(bytes: i64) -> String {
     if size >= 100. { format!("{size:.0} {}", UNITS[unit]) } else { format!("{size:.1} {}", UNITS[unit]) }
 }
 
+/// What a paste brings: a picture, files to attach, or text.
+#[derive(Debug, PartialEq)]
+pub enum Pasted {
+    Image(Arc<Image>),
+    /// Files on this computer: a file copied in a file manager, or an
+    /// image viewer's copy (which offers the picture's path as text).
+    Files(Vec<std::path::PathBuf>),
+    Text(String),
+    Nothing,
+}
+
+/// Sorts out what is on the clipboard. Linux clipboards hand over text
+/// when there is any, so a path or `file://` address to an existing file
+/// stands for the file itself.
+pub fn pasted(item: &ClipboardItem) -> Pasted {
+    let mut paths = Vec::new();
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(image) => return Pasted::Image(Arc::new(image.clone())),
+            ClipboardEntry::ExternalPaths(external) => paths.extend(external.paths().iter().cloned()),
+            _ => {}
+        }
+    }
+    if !paths.is_empty() && cfg!(not(target_family = "wasm")) {
+        return Pasted::Files(paths);
+    }
+    match item.text() {
+        Some(text) => match local_files(&text) {
+            Some(files) => Pasted::Files(files),
+            None => Pasted::Text(text),
+        },
+        None => Pasted::Nothing,
+    }
+}
+
+/// The files `text` names, when it is nothing but paths or `file://`
+/// addresses of files that exist (one per line).
+fn local_files(text: &str) -> Option<Vec<std::path::PathBuf>> {
+    if cfg!(target_family = "wasm") {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    lines
+        .iter()
+        .map(|line| {
+            let path = match line.strip_prefix("file://") {
+                // file://host/path: only this computer's files.
+                Some(rest) => {
+                    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+                    rest.starts_with('/').then(|| crate::page::percent_decode(rest))?
+                }
+                None if line.starts_with('/') => (*line).to_owned(),
+                None => return None,
+            };
+            let path = std::path::PathBuf::from(path);
+            path.is_file().then_some(path)
+        })
+        .collect()
+}
+
+/// A picture file as an image to place on a whiteboard, by its extension.
+#[cfg(not(target_family = "wasm"))]
+pub fn image_file(path: &std::path::Path) -> Option<Image> {
+    let format = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::Webp,
+        "gif" => ImageFormat::Gif,
+        "svg" => ImageFormat::Svg,
+        "bmp" => ImageFormat::Bmp,
+        _ => return None,
+    };
+    Some(Image::from_bytes(format, std::fs::read(path).ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would come with it.
-    use super::{MediaKind, fetch_path, file_name, format_size, kind_of};
+    use super::{MediaKind, Pasted, fetch_path, file_name, format_size, kind_of, pasted};
+    use gpui_kit::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
     #[test]
     fn files_are_told_apart_by_name() {
@@ -213,5 +292,29 @@ mod tests {
         assert_eq!(fetch_path("http://h:1/api/blobs/abc/a.png", None), "/api/blobs/abc/a.png");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn a_paste_of_a_files_path_brings_the_file() {
+        let dir = std::env::temp_dir().join(format!("clown-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my picture.png");
+        std::fs::write(&file, b"png").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let uri = format!("file://{}", path.replace(' ', "%20"));
+
+        // An image viewer's copy: its path, or a file:// address.
+        assert_eq!(pasted(&ClipboardItem::new_string(path.clone())), Pasted::Files(vec![file.clone()]));
+        assert_eq!(pasted(&ClipboardItem::new_string(format!("{uri}\r\n"))), Pasted::Files(vec![file.clone()]));
+        // Text that only looks like one stays text.
+        let gone = dir.join("gone.png").to_string_lossy().into_owned();
+        assert_eq!(pasted(&ClipboardItem::new_string(gone.clone())), Pasted::Text(gone));
+        assert_eq!(pasted(&ClipboardItem::new_string(format!("see {path}"))), Pasted::Text(format!("see {path}")));
+        assert_eq!(pasted(&ClipboardItem::new_string("file://server/x.png".into())), Pasted::Text("file://server/x.png".into()));
+        // A picture alone (Discord's "Copy image").
+        let image = Image::from_bytes(ImageFormat::Png, b"png".to_vec());
+        let item = ClipboardItem { entries: vec![ClipboardEntry::Image(image.clone())] };
+        assert_eq!(pasted(&item), Pasted::Image(std::sync::Arc::new(image)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
