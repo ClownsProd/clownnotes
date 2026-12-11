@@ -35,10 +35,11 @@ use std::borrow::Cow;
 use gpui_kit::*;
 
 fn launch(cx: &mut App) {
-    gpui_kit::init(cx);
-    rich::bind_keys(cx);
     // The browser has no system fonts, so the same faces are bundled for
-    // every platform and the app looks identical everywhere.
+    // every platform and the app looks identical everywhere. They are added
+    // before the kit starts, which already lays out text: on Android none of
+    // GPUI's fallback families is installed, and IBM Plex Sans (its
+    // ".ZedSans") is the one that keeps a missing family from panicking.
     cx.text_system()
         .add_fonts(vec![
             // One file per weight: the text system picks the nearest face and
@@ -52,6 +53,8 @@ fn launch(cx: &mut App) {
             Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Regular.ttf").as_slice()),
         ])
         .expect("bundled fonts load");
+    gpui_kit::init(cx);
+    rich::bind_keys(cx);
     // In a browser, Ctrl+V has to stay with the browser: it then hands the
     // clipboard over in its own paste event, which needs no permission.
     // Handling the key ourselves means asking for the clipboard, and the
@@ -124,6 +127,13 @@ fn android_main(app: android_activity::AndroidApp) {
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("clownnotes"),
     );
     jni::install_panic_hook();
+    // A panic ends the process: GPUI cannot start again in it, and a process
+    // without its UI thread would leave the next start of the app stuck.
+    let log_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log_panic(info);
+        std::process::abort();
+    }));
     if let Some(files) = app.internal_data_path() {
         folders::set_android_files_dir(files);
     }
