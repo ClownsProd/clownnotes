@@ -10,3 +10,7 @@ ClownNotes changes, each marked "ClownNotes" in the code:
 - Built on gpui-pre 0.3.16 (upstream pins 0.3.12) and accesskit_android 0.9.
 - No packages are on by default; the app turns on the ones it uses.
 - Only the `rlib` crate type: the app crate builds the shared library.
+
+Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
+(Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see
+the `android` module at the end of its `wgpu_context.rs`.

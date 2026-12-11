@@ -490,6 +490,9 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        #[cfg(target_os = "android")]
+        return android::instance(display);
+        #[cfg(not(target_os = "android"))]
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
@@ -702,7 +705,8 @@ impl WgpuContext {
         let required_usages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let bgra_features = adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm);
         let rgba_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
-        #[cfg(target_family = "wasm")]
+        // ClownNotes: Android's GLES, like WebGL, wants an RGBA atlas.
+        #[cfg(any(target_family = "wasm", target_os = "android"))]
         if adapter.get_info().backend == wgpu::Backend::Gl
             && rgba_features.allowed_usages.contains(required_usages)
         {
@@ -852,5 +856,69 @@ mod tests {
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
         );
+    }
+}
+
+/// ClownNotes: Android support, after holool/gpui-fast (Apache-2.0),
+/// `crates/gpui_wgpu/src/fast/mobile.rs`, commits 4d0b358 and 892ef44.
+#[cfg(target_os = "android")]
+mod android {
+    /// An Android native window can be connected to one graphics API at a
+    /// time: probing Vulkan and then creating an EGL surface for the same
+    /// window fails with EGL_BAD_ALLOC. So the instance gets one backend,
+    /// chosen before any surface exists: Vulkan when the device has a
+    /// usable Vulkan driver, otherwise OpenGL ES.
+    pub(super) fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        let vulkan = create(wgpu::Backends::VULKAN, Some(Box::new(AndroidDisplay)));
+        let adapters = gpui::block_on(vulkan.enumerate_adapters(wgpu::Backends::VULKAN));
+        let usable = adapters.iter().any(|adapter| {
+            let info = adapter.get_info();
+            if emulator_vulkan(&[&info.name, &info.driver, &info.driver_info]) {
+                // The emulator's Vulkan creates a device and then loses it
+                // (or takes the emulator down); its OpenGL ES works.
+                log::warn!("Using OpenGL ES instead of the emulator's Vulkan driver: {}", info.name);
+                false
+            } else {
+                true
+            }
+        });
+        if usable {
+            return vulkan;
+        }
+        drop(vulkan);
+        log::info!("No usable Vulkan driver; drawing with OpenGL ES");
+        create(wgpu::Backends::GL, display)
+    }
+
+    fn create(backends: wgpu::Backends, display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            // The emulator's Vulkan driver can crash naming debug objects.
+            flags: wgpu::InstanceFlags::default().difference(wgpu::InstanceFlags::DEBUG),
+            backend_options: wgpu::BackendOptions::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display,
+        })
+    }
+
+    fn emulator_vulkan(identity: &[&str]) -> bool {
+        identity.iter().any(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("goldfish") || value.contains("ranchu") || value.contains("swiftshader")
+        })
+    }
+
+    #[derive(Debug)]
+    struct AndroidDisplay;
+
+    impl raw_window_handle::HasDisplayHandle for AndroidDisplay {
+        fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+            // Android's display handle is a marker; it borrows nothing.
+            Ok(unsafe {
+                raw_window_handle::DisplayHandle::borrow_raw(raw_window_handle::RawDisplayHandle::Android(
+                    raw_window_handle::AndroidDisplayHandle::new(),
+                ))
+            })
+        }
     }
 }
