@@ -42,3 +42,10 @@ ureq = "3.6.0"
 # The secret a desktop sign-in with GitHub is polled with.
 getrandom = "0.4.4"
 sha2 = "0.11.3"
+
+# Android: GPUI's platform layer from gpui-mobile (vendored, see
+# vendor/gpui-mobile/VENDORED.md) and the NativeActivity glue it runs on.
+[target.'cfg(target_os = "android")'.dependencies]
+gpui-mobile = { path = "../../vendor/gpui-mobile", features = ["clipboard", "url_launcher"] }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"

@@ -105,9 +105,29 @@ impl AssetSource for AppAssets {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
 pub fn run_native() {
     gpui_kit::application().with_assets(AppAssets).run(launch);
+}
+
+/// Android: `android-activity` calls this on its own thread once the
+/// library is loaded. GPUI's platform comes from gpui-mobile; `run` blocks
+/// for the life of the activity and calls `launch` once the native window
+/// exists.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    use gpui_mobile::android::jni;
+    android_logger::init_once(
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("clownnotes"),
+    );
+    jni::install_panic_hook();
+    let _platform = jni::init_platform(&app);
+    let Some(shared) = jni::shared_platform() else {
+        log::error!("android_main: no platform");
+        return;
+    };
+    Application::with_platform(shared.into_rc()).with_assets(AppAssets).run(launch);
 }
 
 #[cfg(target_family = "wasm")]

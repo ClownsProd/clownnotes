@@ -19,6 +19,9 @@ log = "0.4"
 # the change is marked "ClownNotes".
 [patch.crates-io]
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+# GPUI's platform chooser, with an Android arm so it builds for Android: see
+# vendor/gpui-pre-platform, where the change is marked "ClownNotes".
+gpui-pre-platform = { path = "vendor/gpui-pre-platform" }
 
 # Debug info is off everywhere: GPUI's dependency tree is large and this keeps
 # the target directory and link times manageable.

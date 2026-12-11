@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder icon until the app has one: a blue disc with a page. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="@color/brand" android:pathData="M54,6a48,48 0,1 1,0 96a48,48 0,1 1,0 -96z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M38,30h24l10,10v38h-34z" />
+    <path android:fillColor="@color/brand" android:pathData="M44,52h22v4h-22zM44,62h22v4h-22zM44,72h14v4h-14z" />
+</vector>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The app's dark surface, so nothing flashes before the first frame. -->
+    <color name="surface">#FF141414</color>
+    <color name="brand">#FF1E96EB</color>
+</resources>
