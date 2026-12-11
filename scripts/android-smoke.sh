@@ -210,7 +210,7 @@ sleep 15
 tap_at 50 44   # Use without a server
 sleep 8
 shot local-notes
-tap_at 85 7    # + (new page)
+tap_at 93 7    # + (new page; local notes have no close button beside it)
 sleep 4
 type_text "Phone note"
 adb shell input keyevent KEYCODE_ENTER
