@@ -8,6 +8,9 @@ apk=$1 server=$2 user=$3 password=$4
 out=${OUT:-android-smoke}
 mkdir -p "$out"
 n=0
+# Every adb call has a time limit: a hung app must not hang the run.
+ADB=$(command -v adb)
+adb() { timeout "${ADB_TIMEOUT:-60}" "$ADB" "$@"; }
 shot() {
   n=$((n + 1))
   adb exec-out screencap -p > "$out/$(printf %02d "$n")-$1.png"
@@ -17,12 +20,13 @@ type_text() {
   adb shell input text "'${1// /%s}'"
 }
 
-adb install -r "$apk"
+ADB_TIMEOUT=300 adb install -r "$apk"
 adb logcat -c
-adb shell am start -W -n dev.clownnotes.app/dev.gpui.mobile.GpuiActivity
+adb shell am start -n dev.clownnotes.app/dev.gpui.mobile.GpuiActivity
 sleep 20
 shot start
 adb shell dumpsys window | grep -E 'mCurrentFocus|mInputMethod' > "$out/focus.txt" || true
+adb logcat -d > "$out/logcat-start.txt"
 
 type_text "$server"
 sleep 2
