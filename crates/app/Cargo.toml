@@ -42,6 +42,11 @@ ureq = "3.6.0"
 # The secret a desktop sign-in with GitHub is polled with.
 getrandom = "0.4.4"
 sha2 = "0.11.3"
+# Not used directly: gpui-kit's built-in icons (plus, globe, chevrons…) are
+# embedded with rust-embed, which in a debug build reads them from the build
+# machine's disk instead. A debug APK on a phone then has no such icons; this
+# feature puts them into every build.
+rust-embed = { version = "8.14.0", features = ["debug-embed"] }
 
 # Android: GPUI's platform layer from gpui-mobile (vendored, see
 # vendor/gpui-mobile/VENDORED.md) and the NativeActivity glue it runs on.
