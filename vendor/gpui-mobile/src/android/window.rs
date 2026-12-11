@@ -1744,7 +1744,12 @@ impl PlatformWindow for AndroidPlatformWindow {
                     gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
                         keystroke,
                         is_held: false,
-                        prefer_character_input: key_event.unicode_char != 0,
+                        // ClownNotes: false, as on X11. GPUI keeps this flag
+                        // for AltGr-style input; set for every character it
+                        // sent Tab, Enter and Ctrl+A to the text field
+                        // instead of their bindings. Characters no binding
+                        // takes are typed by `on_input` above.
+                        prefer_character_input: false,
                     })
                 } else if key_event.action == AKEY_EVENT_ACTION_UP {
                     gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke })

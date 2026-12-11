@@ -14,3 +14,7 @@ ClownNotes changes, each marked "ClownNotes" in the code:
 Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
 (Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see
 the `android` module at the end of its `wgpu_context.rs`.
+- Hardware keys (also `adb shell input`) go to key bindings first and type
+  their character into the focused input when no binding takes them, as
+  GPUI's X11 backend does (`window.rs`, `on_input` and the key bridge).
+- `PlatformAtlas::remove_where` / `texture_bytes` on the fallback atlas.
