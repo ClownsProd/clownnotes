@@ -53,6 +53,23 @@ public class MainActivity extends GpuiActivity {
     }
 
     /**
+     * Android's share sheet for a link (crates/app/src/phone.rs), from the
+     * native thread.
+     */
+    public void gpuiShareText(String text) {
+        runOnUiThread(() -> {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_TEXT, text);
+            try {
+                startActivity(Intent.createChooser(send, null));
+            } catch (ActivityNotFoundException e) {
+                Toast.makeText(this, "No app on this phone shares links.", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /**
      * Opens one of the app's files with an app that shows its kind, giving
      * that app read access to it alone. Called by gpui-mobile's open_url
      * (vendor/gpui-mobile, platform.rs) for file:// addresses, from the

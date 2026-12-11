@@ -89,7 +89,7 @@ impl Render for PublishView {
         match &state.token {
             Some(token) => {
                 let link = self.link(token);
-                let (to_copy, to_open) = (link.clone(), link.clone());
+                let (to_copy, to_open, to_share) = (link.clone(), link.clone(), link.clone());
                 body = body
                     .child(div().text_sm().child(format!(
                         "“{}” is published. Anyone with this link can read {pages}, with a list of them all, \
@@ -119,6 +119,21 @@ impl Render for PublishView {
                                     },
                                 ),
                             )
+                            // A phone has a share sheet: straight to a chat or mail.
+                            .when(cfg!(target_os = "android"), |row| {
+                                row.child(
+                                    Button::new("publish-send")
+                                        .outline()
+                                        .small()
+                                        .icon(gpui_kit::assets::IconName::Share2)
+                                        .label("Share…")
+                                        .on_click(move |_, _, _| {
+                                            #[cfg(target_os = "android")]
+                                            crate::phone::share_text(&to_share);
+                                            let _ = &to_share;
+                                        }),
+                                )
+                            })
                             .child(
                                 Button::new("publish-open")
                                     .outline()

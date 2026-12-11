@@ -172,6 +172,20 @@ adb logcat -d > "$out/logcat-recreated.txt"
 [[ -n $navbar ]] && adb shell cmd overlay enable-exclusive --category "$navbar"
 sleep 12
 
+# Turning the phone sideways: the same process lays out for the wider
+# screen (wide enough for the page list beside the page) and back.
+pid_before=$(adb shell pidof org.clwn.clownnotes | tr -d '\r')
+adb shell settings put system accelerometer_rotation 0
+adb shell settings put system user_rotation 1
+sleep 6
+shot landscape
+adb shell settings put system user_rotation 0
+sleep 6
+shot portrait-again
+pid_after=$(adb shell pidof org.clwn.clownnotes | tr -d '\r')
+[[ -n $pid_after && $pid_after == "$pid_before" ]] && check rotation-same-process yes \
+  || check rotation-same-process "NO ($pid_before -> $pid_after)"
+
 # A fresh start on a phone in dark mode is dark at once (no rotation needed).
 adb shell cmd uimode night yes
 adb shell am force-stop org.clwn.clownnotes

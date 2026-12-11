@@ -88,7 +88,7 @@ impl Render for ShareView {
         match &info.token {
             Some(token) => {
                 let link = self.link(token);
-                let (to_copy, to_open) = (link.clone(), link.clone());
+                let (to_copy, to_open, to_share) = (link.clone(), link.clone(), link.clone());
                 body = body
                     .child(div().text_sm().child(format!(
                         "Anyone with this link can read {}, without signing in. They cannot change anything. \
@@ -116,6 +116,21 @@ impl Render for ShareView {
                                     window.push_notification((NotificationType::Success, "Link copied."), cx);
                                 },
                             ))
+                            // A phone has a share sheet: straight to a chat or mail.
+                            .when(cfg!(target_os = "android"), |row| {
+                                row.child(
+                                    Button::new("share-send")
+                                        .outline()
+                                        .small()
+                                        .icon(gpui_kit::assets::IconName::Share2)
+                                        .label("Share…")
+                                        .on_click(move |_, _, _| {
+                                            #[cfg(target_os = "android")]
+                                            crate::phone::share_text(&to_share);
+                                            let _ = &to_share;
+                                        }),
+                                )
+                            })
                             .child(
                                 Button::new("share-open")
                                     .outline()

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder until the app has a logo: a page on the brand blue. Drawn
+     in the 72dp middle of the 108dp adaptive-icon canvas, which every
+     launcher's mask (circle, squircle) keeps whole. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M40,32h20l9,9v35h-29z" />
+    <path android:fillColor="#FFB9DDF8" android:pathData="M60,32l9,9h-9z" />
+    <path android:fillColor="@color/brand" android:pathData="M45,50h19v3.5h-19zM45,58h19v3.5h-19zM45,66h12v3.5h-12z" />
+</vector>
