@@ -5,12 +5,13 @@ plugins {
 }
 
 android {
-    namespace = "dev.clownnotes.app"
+    namespace = "org.clwn.clownnotes"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.clownnotes.app"
-        minSdk = 26
+        applicationId = "org.clwn.clownnotes"
+        // Android 10 and newer.
+        minSdk = 29
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"

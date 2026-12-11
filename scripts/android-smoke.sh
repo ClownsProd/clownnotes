@@ -34,7 +34,7 @@ ADB_TIMEOUT=300 adb install -r "$apk"
 # timing out on every later step.
 alive() { adb get-state >/dev/null 2>&1 || { echo "device is gone"; exit 1; }; }
 adb logcat -c
-adb shell am start -n dev.clownnotes.app/dev.gpui.mobile.GpuiActivity
+adb shell am start -n org.clwn.clownnotes/dev.gpui.mobile.GpuiActivity
 sleep 20
 shot start
 adb shell dumpsys window | grep -E 'mCurrentFocus|mInputMethod' > "$out/focus.txt" || true
@@ -72,7 +72,7 @@ shot typed
 # Background and back.
 adb shell input keyevent KEYCODE_HOME
 sleep 5
-adb shell am start -n dev.clownnotes.app/dev.gpui.mobile.GpuiActivity
+adb shell am start -n org.clwn.clownnotes/dev.gpui.mobile.GpuiActivity
 sleep 8
 shot resumed
 
@@ -88,6 +88,6 @@ adb shell input keyevent KEYCODE_BACK
 sleep 3
 shot back
 
-adb shell pidof dev.clownnotes.app > "$out/pid.txt" && echo "app still running" || echo "app NOT running"
+adb shell pidof org.clwn.clownnotes > "$out/pid.txt" && echo "app still running" || echo "app NOT running"
 adb logcat -d > "$out/logcat.txt"
 grep -E 'clownnotes|gpui|panic|FATAL|wgpu' "$out/logcat.txt" | tail -60

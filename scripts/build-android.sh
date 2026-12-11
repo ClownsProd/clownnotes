@@ -12,7 +12,7 @@ cargo_flags=()
 if [[ "${1:-}" == "--release" ]]; then mode=release; cargo_flags=(--release); fi
 targets=()
 for abi in ${ABIS:-arm64-v8a}; do targets+=(-t "$abi"); done
-cargo ndk "${targets[@]}" -P 26 -o android/app/src/main/jniLibs build -p clown-app --lib "${cargo_flags[@]}"
+cargo ndk "${targets[@]}" -P 29 -o android/app/src/main/jniLibs build -p clown-app --lib "${cargo_flags[@]}"
 task=assemble${mode^}
 (cd android && ./gradlew --no-daemon "$task")
 ls -la android/app/build/outputs/apk/"$mode"/
