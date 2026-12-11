@@ -316,8 +316,16 @@ pub fn pick_files(accept: Accept, multiple: bool, cx: &mut gpui_kit::App) -> fut
 /// Files dropped on the window or pasted in the browser, which has no other
 /// way to hand them over. Never yields anything on the desktop, where drops
 /// arrive as paths through GPUI.
-pub fn dropped_files() -> UnboundedReceiver<Vec<PickedFile>> {
+pub fn dropped_files() -> UnboundedReceiver<Dropped> {
     platform::dropped_files()
+}
+
+/// Files the browser handed over, and where they were dropped (in window
+/// coordinates; `None` for a paste).
+pub struct Dropped {
+    pub files: Vec<PickedFile>,
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    pub at: Option<(f32, f32)>,
 }
 
 /// A dropped file on the desktop, by its path.
@@ -798,7 +806,7 @@ mod platform {
         })
     }
 
-    pub fn dropped_files() -> futures::channel::mpsc::UnboundedReceiver<Vec<super::PickedFile>> {
+    pub fn dropped_files() -> futures::channel::mpsc::UnboundedReceiver<super::Dropped> {
         futures::channel::mpsc::unbounded().1
     }
 
@@ -1186,7 +1194,7 @@ mod platform {
         Box::pin(async move { receiver.await.unwrap_or_default() })
     }
 
-    pub fn dropped_files() -> futures::channel::mpsc::UnboundedReceiver<Vec<super::PickedFile>> {
+    pub fn dropped_files() -> futures::channel::mpsc::UnboundedReceiver<super::Dropped> {
         use wasm_bindgen::JsCast as _;
         let (sender, receiver) = unbounded();
         let Some(window) = web_sys::window() else { return receiver };
@@ -1196,15 +1204,23 @@ mod platform {
                 let files = files_of(event.data_transfer().and_then(|d| d.files()));
                 if !files.is_empty() {
                     event.prevent_default();
-                    let _ = sender.unbounded_send(files);
+                    let at = Some((event.client_x() as f32, event.client_y() as f32));
+                    let _ = sender.unbounded_send(super::Dropped { files, at });
                 }
             })
         };
         let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(
             move |event: web_sys::ClipboardEvent| {
-                let files = files_of(event.clipboard_data().and_then(|d| d.files()));
+                let mut files = files_of(event.clipboard_data().and_then(|d| d.files()));
+                // Pasted into the app's text input, GPUI itself hands the
+                // pictures it can show to the note or whiteboard being
+                // edited (media::pasted); only the other files come here.
+                let into_app = event.target().is_some_and(|t| t.is_instance_of::<web_sys::HtmlTextAreaElement>());
+                if into_app {
+                    files.retain(|file| gpui_kit::ImageFormat::from_mime_type(&file.handle.type_()).is_none());
+                }
                 if !files.is_empty() {
-                    let _ = sender.unbounded_send(files);
+                    let _ = sender.unbounded_send(super::Dropped { files, at: None });
                 }
             },
         );

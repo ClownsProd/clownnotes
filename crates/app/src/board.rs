@@ -15,8 +15,6 @@ use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::assets::IconName as Lucide;
-#[cfg(not(target_family = "wasm"))]
-use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
@@ -693,7 +691,7 @@ impl PageView {
     }
 
     /// Pointer position in board coordinates.
-    fn board_point(&self, position: Point<Pixels>) -> (f64, f64) {
+    pub(crate) fn board_point(&self, position: Point<Pixels>) -> (f64, f64) {
         let (x, y) = self.surface_point(position);
         (((x - self.board.pan.0) / self.board.zoom) as f64, ((y - self.board.pan.1) / self.board.zoom) as f64)
     }
@@ -1248,7 +1246,7 @@ impl PageView {
 
     /// Where a paste goes: under the mouse if it is over the board, else in
     /// the middle of what is visible.
-    fn paste_point(&self) -> (f64, f64) {
+    pub(crate) fn paste_point(&self) -> (f64, f64) {
         match self.board.pointer.filter(|pointer| self.board.bounds.get().contains(pointer)) {
             Some(pointer) => self.board_point(pointer),
             None => self.visible_center(),
@@ -1279,30 +1277,14 @@ impl PageView {
         }
     }
 
-    /// Files pasted or dropped on the board: each picture becomes a note
-    /// showing it, a little below the one before.
+    /// Files pasted or dropped on the board (desktop paths): each becomes
+    /// a note, the picture or a link to the file.
     #[cfg_attr(target_family = "wasm", allow(unused_variables))]
     fn board_files(&mut self, paths: Vec<std::path::PathBuf>, at: (f64, f64), window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(not(target_family = "wasm"))]
         {
-            let mut skipped = Vec::new();
-            let mut placed = 0.;
-            for path in paths {
-                match crate::media::image_file(&path) {
-                    Some(image) => {
-                        self.upload_image_onto_board(std::sync::Arc::new(image), (at.0 + placed, at.1 + placed), window, cx);
-                        placed += 40.;
-                    }
-                    None => skipped.push(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-                }
-            }
-            if !skipped.is_empty() {
-                let message = format!(
-                    "Only pictures go on a whiteboard; {} can be attached in a page.",
-                    skipped.join(", ")
-                );
-                window.push_notification((NotificationType::Warning, message), cx);
-            }
+            let files = paths.into_iter().filter_map(crate::net::file_at).collect();
+            self.upload_onto_board(files, at, window, cx);
         }
     }
 

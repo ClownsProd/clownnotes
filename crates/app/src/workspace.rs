@@ -155,13 +155,21 @@ impl Workspace {
         }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search pages"));
         crate::media::set_source(api.clone(), None, cx);
-        // In the browser, files dropped or pasted anywhere go into the open page.
+        // In the browser, files dropped or pasted anywhere go into the open
+        // page: into its note, or on its whiteboard where they were dropped.
         let mut dropped = net::dropped_files();
         let _drop_task = cx.spawn_in(window, async move |this, cx| {
-            while let Some(files) = dropped.next().await {
+            while let Some(net::Dropped { files, at }) = dropped.next().await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Main::Page(page) = &this.main {
-                        page.update(cx, |page, cx| page.upload(files, window, cx));
+                        page.update(cx, |page, cx| {
+                            if page.is_board() {
+                                let at = page.drop_point(at.map(|(x, y)| point(px(x), px(y))));
+                                page.upload_onto_board(files, at, window, cx);
+                            } else {
+                                page.upload(files, window, cx);
+                            }
+                        });
                     }
                 });
             }

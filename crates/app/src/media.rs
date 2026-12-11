@@ -261,21 +261,6 @@ fn local_files(text: &str) -> Option<Vec<std::path::PathBuf>> {
         .collect()
 }
 
-/// A picture file as an image to place on a whiteboard, by its extension.
-#[cfg(not(target_family = "wasm"))]
-pub fn image_file(path: &std::path::Path) -> Option<Image> {
-    let format = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::Webp,
-        "gif" => ImageFormat::Gif,
-        "svg" => ImageFormat::Svg,
-        "bmp" => ImageFormat::Bmp,
-        _ => return None,
-    };
-    Some(Image::from_bytes(format, std::fs::read(path).ok()?))
-}
-
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would come with it.

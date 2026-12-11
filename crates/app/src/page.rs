@@ -506,18 +506,43 @@ impl PageView {
     /// Uploads files and puts them in the note: pictures and videos where
     /// they can be seen, anything else as a link.
     pub fn upload(&mut self, files: Vec<PickedFile>, window: &mut Window, cx: &mut Context<Self>) {
+        self.upload_to(files, None, window, cx);
+    }
+
+    /// Uploads files dropped or pasted on the whiteboard: each becomes a
+    /// note at `at` (the next a little below), showing a picture or video,
+    /// or linking any other file.
+    pub(crate) fn upload_onto_board(
+        &mut self,
+        files: Vec<PickedFile>,
+        at: (f64, f64),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.upload_to(files, Some(at), window, cx);
+    }
+
+    fn upload_to(
+        &mut self,
+        files: Vec<PickedFile>,
+        onto_board: Option<(f64, f64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only() || files.is_empty() {
             return;
         }
-        for file in files {
+        for (index, file) in files.into_iter().enumerate() {
             let api = self.api.clone();
             let path = format!("/api/orgs/{}/blobs?name={}", self.page.org_id, percent_encode(&file.name));
+            let at = onto_board.map(|(x, y)| (x + 40. * index as f64, y + 40. * index as f64));
             window.push_notification((NotificationType::Info, format!("Uploading {}…", file.name)), cx);
             cx.spawn_in(window, async move |this, cx| {
                 let outcome = api.upload::<BlobInfo>(&path, &file).await;
-                let _ = this.update_in(cx, |this, window, cx| match outcome {
-                    Ok(info) => this.place_file(&info, window, cx),
-                    Err(error) => cx.emit(PageEvent::Failed(error)),
+                let _ = this.update_in(cx, |this, window, cx| match (outcome, at) {
+                    (Ok(info), Some(at)) => this.paste_note(board_card(&info), at, cx),
+                    (Ok(info), None) => this.place_file(&info, window, cx),
+                    (Err(error), _) => cx.emit(PageEvent::Failed(error)),
                 });
             })
             .detach();
@@ -565,12 +590,21 @@ impl PageView {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = api.upload_bytes::<BlobInfo>(&path, bytes, mime).await;
             let _ = this.update_in(cx, |this, window, cx| match (outcome, onto_board) {
-                (Ok(info), Some(at)) => this.paste_note(format!("![{}]({})", info.name, info.path()), at, cx),
+                (Ok(info), Some(at)) => this.paste_note(board_card(&info), at, cx),
                 (Ok(info), None) => this.place_file(&info, window, cx),
                 (Err(error), _) => cx.emit(PageEvent::Failed(error)),
             });
         })
         .detach();
+    }
+
+    /// Where a file was dropped or pasted on a desktop whiteboard, in
+    /// window coordinates: the board's own pointer, or else its middle.
+    pub(crate) fn drop_point(&self, at: Option<Point<Pixels>>) -> (f64, f64) {
+        match at {
+            Some(at) => self.board_point(at),
+            None => self.paste_point(),
+        }
     }
 
     /// Puts an uploaded file where the user is writing.
@@ -954,6 +988,7 @@ impl PageView {
             .overflow_y_scroll()
             .on_scroll(cx.listener(|this, _, _, _| this.contents_pick = None))
             .vertical_scrollbar(&self.note_scroll)
+            .when(editable, |this| this.accept_dropped_files(cx))
             .child(column)
     }
 
@@ -961,9 +996,11 @@ impl PageView {
     fn render_source(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = ui::is_compact(window);
         v_flex()
+            .id("source-page")
             .flex_1()
             .min_w_0()
             .h_full()
+            .when(!self.read_only() && self.loaded, |this| this.accept_dropped_files(cx))
             .child(
                 v_flex()
                     .w_full()
@@ -1269,3 +1306,30 @@ mod tests {
         assert_eq!(remap_selection(99..99, "abc", "abcd"), 3..3);
     }
 }
+
+/// A whiteboard note for an uploaded file: a picture or video shows, any
+/// other file is a link.
+fn board_card(info: &BlobInfo) -> String {
+    let media = info.mime.starts_with("image/") || info.mime.starts_with("video/");
+    if media { format!("![{}]({})", info.name, info.path()) } else { format!("[{}]({})", info.name, info.path()) }
+}
+
+/// Files dropped from the file manager anywhere on a page (title, margins,
+/// the space below the note) go into the note, as if dropped on its text.
+trait AcceptDroppedFiles: InteractiveElement + Sized {
+    fn accept_dropped_files(self, cx: &mut Context<PageView>) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        let this = self.on_drop(cx.listener(|this: &mut PageView, paths: &ExternalPaths, window, cx| {
+            let files = paths.paths().iter().cloned().filter_map(net::file_at).collect();
+            this.upload(files, window, cx);
+        }));
+        #[cfg(target_family = "wasm")]
+        let this = {
+            let _ = cx;
+            self
+        };
+        this
+    }
+}
+
+impl<E: InteractiveElement> AcceptDroppedFiles for E {}
