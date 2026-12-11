@@ -20,6 +20,8 @@
 //! Trashing marks a page and its live sub-pages with the same `deleted_at`;
 //! the nodes stay in the tree so restoring puts them back where they were.
 
+use std::collections::HashSet;
+
 use loro::{ExportMode, LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 
 use crate::doc::{DocError, VersionVector};
@@ -328,6 +330,80 @@ impl WorkspaceDoc {
         Ok(())
     }
 
+    /// Deletes a trashed page for good, with the sub-pages trashed with it.
+    /// Returns the pages deleted.
+    pub fn purge(&self, id: &str) -> Result<Vec<Id>, DocError> {
+        let node = self.node(id)?;
+        let stamp = self.deleted_at(node).ok_or_else(|| DocError(format!("page {id} is not in the trash")))?;
+        let mut group = HashSet::new();
+        self.collect_trashed_with(node, stamp, &mut group);
+        self.delete_for_good(group)
+    }
+
+    fn collect_trashed_with(&self, node: TreeID, stamp: i64, into: &mut HashSet<TreeID>) {
+        if self.deleted_at(node) != Some(stamp) {
+            return;
+        }
+        into.insert(node);
+        for child in self.tree().children(TreeParentId::Node(node)).unwrap_or_default() {
+            self.collect_trashed_with(child, stamp, into);
+        }
+    }
+
+    /// Deletes for good every page in the trash, or with `before` those
+    /// trashed before that moment. Returns the pages deleted.
+    pub fn purge_trash(&self, before: Option<i64>) -> Result<Vec<Id>, DocError> {
+        let group: HashSet<TreeID> = self
+            .tree()
+            .nodes()
+            .into_iter()
+            .filter(|node| !self.tree().is_node_deleted(node).unwrap_or(true))
+            .filter(|node| self.deleted_at(*node).is_some_and(|at| before.is_none_or(|before| at < before)))
+            .collect();
+        self.delete_for_good(group)
+    }
+
+    /// Deletes the pages; trashed pages under them that are not deleted
+    /// with them (trashed earlier on their own) stay in the trash, at the
+    /// top level.
+    fn delete_for_good(&self, group: HashSet<TreeID>) -> Result<Vec<Id>, DocError> {
+        if group.is_empty() {
+            return Ok(Vec::new());
+        }
+        for node in &group {
+            for child in self.tree().children(TreeParentId::Node(*node)).unwrap_or_default() {
+                if !group.contains(&child) {
+                    let count = self.tree().children_num(TreeParentId::Root).unwrap_or(0);
+                    self.tree().mov_to(child, TreeParentId::Root, count).map_err(err)?;
+                }
+            }
+        }
+        for node in &group {
+            if !self.parent_node(*node).is_some_and(|parent| group.contains(&parent)) {
+                self.tree().delete(*node).map_err(err)?;
+            }
+        }
+        self.doc.commit();
+        let mut ids: Vec<Id> = group.into_iter().map(page_id).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Pages deleted for good, here or on another device.
+    pub fn purged_pages(&self) -> Vec<Id> {
+        self.tree()
+            .nodes()
+            .into_iter()
+            .filter(|node| self.tree().is_node_deleted(node).unwrap_or(false))
+            .map(page_id)
+            .collect()
+    }
+
+    /// Whether the page was deleted for good.
+    pub fn is_purged(&self, id: &str) -> bool {
+        node_of(id).is_some_and(|node| self.tree().contains(node) && self.tree().is_node_deleted(&node).unwrap_or(false))
+    }
+
     fn unmark(&self, node: TreeID, stamp: i64) -> Result<(), DocError> {
         if self.deleted_at(node) != Some(stamp) {
             return Ok(());
@@ -501,6 +577,42 @@ mod tests {
         assert_eq!(titles(&doc), ["C"], "its parent is still trashed: top level");
         doc.restore(&a.id).unwrap();
         assert_eq!(titles(&doc), ["A", "B < A", "C"]);
+    }
+
+    #[test]
+    fn a_page_deleted_for_good_leaves_what_was_trashed_before_it() {
+        let doc = WorkspaceDoc::new("ws1", "Mine").unwrap();
+        let a = doc.create(None, "A", 1).unwrap();
+        let b = doc.create(Some(&a.id), "B", 1).unwrap();
+        let c = doc.create(Some(&b.id), "C", 1).unwrap();
+        let old = doc.create(None, "Old", 1).unwrap();
+        doc.trash_page(&c.id, 10).unwrap();
+        doc.trash_page(&a.id, 20).unwrap();
+        doc.trash_page(&old.id, 5).unwrap();
+
+        let mut gone = doc.purge(&a.id).unwrap();
+        gone.sort();
+        let mut expected = vec![a.id.clone(), b.id.clone()];
+        expected.sort();
+        assert_eq!(gone, expected);
+        let trash: Vec<_> = doc.trash().into_iter().map(|t| t.title).collect();
+        assert_eq!(trash, ["C", "Old"], "C was trashed on its own before");
+        assert!(doc.is_purged(&a.id) && doc.is_purged(&b.id) && !doc.is_purged(&c.id));
+        doc.restore(&c.id).unwrap();
+        assert_eq!(titles(&doc), ["C"]);
+
+        // Only what is older than the moment given; then all of it.
+        let e = doc.create(None, "E", 1).unwrap();
+        doc.trash_page(&e.id, 50).unwrap();
+        assert_eq!(doc.purge_trash(Some(30)).unwrap(), [old.id.as_str()]);
+        assert_eq!(doc.purge_trash(None).unwrap(), [e.id.as_str()]);
+        assert!(doc.trash().is_empty());
+        assert!(doc.all_pages().iter().all(|(id, _, _)| id == &c.id));
+
+        // Another device learns it.
+        let copy = WorkspaceDoc::from_bytes(&doc.snapshot()).unwrap();
+        assert!(copy.is_purged(&e.id));
+        assert_eq!(copy.purged_pages().len(), 4);
     }
 
     #[test]

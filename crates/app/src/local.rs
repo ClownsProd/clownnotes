@@ -139,6 +139,39 @@ impl Space {
         }
     }
 
+    /// Forgets the documents of pages deleted for good here or on another
+    /// device, and removes their files.
+    fn remove_purged_pages(&mut self) {
+        for id in self.tree.purged_pages() {
+            self.docs.remove(&id);
+            self.content.remove(&id);
+            self.dirty.remove(&id);
+            let file = self.dir.join("pages").join(format!("{id}.loro"));
+            if file.is_file()
+                && let Err(e) = std::fs::remove_file(&file)
+            {
+                log::warn!("could not remove {}: {e}", file.display());
+            }
+        }
+    }
+
+    /// Deletes for good the pages that were in the trash long enough; true
+    /// when there were some.
+    fn purge_old_trash(&mut self) -> bool {
+        match self.tree.purge_trash(Some(net::now_ms() - TRASH_KEEP_MS)) {
+            Ok(gone) if !gone.is_empty() => {
+                self.remove_purged_pages();
+                self.tree_dirty = true;
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                log::warn!("could not empty the old trash: {}", e.0);
+                false
+            }
+        }
+    }
+
     fn doc(&mut self, page: &str) -> &PageDoc {
         self.docs.entry(page.to_owned()).or_default()
     }
@@ -185,6 +218,7 @@ impl Space {
                 }
             }
         }
+        space.remove_purged_pages();
         Ok(space)
     }
 }
@@ -263,11 +297,16 @@ impl LocalBackend {
         if spaces.is_empty() && first {
             spaces.push(Space::first(&root)?);
         }
+        // Every workspace, so not `any`, which would stop at the first.
+        let old_trash = spaces.iter_mut().map(|space| space.purge_old_trash()).filter(|purged| *purged).count() > 0;
         let this = Arc::new_cyclic(|me| Self {
             root,
             state: Mutex::new(State { spaces, listeners: Vec::new(), user: local_user(), changed: None, sync: None, arrived: 0 }),
             me: me.clone(),
         });
+        if old_trash {
+            this.state().changed_here();
+        }
         this.flush();
         let weak = Arc::downgrade(&this);
         std::thread::Builder::new()
@@ -412,11 +451,14 @@ impl LocalBackend {
                 if after != before {
                     space.tree_dirty = true;
                     space.remove_deleted_files();
+                    space.remove_purged_pages();
                     let org = space.id();
                     Self::broadcast(state, ServerMsg::TreeChanged { org });
                 }
                 Ok((before, after))
             }
+            // Deleted for good: another device's copy is left alone.
+            Doc::Page(page) if space.tree.is_purged(page) => Ok((VersionVector::default(), VersionVector::default())),
             Doc::Page(page) => {
                 let page_doc = space.doc(page);
                 let before = page_doc.version();
@@ -434,6 +476,12 @@ impl LocalBackend {
                 Ok((before, after))
             }
         }
+    }
+
+    /// Pages of a workspace deleted for good.
+    pub(crate) fn purged_pages(&self, space: &str) -> Vec<Id> {
+        let state = self.state();
+        state.spaces.iter().find(|s| s.id() == space).map(|s| s.tree.purged_pages()).unwrap_or_default()
     }
 
     /// A workspace's files and whether each is on this computer.
@@ -534,7 +582,18 @@ impl LocalBackend {
                 tree_changed(state, at);
                 json(&page)
             }
-            ("GET", ["orgs", org, "trash"]) => json(&state.spaces[space_of(&state.spaces, org)?].tree.trash()),
+            ("GET", ["orgs", org, "trash"]) => json(&Trash {
+                pages: state.spaces[space_of(&state.spaces, org)?].tree.trash(),
+                keep_days: TRASH_KEEP_DAYS,
+                can_delete: true,
+            }),
+            ("DELETE", ["orgs", org, "trash"]) => {
+                let at = space_of(&state.spaces, org)?;
+                state.spaces[at].tree.purge_trash(None).map_err(bad)?;
+                state.spaces[at].remove_purged_pages();
+                tree_changed(state, at);
+                (200, Vec::new())
+            }
             ("GET", ["orgs", org, "graph"]) => {
                 let space = &state.spaces[space_of(&state.spaces, org)?];
                 let pages = space.tree.pages();
@@ -674,6 +733,13 @@ impl LocalBackend {
                 tree_changed(state, at);
                 (200, Vec::new())
             }
+            ("POST", ["pages", id, "purge"]) => {
+                let at = space_of_page(&state.spaces, id)?;
+                state.spaces[at].tree.purge(id).map_err(bad)?;
+                state.spaces[at].remove_purged_pages();
+                tree_changed(state, at);
+                (200, Vec::new())
+            }
             ("POST", ["pages", id, "restore"]) => {
                 let at = space_of_page(&state.spaces, id)?;
                 state.spaces[at].tree.restore(id).map_err(bad)?;
@@ -748,9 +814,18 @@ impl Drop for LocalBackend {
 }
 
 fn flush_loop(backend: Weak<LocalBackend>) {
+    let mut trash_looked_at = Instant::now();
     loop {
         std::thread::sleep(FLUSH_EVERY);
         let Some(backend) = backend.upgrade() else { return };
+        if trash_looked_at.elapsed() > Duration::from_secs(3600) {
+            trash_looked_at = Instant::now();
+            let mut state = backend.state();
+            let old_trash = state.spaces.iter_mut().map(|space| space.purge_old_trash()).filter(|purged| *purged).count() > 0;
+            if old_trash {
+                state.changed_here();
+            }
+        }
         backend.flush();
     }
 }
@@ -863,10 +938,26 @@ mod tests {
         let _: PageMeta =
             call(&backend, "POST", &format!("/api/pages/{}/move", b.id), MovePageRequest { append: true, ..Default::default() });
         let _: () = call(&backend, "DELETE", &format!("/api/pages/{}", a.id), ());
-        let trash: Vec<TrashedPage> = call(&backend, "GET", &format!("/api/orgs/{org}/trash"), ());
-        assert_eq!(trash.len(), 1);
+        let trash: Trash = call(&backend, "GET", &format!("/api/orgs/{org}/trash"), ());
+        assert_eq!((trash.pages.len(), trash.keep_days, trash.can_delete), (1, TRASH_KEEP_DAYS, true));
         let restored: PageMeta = call(&backend, "POST", &format!("/api/pages/{}/restore", a.id), ());
         assert_eq!(restored.icon.as_deref(), Some("🌱"));
+        // Deleting for good takes the page's file with it.
+        let doomed: PageMeta = call(&backend, "POST", &format!("/api/orgs/{org}/pages"), CreatePageRequest {
+            title: Some("Doomed".into()),
+            markdown: Some("bye".into()),
+            ..Default::default()
+        });
+        backend.flush();
+        let file = root.join(&org).join("pages").join(format!("{}.loro", doomed.id));
+        assert!(file.is_file());
+        let _: () = call(&backend, "DELETE", &format!("/api/pages/{}", doomed.id), ());
+        let _: () = call(&backend, "POST", &format!("/api/pages/{}/purge", doomed.id), ());
+        assert!(!file.is_file());
+        let trash: Trash = call(&backend, "GET", &format!("/api/orgs/{org}/trash"), ());
+        assert!(trash.pages.is_empty());
+        assert_eq!(backend.request("GET", &format!("/api/pages/{}", doomed.id), Vec::new()).0, 404);
+        let _: () = call(&backend, "DELETE", &format!("/api/orgs/{org}/trash"), ());
         let (status, body) = backend.request("POST", &format!("/api/orgs/{org}/blobs?name=hello%20there.txt"), b"hi".to_vec());
         assert_eq!(status, 200);
         let info: BlobInfo = serde_json::from_slice(&body).unwrap();

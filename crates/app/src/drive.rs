@@ -403,6 +403,13 @@ pub mod memory {
             self.state.lock().unwrap().files.iter().any(|(f, _, _)| f.name == name && f.trashed)
         }
 
+        /// How many files have this name, and how many of them are trashed.
+        pub fn copies(&self, name: &str) -> (usize, usize) {
+            let state = self.state.lock().unwrap();
+            let named: Vec<bool> = state.files.iter().filter(|(f, _, _)| f.name == name).map(|(f, _, _)| f.trashed).collect();
+            (named.len(), named.iter().filter(|trashed| **trashed).count())
+        }
+
         /// The names of all files and folders, oldest first.
         pub fn names(&self) -> Vec<String> {
             self.state.lock().unwrap().files.iter().map(|(f, _, _)| f.name.clone()).collect()

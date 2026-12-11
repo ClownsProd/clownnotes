@@ -23,8 +23,11 @@ desktop and browser run the same code.
   place, and it is formatted again as soon as you leave it. Enter starts the
   next block or the next list item, Shift+Enter breaks a line, and the arrow
   keys move between blocks. **⋯ → Edit as markdown source** opens the whole
-  note as one text. Deleting moves a page and its sub-pages to the trash, from
-  which they can be restored.
+  note as one text. Deleting moves a page and its sub-pages to the trash
+  (organization menu → **Trash**). Anyone in the organization can restore
+  them for 30 days; then they are deleted for good. The organization's
+  owners and administrators can also delete a page forever or empty the
+  trash sooner.
 - **Links.** `[[Page title]]`, `[[Page title|shown text]]` and
   `[text](page:ID)` link pages. Renaming a page updates the links to it. The
   panel beside a page lists its headings (**On this page**: click one to go

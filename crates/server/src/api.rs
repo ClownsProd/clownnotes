@@ -48,7 +48,7 @@ pub fn router() -> Router<AppState> {
         .route("/orgs/{org}/pages", get(list_pages).post(create_page))
         .route("/orgs/{org}/search", get(search))
         .route("/orgs/{org}/graph", get(graph))
-        .route("/orgs/{org}/trash", get(trash))
+        .route("/orgs/{org}/trash", get(trash).delete(empty_trash))
         .route("/orgs/{org}/publish", get(get_publication).post(publish_org).delete(unpublish_org))
         .route("/orgs/{org}/import", post(crate::import_md::import).layer(DefaultBodyLimit::disable()))
         .route("/orgs/{org}/export", get(crate::export::export))
@@ -58,6 +58,7 @@ pub fn router() -> Router<AppState> {
         .route("/pages/{id}", get(get_page).patch(update_page).delete(delete_page))
         .route("/pages/{id}/move", post(move_page))
         .route("/pages/{id}/restore", post(restore_page))
+        .route("/pages/{id}/purge", post(purge_page))
         .route("/pages/{id}/relations", get(get_relations))
         .route("/pages/{id}/board", get(get_board))
         .route("/pages/{id}/share", get(get_share).post(share_page).delete(unshare_page))
@@ -296,9 +297,16 @@ async fn graph(State(state): State<AppState>, auth: Auth, Path(org): Path<Id>) -
     Ok(Json(state.store.graph(&org)?))
 }
 
-async fn trash(State(state): State<AppState>, auth: Auth, Path(org): Path<Id>) -> AppResult<Json<Vec<TrashedPage>>> {
-    ops::require_org(&state, &auth.user, &org)?;
-    Ok(Json(state.store.trash(&org)?))
+async fn trash(State(state): State<AppState>, auth: Auth, Path(org): Path<Id>) -> AppResult<Json<Trash>> {
+    Ok(Json(ops::trash(&state, &auth.user, &org)?))
+}
+
+async fn empty_trash(State(state): State<AppState>, auth: Auth, Path(org): Path<Id>) -> AppResult<()> {
+    ops::empty_trash(&state, &auth.user, &org)
+}
+
+async fn purge_page(State(state): State<AppState>, auth: Auth, Path(id): Path<Id>) -> AppResult<()> {
+    ops::purge_page(&state, &auth.user, &id)
 }
 
 // ---- Pages ----

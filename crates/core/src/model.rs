@@ -293,6 +293,22 @@ pub struct TrashedPage {
     pub deleted_at: i64,
 }
 
+/// How long a page stays in the trash before it is deleted for good.
+pub const TRASH_KEEP_DAYS: i64 = 30;
+pub const TRASH_KEEP_MS: i64 = TRASH_KEEP_DAYS * 86_400_000;
+
+/// An organization's trash (`GET /api/orgs/{org}/trash`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Trash {
+    /// Most recently deleted first.
+    pub pages: Vec<TrashedPage>,
+    /// Days a page stays before it is deleted for good.
+    pub keep_days: i64,
+    /// Whether the user may delete pages for good now: owners and
+    /// administrators; anyone who can open the organization may restore.
+    pub can_delete: bool,
+}
+
 /// Someone who has a page open right now.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Viewer {

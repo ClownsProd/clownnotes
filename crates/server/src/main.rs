@@ -132,6 +132,34 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Pages stay in the trash for TRASH_KEEP_DAYS, then go for good.
+    tokio::spawn({
+        let (store, hub) = (store.clone(), hub.clone());
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let (store, hub) = (store.clone(), hub.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let before = store::now_ms() - clown_core::TRASH_KEEP_MS;
+                    match store.purge_trash(None, Some(before)) {
+                        Ok(gone) if !gone.is_empty() => {
+                            hub.forget(&gone);
+                            tracing::info!(
+                                "pages deleted for good after {} days in the trash: {}",
+                                clown_core::TRASH_KEEP_DAYS,
+                                gone.len()
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::error!("emptying old trash failed: {e:?}"),
+                    }
+                })
+                .await;
+            }
+        }
+    });
+
     let web_dir = PathBuf::from(env("CLOWN_WEB_DIR").unwrap_or_else(|| "web".to_owned()));
     let web_dir = if web_dir.join("index.html").is_file() {
         Some(web_dir)

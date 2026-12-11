@@ -1135,6 +1135,70 @@ impl Store {
         Ok(rows)
     }
 
+    /// Deletes a trashed page for good, with the sub-pages trashed with it.
+    /// Returns the pages deleted.
+    pub fn purge_page(&self, page_id: &str) -> AppResult<Vec<Id>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let stamp: Option<Option<i64>> =
+            tx.query_row("SELECT deleted_at FROM pages WHERE id = ?1", [page_id], |r| r.get(0)).optional()?;
+        let Some(Some(stamp)) = stamp else {
+            return Err(AppError::NotFound("trashed page"));
+        };
+        let ids: Vec<Id> = tx
+            .prepare(
+                "WITH RECURSIVE sub(id) AS (
+                     SELECT ?1
+                     UNION ALL
+                     SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.deleted_at = ?2
+                 )
+                 SELECT id FROM sub",
+            )?
+            .query_map(params![page_id, stamp], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Self::delete_for_good(&tx, &ids)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Deletes for good the pages in an organization's trash, or with
+    /// `org_id` `None` those of every organization trashed before `before`.
+    /// Returns the pages deleted.
+    pub fn purge_trash(&self, org_id: Option<&str>, before: Option<i64>) -> AppResult<Vec<Id>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let ids: Vec<Id> = tx
+            .prepare(
+                "SELECT id FROM pages WHERE deleted_at IS NOT NULL
+                   AND (?1 IS NULL OR org_id = ?1) AND (?2 IS NULL OR deleted_at < ?2)",
+            )?
+            .query_map(params![org_id, before], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Self::delete_for_good(&tx, &ids)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Deletes the pages with their documents, history, links and shares.
+    /// Pages under them that are not deleted with them (trashed earlier on
+    /// their own) stay in the trash, at the top level.
+    fn delete_for_good(tx: &Connection, ids: &[Id]) -> AppResult<()> {
+        let group: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        for id in ids {
+            let children: Vec<Id> = tx
+                .prepare("SELECT id FROM pages WHERE parent_id = ?1")?
+                .query_map([id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for child in children.iter().filter(|child| !group.contains(child.as_str())) {
+                tx.execute("UPDATE pages SET parent_id = NULL WHERE id = ?1", [child])?;
+            }
+        }
+        for id in ids {
+            tx.execute("DELETE FROM pages WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     /// The organization of a page whether or not it is in the trash.
     pub fn org_of_any_page(&self, page_id: &str) -> AppResult<Id> {
         self.db()
@@ -1929,7 +1993,7 @@ mod tests {
         assert!(session.is_key && session.user.key_orgs.is_none());
         assert_eq!(store.orgs_for(&session.user).unwrap().len(), 2);
 
-        let (plain, info) = store.create_token_for(&admin.id, "api", "acme only", &[acme.id.clone()]).unwrap();
+        let (plain, info) = store.create_token_for(&admin.id, "api", "acme only", std::slice::from_ref(&acme.id)).unwrap();
         let user = store.authenticate(&plain).unwrap().user;
         assert!(store.can_access_org(&user, &acme.id).unwrap());
         assert!(!store.can_access_org(&user, &other.id).unwrap());
@@ -1939,7 +2003,7 @@ mod tests {
         assert_eq!(store.list_api_tokens(&admin.id).unwrap()[1].orgs, vec![acme.id.clone()]);
 
         // Changed to the other one, and back to all.
-        store.set_token_orgs(&admin.id, &info.id, &[other.id.clone()]).unwrap();
+        store.set_token_orgs(&admin.id, &info.id, std::slice::from_ref(&other.id)).unwrap();
         let user = store.authenticate(&plain).unwrap().user;
         assert_eq!(store.orgs_for(&user).unwrap(), vec![other.clone()]);
         store.set_token_orgs(&admin.id, &info.id, &[]).unwrap();
@@ -2019,6 +2083,51 @@ mod tests {
         store.trash_page(&a.id).unwrap();
         store.restore_page(&c.id).unwrap();
         assert_eq!(store.page(&c.id).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn deleting_for_good_removes_a_page_and_what_was_trashed_with_it() {
+        let (store, user, org) = setup();
+        let other = store.create_org("Other").unwrap();
+        let a = store.create_page(&org.id, None, "A", &user.id).unwrap();
+        let b = store.create_page(&org.id, Some(&a.id), "B", &user.id).unwrap();
+        let c = store.create_page(&org.id, Some(&b.id), "C", &user.id).unwrap();
+        let old = store.create_page(&org.id, None, "Old", &user.id).unwrap();
+        let elsewhere = store.create_page(&other.id, None, "Elsewhere", &user.id).unwrap();
+        store.compact_doc(&b.id, b"doc").unwrap();
+        store.create_share(&b.id, &user.id).unwrap();
+        let stamp = |id: &str, at: i64| {
+            store.db().execute("UPDATE pages SET deleted_at = ?2 WHERE id = ?1", params![id, at]).unwrap();
+        };
+        // C on its own first, then A with B; Old long ago.
+        stamp(&c.id, 10);
+        stamp(&a.id, 20);
+        stamp(&b.id, 20);
+        stamp(&old.id, 5);
+        stamp(&elsewhere.id, 5);
+        assert!(store.purge_page(&org.id).is_err(), "not a page");
+
+        let mut gone = store.purge_page(&a.id).unwrap();
+        gone.sort();
+        let mut expected = vec![a.id.clone(), b.id.clone()];
+        expected.sort();
+        assert_eq!(gone, expected);
+        let trash: Vec<String> = store.trash(&org.id).unwrap().into_iter().map(|t| t.title).collect();
+        assert_eq!(trash, ["C", "Old"], "C was trashed on its own before");
+        assert!(store.org_of_any_page(&b.id).is_err());
+        let docs: i64 = store.db().query_row("SELECT count(*) FROM page_docs", [], |r| r.get(0)).unwrap();
+        let shares: i64 = store.db().query_row("SELECT count(*) FROM shares", [], |r| r.get(0)).unwrap();
+        assert_eq!((docs, shares), (0, 0));
+        store.restore_page(&c.id).unwrap();
+        assert_eq!(store.page(&c.id).unwrap().parent_id, None);
+
+        // Old trash everywhere, then an organization's whole trash.
+        assert_eq!(store.purge_trash(None, Some(8)).unwrap().len(), 2);
+        assert!(store.org_of_any_page(&elsewhere.id).is_err());
+        store.trash_page(&c.id).unwrap();
+        assert_eq!(store.purge_trash(Some(&other.id), None).unwrap().len(), 0);
+        assert_eq!(store.purge_trash(Some(&org.id), None).unwrap(), [c.id.as_str()]);
+        assert!(store.trash(&org.id).unwrap().is_empty());
     }
 
     #[test]

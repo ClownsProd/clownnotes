@@ -94,6 +94,33 @@ pub fn restore_page(state: &AppState, user: &User, page_id: &str) -> AppResult<P
     state.store.page(page_id)
 }
 
+/// The organization's trash, and whether the user may empty it.
+pub fn trash(state: &AppState, user: &User, org_id: &str) -> AppResult<Trash> {
+    require_org(state, user, org_id)?;
+    Ok(Trash {
+        pages: state.store.trash(org_id)?,
+        keep_days: TRASH_KEEP_DAYS,
+        can_delete: state.store.is_org_owner(user, org_id)?,
+    })
+}
+
+/// Deletes a trashed page for good: for owners and administrators.
+pub fn purge_page(state: &AppState, user: &User, page_id: &str) -> AppResult<()> {
+    let org_id = state.store.org_of_any_page(page_id)?;
+    require_org_owner(state, user, &org_id)?;
+    let gone = state.store.purge_page(page_id)?;
+    state.hub.forget(&gone);
+    Ok(())
+}
+
+/// Deletes everything in the organization's trash for good.
+pub fn empty_trash(state: &AppState, user: &User, org_id: &str) -> AppResult<()> {
+    require_org_owner(state, user, org_id)?;
+    let gone = state.store.purge_trash(Some(org_id), None)?;
+    state.hub.forget(&gone);
+    Ok(())
+}
+
 pub fn page_detail(state: &AppState, user: &User, page_id: &str) -> AppResult<PageDetail> {
     let meta = require_page(state, user, page_id)?;
     Ok(PageDetail {

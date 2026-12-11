@@ -495,6 +495,23 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
+        // This device's copies of pages deleted for good go too.
+        let purged: Vec<(String, String)> = backend
+            .purged_pages(&space)
+            .into_iter()
+            .filter_map(|id| {
+                let key = Doc::Page(id).key();
+                self.space(&space).files.get(&key).cloned().map(|file| (key, file))
+            })
+            .collect();
+        for (key, file) in purged {
+            match self.drive.trash(&file) {
+                Ok(()) | Err(DriveError::Missing) => {
+                    self.space(&space).files.remove(&key);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if stale.is_empty() && blobs.is_empty() {
             return Ok(());
         }
@@ -818,6 +835,31 @@ mod tests {
         assert_eq!(a.backend.request("GET", &file.path(), Vec::new()).0, 404);
         let files: Vec<BlobInfo> = call(&a.backend, "GET", &format!("/api/admin/orgs/{org}/blobs"), ());
         assert!(files.is_empty());
+
+        // A page deleted for good on a goes on b too, and both devices'
+        // copies of it go to Drive's trash.
+        let scratch: PageMeta =
+            call(&a.backend, "POST", &format!("/api/orgs/{org}/pages"), CreatePageRequest { title: Some("Scratch".into()), ..Default::default() });
+        a.write(&scratch.id, "From a.");
+        a.round().unwrap();
+        b.round().unwrap();
+        b.write(&scratch.id, "From a and b.");
+        b.round().unwrap();
+        a.round().unwrap();
+        let name = format!("{}.loro", scratch.id);
+        assert_eq!(drive.copies(&name), (2, 0));
+        b.backend.flush();
+        assert!(b.root.join(&org).join("pages").join(&name).is_file());
+        let _: () = call(&a.backend, "DELETE", &format!("/api/pages/{}", scratch.id), ());
+        let _: () = call(&a.backend, "POST", &format!("/api/pages/{}/purge", scratch.id), ());
+        a.round().unwrap();
+        assert_eq!(drive.copies(&name), (2, 1));
+        b.round().unwrap();
+        assert_eq!(drive.copies(&name), (2, 2));
+        assert_eq!(b.titles(), expected);
+        assert!(call::<Trash>(&b.backend, "GET", &format!("/api/orgs/{org}/trash"), ()).pages.is_empty());
+        assert!(!b.root.join(&org).join("pages").join(&name).exists());
+        a.round().unwrap();
 
         // A third device, and a restart of the first, catch up from Drive.
         let mut c = Device::new(&drive);

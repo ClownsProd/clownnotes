@@ -272,6 +272,17 @@ impl Hub {
         Ok(())
     }
 
+    /// Drops the documents of pages deleted for good, edits not yet saved
+    /// included.
+    pub fn forget(&self, page_ids: &[Id]) {
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        for id in page_ids {
+            if let Some(live) = docs.remove(id) {
+                live.pending.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Snapshots documents with stored updates and forgets the ones nobody
     /// has open. Called periodically and at shutdown.
     pub fn flush(&self) {
