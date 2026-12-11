@@ -653,7 +653,13 @@ mod platform {
 
     use super::{SocketEvent, deliver};
 
-    pub type Outgoing = Sender<String>;
+    /// Messages for the server, and (on Unix) a way to wake the connection's
+    /// thread, which sleeps until the server or the app has something.
+    pub struct Outgoing {
+        queue: Sender<String>,
+        #[cfg(unix)]
+        wake: std::os::unix::net::UnixStream,
+    }
 
     pub async fn request(
         executor: &BackgroundExecutor,
@@ -797,32 +803,139 @@ mod platform {
     }
 
     pub fn send(outgoing: &Outgoing, json: String) -> bool {
-        outgoing.send(json).is_ok()
+        if outgoing.queue.send(json).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            // A full buffer already holds a wake-up.
+            let _ = (&outgoing.wake).write(&[1]);
+        }
+        true
     }
 
     pub fn connect(url: String, events: UnboundedSender<SocketEvent>) -> Outgoing {
-        let (outgoing, queue) = channel::<String>();
+        let (sender, queue) = channel::<String>();
+        #[cfg(unix)]
+        let (outgoing, woken) = {
+            let (wake, woken) = std::os::unix::net::UnixStream::pair().expect("a socket pair can be made");
+            let _ = wake.set_nonblocking(true);
+            (Outgoing { queue: sender, wake }, woken)
+        };
+        #[cfg(not(unix))]
+        let outgoing = Outgoing { queue: sender };
         std::thread::Builder::new()
             .name("clownnotes-sync".into())
             .spawn(move || {
-                run(url, &events, queue);
+                let Ok((socket, _)) = tungstenite::connect(url.as_str()) else {
+                    let _ = events.unbounded_send(SocketEvent::Closed);
+                    return;
+                };
+                #[cfg(unix)]
+                run(socket, &events, queue, woken);
+                #[cfg(not(unix))]
+                run(socket, &events, queue);
                 let _ = events.unbounded_send(SocketEvent::Closed);
             })
             .expect("a thread can be started");
         outgoing
     }
 
-    // One thread both reads and writes: reads time out quickly so queued
-    // messages go out promptly.
-    fn run(url: String, events: &UnboundedSender<SocketEvent>, queue: Receiver<String>) {
-        let Ok((mut socket, _)) = tungstenite::connect(url.as_str()) else { return };
+    type WebSocket = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
+
+    fn tcp(socket: &mut WebSocket) -> Option<&mut std::net::TcpStream> {
+        match socket.get_mut() {
+            MaybeTlsStream::Plain(stream) => Some(stream),
+            MaybeTlsStream::Rustls(stream) => Some(stream.get_mut()),
+            _ => None,
+        }
+    }
+
+    fn would_block(error: &WsError) -> bool {
+        matches!(error, WsError::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+    }
+
+    /// One thread reads and writes, sleeping in `poll` until the server
+    /// sends something or the app wakes it to send: an idle connection (a
+    /// phone with the app in the background) costs no wake-ups.
+    #[cfg(unix)]
+    fn run(mut socket: WebSocket, events: &UnboundedSender<SocketEvent>, queue: Receiver<String>, woken: std::os::unix::net::UnixStream) {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+
+        let Some(stream) = tcp(&mut socket) else { return };
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        let socket_fd = stream.as_raw_fd();
+        if woken.set_nonblocking(true).is_err() || events.unbounded_send(SocketEvent::Opened).is_err() {
+            return;
+        }
+        // Messages written but not yet all handed to the system.
+        let mut unflushed = false;
+        loop {
+            // Everything that has arrived (TLS may hold more than the system does).
+            loop {
+                match socket.read() {
+                    Ok(Message::Text(text)) => deliver(events, text.as_str()),
+                    Ok(Message::Close(_)) => return,
+                    Ok(_) => {}
+                    Err(e) if would_block(&e) => break,
+                    Err(_) => return,
+                }
+            }
+            let mut drained = [0u8; 64];
+            while matches!((&woken).read(&mut drained), Ok(n) if n > 0) {}
+            loop {
+                match queue.try_recv() {
+                    Ok(json) => match socket.write(Message::Text(json.into())) {
+                        Ok(()) => unflushed = true,
+                        Err(e) if would_block(&e) => unflushed = true,
+                        Err(_) => return,
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = socket.close(None);
+                        let _ = socket.flush();
+                        return;
+                    }
+                }
+            }
+            if unflushed {
+                match socket.flush() {
+                    Ok(()) => unflushed = false,
+                    Err(e) if would_block(&e) => {}
+                    Err(_) => return,
+                }
+            }
+            if events.is_closed() {
+                return;
+            }
+            let mut fds = [
+                libc::pollfd { fd: socket_fd, events: libc::POLLIN | if unflushed { libc::POLLOUT } else { 0 }, revents: 0 },
+                libc::pollfd { fd: woken.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: `fds` is a valid array of two pollfd for the call's duration.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, IDLE_POLL_MS) };
+            if ready < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                return;
+            }
+        }
+    }
+
+    /// Wakes up at the latest this often even when nothing happens, to notice
+    /// that the app has gone (it also wakes the thread when it does).
+    #[cfg(unix)]
+    const IDLE_POLL_MS: libc::c_int = 60_000;
+
+    // Elsewhere one thread both reads and writes: reads time out quickly so
+    // queued messages go out promptly.
+    #[cfg(not(unix))]
+    fn run(mut socket: WebSocket, events: &UnboundedSender<SocketEvent>, queue: Receiver<String>) {
         let poll = Some(Duration::from_millis(25));
-        let timeout_set = match socket.get_mut() {
-            MaybeTlsStream::Plain(stream) => stream.set_read_timeout(poll),
-            MaybeTlsStream::Rustls(stream) => stream.get_mut().set_read_timeout(poll),
-            _ => Ok(()),
-        };
-        if timeout_set.is_err() || events.unbounded_send(SocketEvent::Opened).is_err() {
+        let Some(stream) = tcp(&mut socket) else { return };
+        if stream.set_read_timeout(poll).is_err() || events.unbounded_send(SocketEvent::Opened).is_err() {
             return;
         }
         loop {
@@ -844,7 +957,7 @@ mod platform {
                 Ok(Message::Text(text)) => deliver(events, text.as_str()),
                 Ok(Message::Close(_)) => return,
                 Ok(_) => {}
-                Err(WsError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if would_block(&e) => {}
                 Err(_) => return,
             }
             if events.is_closed() {

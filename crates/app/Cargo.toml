@@ -48,6 +48,10 @@ sha2 = "0.11.3"
 # feature puts them into every build.
 rust-embed = { version = "8.14.0", features = ["debug-embed"] }
 
+# The sync connection sleeps in poll() until there is something to do.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Android: GPUI's platform layer from gpui-mobile (vendored, see
 # vendor/gpui-mobile/VENDORED.md) and the NativeActivity glue it runs on.
 [target.'cfg(target_os = "android")'.dependencies]
