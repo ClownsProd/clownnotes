@@ -80,11 +80,16 @@ impl Account {
         self.kind == other.kind && self.server == other.server && self.user == other.user
     }
 
+    /// The server's address without its scheme.
+    pub fn host(&self) -> &str {
+        self.server.split_once("://").map_or(self.server.as_str(), |(_, rest)| rest)
+    }
+
     /// The account's name in menus.
     pub fn label(&self) -> String {
         match self.kind {
             Kind::Server => {
-                let host = self.server.split_once("://").map_or(self.server.as_str(), |(_, rest)| rest);
+                let host = self.host();
                 if self.name.is_empty() { host.to_owned() } else { format!("{} · {host}", self.name) }
             }
             Kind::Local => "Local notes".to_owned(),

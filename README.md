@@ -55,7 +55,7 @@ desktop and browser run the same code.
   file no page uses. Nothing is deleted on its own. Over the API:
   `GET /api/admin/orgs/<id>/blobs` and
   `POST /api/admin/orgs/<id>/blobs/delete` with `{"ids": [...]}`.
-- **Export.** **Export organization (.zip)** in the menu at the top of the
+- **Export.** **Export as .zip** in the organization menu at the top of the
   sidebar downloads everything an organization holds, for any member. The
   zip has one markdown file per page in folders that follow the page tree
   (front matter with the title and dates; links between pages and to files
@@ -85,8 +85,8 @@ desktop and browser run the same code.
 - **Signing in with GitHub** (optional, off unless set up, see Settings).
   There is no sign-up: a GitHub account signs in only to the ClownNotes
   account it was linked to. After signing in with their password, people
-  link their own account from the menu at the top of the sidebar (**Link
-  GitHub account**) and can unlink it there; administrators see the linked
+  link their own account from the account menu at the bottom of the sidebar
+  (**Link GitHub account**) and can unlink it there; administrators see the linked
   login in **Administration** and can unlink it too. Passwords keep working,
   so unlinking never locks anyone out. The desktop app opens the sign-in in
   the system browser and waits for it to finish.
@@ -96,8 +96,8 @@ desktop and browser run the same code.
   desktop app keeps the notes on each computer and syncs them through the
   person's own Google Drive (see [Google Drive](#google-drive)).
 - **Accounts.** The app keeps several servers signed in at once, besides the
-  local notes and Google Drive: the menu at the top of the sidebar lists
-  them under **Accounts**. Each one opens again on the organization and page
+  local notes and Google Drive: the account menu at the bottom of the
+  sidebar lists them. Each one opens again on the organization and page
   it was left on. **Add account…** signs in to another server, and the
   sign-in screen offers the accounts already on the device. **Sign out**
   removes only the account that is open. A browser client served by its own
@@ -108,8 +108,8 @@ desktop and browser run the same code.
   page for anyone who may see it. The desktop app reopens the last page.
 - **Agents (MCP).** `POST /mcp` speaks the Model Context Protocol over HTTP.
   An agent acts as the person whose API token it presents.
-- **Light and dark.** The look follows the system; the menu at the top of the
-  sidebar has a fixed choice.
+- **Light and dark.** The look follows the system; the sun/moon button at
+  the bottom of the sidebar switches to light, dark, and back to the system.
 
 There is no billing, no telemetry and no call to any outside service: fonts
 and icons are served by your own server. (GitHub sign-in, when you turn it
@@ -190,7 +190,7 @@ a trusted network.
 ### First steps
 
 1. Sign in as the administrator.
-2. Open the menu at the top of the sidebar → **Administration**.
+2. Open the account menu at the bottom of the sidebar → **Administration**.
 3. Add people, create an organization, and add its members.
 
 ### The browser app on another host
@@ -238,10 +238,10 @@ in files on this computer. Pages, notes, whiteboards, the page tree, the
 trash, links between pages, search, the graph and pictures all work as with a
 server; accounts, public links, page history, publishing, import and export
 and agents (MCP) need a server and are left out. The app reopens local notes
-on the next start until **Close local notes** in the menu at the top of the
-sidebar.
+on the next start until **Close local notes** in the account menu at the
+bottom of the sidebar.
 
-**Files** in the same menu lists the uploaded files with the pages that use
+**Files** in the menu at the top of the sidebar lists the uploaded files with the pages that use
 them, and deletes the ones you tick (**Select unused** ticks the files no
 page uses).
 
@@ -295,7 +295,8 @@ Drive sync in the browser app is planned.
 
 ## Agents over MCP
 
-1. In the app, open the sidebar menu → **API tokens for agents** and create a
+1. In the app, open the account menu at the bottom of the sidebar → **API
+   tokens for agents** and create a
    token. It is shown once.
 2. Point the agent at `https://your-server/mcp` with the token as a Bearer
    credential. For Claude Code:

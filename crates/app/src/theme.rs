@@ -27,6 +27,34 @@ impl Choice {
         }
     }
 
+    /// The choice on its own, as the theme button's tooltip names the next one.
+    pub fn name(self) -> &'static str {
+        match self {
+            Choice::System => "same as system",
+            Choice::Light => "light",
+            Choice::Dark => "dark",
+        }
+    }
+
+    /// The theme button's icon.
+    pub fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName;
+        match self {
+            Choice::System => IconName::SunMoon,
+            Choice::Light => IconName::Sun,
+            Choice::Dark => IconName::Moon,
+        }
+    }
+
+    /// What the theme button turns it into.
+    pub fn next(self) -> Choice {
+        match self {
+            Choice::System => Choice::Light,
+            Choice::Light => Choice::Dark,
+            Choice::Dark => Choice::System,
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Choice::System => "system",

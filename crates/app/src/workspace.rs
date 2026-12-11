@@ -79,8 +79,10 @@ impl Render for DraggedPage {
 pub struct Workspace {
     api: Api,
     me: User,
-    /// The account this is, when the menu offers switching to others.
-    account: Option<Account>,
+    /// The account this is, shown at the bottom of the sidebar.
+    account: Account,
+    /// Whether the account menu offers the other accounts on this device.
+    can_switch: bool,
     orgs: Vec<Org>,
     org: Option<Org>,
     pages: Vec<PageMeta>,
@@ -125,7 +127,8 @@ impl Workspace {
         api: Api,
         me: MeResponse,
         route: Route,
-        account: Option<Account>,
+        account: Account,
+        can_switch: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -163,6 +166,7 @@ impl Workspace {
             api,
             me: me.user,
             account,
+            can_switch,
             orgs: me.orgs,
             org,
             pages: Vec::new(),
@@ -963,15 +967,13 @@ impl Workspace {
         let org_name: SharedString =
             self.org.as_ref().map_or_else(|| "No organization".into(), |org| org.name.clone().into());
         let orgs = self.orgs.clone();
-        let is_admin = self.me.is_admin;
+        let current = self.org.as_ref().map(|org| org.id.clone());
         let has_org = self.org.is_some();
-        let github = self.github;
-        let github_login = self.me.github_login.clone();
-        // Local notes have no server: no accounts, sharing, import or export.
+        // Local notes have no server: no sharing, import or export.
         let local = self.api.is_local();
-        let drive = local && self.sync.state != SyncState::Off;
-        let account = self.account.clone();
 
+        // The organization: which one, and what can be done with all of it.
+        // The person's own things are in the account menu at the bottom.
         let org_switcher = Button::new("org-switcher")
             .ghost()
             .label(org_name)
@@ -979,124 +981,53 @@ impl Workspace {
             .dropdown_menu({
                 let view = view.clone();
                 move |mut menu, window, _| {
-                    // The accounts on this device, read when the menu opens.
-                    if let Some(current) = &account {
-                        menu = menu.label("Accounts");
-                        for other in accounts::offered_here() {
-                            let open = other.same(current);
-                            let label = other.label();
-                            menu = menu.item(PopupMenuItem::new(label).checked(open).on_click(window.listener_for(
-                                &view,
-                                move |_, _, _, cx| {
-                                    if !open {
-                                        cx.emit(SwitchAccount { to: Some(other.clone()) });
-                                    }
-                                },
-                            )));
-                        }
-                        menu = menu
-                            .item(PopupMenuItem::new("Add account…").on_click(window.listener_for(
-                                &view,
-                                |_, _, _, cx| cx.emit(SwitchAccount { to: None }),
-                            )))
-                            .separator();
-                    }
                     for org in &orgs {
+                        let open = current.as_ref() == Some(&org.id);
                         let org = org.clone();
-                        menu = menu.item(PopupMenuItem::new(org.name.clone()).on_click(window.listener_for(
-                            &view,
-                            move |this, _, window, cx| this.select_org(org.clone(), window, cx),
-                        )));
+                        menu = menu.item(PopupMenuItem::new(org.name.clone()).checked(open).on_click(
+                            window.listener_for(&view, move |this, _, window, cx| this.select_org(org.clone(), window, cx)),
+                        ));
+                    }
+                    if !has_org {
+                        return menu;
                     }
                     if !orgs.is_empty() {
                         menu = menu.separator();
                     }
-                    if is_admin {
-                        menu = menu.item(PopupMenuItem::new("Administration").on_click(
-                            window.listener_for(&view, |this, _, window, cx| this.open_admin(window, cx)),
-                        ));
-                    }
-                    if has_org {
-                        menu = menu.item(PopupMenuItem::new("Trash").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| {
-                                if let Some(org) = this.org.clone() {
-                                    crate::trash::open_trash_dialog(this.api.clone(), org, window, cx);
-                                }
-                            },
-                        )));
-                    }
+                    menu = menu.item(PopupMenuItem::new("Trash").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| {
+                            if let Some(org) = this.org.clone() {
+                                crate::trash::open_trash_dialog(this.api.clone(), org, window, cx);
+                            }
+                        },
+                    )));
                     // Local notes have no administration, but their files.
-                    if has_org && local {
-                        menu = menu.item(PopupMenuItem::new("Files").on_click(
+                    if local {
+                        return menu.item(PopupMenuItem::new("Files").on_click(
                             window.listener_for(&view, |this, _, window, cx| this.open_admin(window, cx)),
                         ));
                     }
-                    if has_org && !local {
-                        menu = menu.item(PopupMenuItem::new("Import…").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| {
-                                if let Some(org) = this.org.clone() {
-                                    crate::importer::import_into(this.api.clone(), org, None, window, cx);
-                                }
-                            },
-                        )))
-                        .item(PopupMenuItem::new("Export organization (.zip)").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| this.export_org(window, cx),
-                        )))
-                        .item(PopupMenuItem::new("Publish as documentation…").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| {
-                                if let Some(org) = this.org.clone() {
-                                    crate::publish::open_publish_dialog(this.api.clone(), org, window, cx);
-                                }
-                            },
-                        )));
-                    }
-                    let chosen = theme::choice();
-                    for choice in theme::Choice::ALL {
-                        menu = menu.item(
-                            PopupMenuItem::new(choice.label())
-                                .checked(choice == chosen)
-                                .on_click(move |_, window, cx| theme::choose(choice, window, cx)),
-                        );
-                    }
-                    menu = menu.separator();
-                    menu.when(!local, |menu| {
-                        menu.item(PopupMenuItem::new("API tokens for agents").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
-                        )))
-                    })
-                    .when(github, |menu| match &github_login {
-                        None => menu.item(PopupMenuItem::new("Link GitHub account").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| this.link_github(window, cx),
-                        ))),
-                        Some(login) => menu.item(
-                            PopupMenuItem::new(format!("GitHub: @{login} · Unlink")).on_click(window.listener_for(
-                                &view,
-                                |this, _, window, cx| this.unlink_github(window, cx),
-                            )),
-                        ),
-                    })
-                    .when(!local, |menu| {
-                        menu.item(PopupMenuItem::new("Change password").on_click(window.listener_for(
-                            &view,
-                            |this, _, window, cx| crate::admin::open_password_dialog(this.api.clone(), window, cx),
-                        )))
-                    })
-                    .item(
-                        PopupMenuItem::new(if drive {
-                            "Sign out of Google Drive"
-                        } else if local {
-                            "Close local notes"
-                        } else {
-                            "Sign out"
-                        })
-                            .on_click(window.listener_for(&view, |this, _, window, cx| this.sign_out(window, cx))),
-                    )
+                    menu.item(PopupMenuItem::new("Import…").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| {
+                            if let Some(org) = this.org.clone() {
+                                crate::importer::import_into(this.api.clone(), org, None, window, cx);
+                            }
+                        },
+                    )))
+                    .item(PopupMenuItem::new("Export as .zip").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| this.export_org(window, cx),
+                    )))
+                    .item(PopupMenuItem::new("Publish as documentation…").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| {
+                            if let Some(org) = this.org.clone() {
+                                crate::publish::open_publish_dialog(this.api.clone(), org, window, cx);
+                            }
+                        },
+                    )))
                 }
             });
 
@@ -1157,6 +1088,126 @@ impl Workspace {
             })
             .child(list)
             .child(self.render_status(cx))
+            .child(self.render_account(cx))
+    }
+
+    /// The bottom row: who is signed in where, with the menu for switching
+    /// accounts and for the person's own settings, and the theme.
+    fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let (name, place): (SharedString, Option<SharedString>) = match self.account.kind {
+            // The user name, as the menu names accounts (display names repeat).
+            accounts::Kind::Server => (self.account.name.clone().into(), Some(self.account.host().into())),
+            accounts::Kind::Local => ("Local notes".into(), None),
+            accounts::Kind::Drive => ("Google Drive".into(), Some(self.account.name.clone().into())),
+        };
+        let account = self.account.clone();
+        let can_switch = self.can_switch;
+        let is_admin = self.me.is_admin;
+        let github = self.github;
+        let github_login = self.me.github_login.clone();
+        let local = self.api.is_local();
+        let sign_out = match self.account.kind {
+            accounts::Kind::Server => "Sign out",
+            accounts::Kind::Local => "Close local notes",
+            accounts::Kind::Drive => "Sign out of Google Drive",
+        };
+        let theme = theme::choice();
+
+        let button = Button::new("account-menu")
+            .ghost()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(IconName::CircleUser).text_color(cx.theme().muted_foreground))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .child(div().w_full().truncate().text_sm().child(name))
+                            .when_some(place, |this, place| {
+                                this.child(
+                                    div().w_full().truncate().text_xs().text_color(cx.theme().muted_foreground).child(place),
+                                )
+                            }),
+                    )
+                    .child(Icon::new(IconName::ChevronsUpDown).small().text_color(cx.theme().muted_foreground)),
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, window, _| {
+                // The accounts on this device, read when the menu opens.
+                if can_switch {
+                    for other in accounts::offered_here() {
+                        let open = other.same(&account);
+                        menu = menu.item(PopupMenuItem::new(other.label()).checked(open).on_click(window.listener_for(
+                            &view,
+                            move |_, _, _, cx| {
+                                if !open {
+                                    cx.emit(SwitchAccount { to: Some(other.clone()) });
+                                }
+                            },
+                        )));
+                    }
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Add account…")
+                                .on_click(window.listener_for(&view, |_, _, _, cx| cx.emit(SwitchAccount { to: None }))),
+                        )
+                        .separator();
+                }
+                menu.when(is_admin, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Administration")
+                            .on_click(window.listener_for(&view, |this, _, window, cx| this.open_admin(window, cx))),
+                    )
+                })
+                .when(!local, |menu| {
+                    menu.item(PopupMenuItem::new("API tokens for agents").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
+                    )))
+                })
+                .when(github, |menu| match &github_login {
+                    None => menu.item(
+                        PopupMenuItem::new("Link GitHub account")
+                            .on_click(window.listener_for(&view, |this, _, window, cx| this.link_github(window, cx))),
+                    ),
+                    Some(login) => menu.item(
+                        PopupMenuItem::new(format!("GitHub: @{login} · Unlink"))
+                            .on_click(window.listener_for(&view, |this, _, window, cx| this.unlink_github(window, cx))),
+                    ),
+                })
+                .when(!local, |menu| {
+                    menu.item(PopupMenuItem::new("Change password").on_click(window.listener_for(
+                        &view,
+                        |this, _, window, cx| crate::admin::open_password_dialog(this.api.clone(), window, cx),
+                    )))
+                })
+                .when(is_admin || !local, |menu| menu.separator())
+                .item(
+                    PopupMenuItem::new(sign_out)
+                        .on_click(window.listener_for(&view, |this, _, window, cx| this.sign_out(window, cx))),
+                )
+            });
+
+        h_flex()
+            .px_1()
+            .pb_1()
+            .gap_1()
+            .items_center()
+            .child(div().flex_1().min_w_0().child(button))
+            .child(
+                Button::new("theme")
+                    .ghost()
+                    .small()
+                    .icon(theme.icon())
+                    .tooltip(format!("{} (click for {})", theme.label(), theme.next().name()))
+                    .on_click(move |_, window, cx| theme::choose(theme.next(), window, cx)),
+            )
     }
 
     /// The line at the bottom of the sidebar: how the notes are kept in step.
@@ -1200,7 +1251,6 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| this.sign_in_to_google(window, cx))),
                         )
                     })
-                    .when(!signed_out, |this| this.child(div().truncate().child(self.me.display_name.clone()))),
             )
             .when_some(detail, |this, detail| this.child(div().child(detail)))
     }

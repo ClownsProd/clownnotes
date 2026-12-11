@@ -411,10 +411,10 @@ impl ClownApp {
         accounts::remember(&account);
         self.adding_from = None;
         // A client served by its server stays with it: nothing to switch to.
-        let switcher = (!self.server_is_fixed).then(|| account.clone());
-        self.account = Some(account);
+        let can_switch = !self.server_is_fixed;
+        self.account = Some(account.clone());
         let route = std::mem::take(&mut self.route);
-        let workspace = cx.new(|cx| Workspace::new(api, me, route, switcher, window, cx));
+        let workspace = cx.new(|cx| Workspace::new(api, me, route, account, can_switch, window, cx));
         self._subscription = Some(cx.subscribe_in(&workspace, window, |this, _, event: &SignedOut, window, cx| {
             let account = this.account.clone();
             this.leave(cx);
