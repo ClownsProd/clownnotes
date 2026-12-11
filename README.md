@@ -48,6 +48,12 @@ desktop and browser run the same code.
   owners and administrators switch it on and off; members see the link.
   Switching it off kills the link; publishing again makes a new one. Search
   engines do not list it, as the app draws the pages itself.
+- **Pictures and files.** Paste a picture (a screenshot, an image copied in
+  a chat or an image viewer) or drop files from the file manager onto a
+  page: pictures and videos show in the note, other files become links. On
+  a whiteboard each one becomes a card where it was dropped. Or type `/`
+  and choose **Image or video** or **File** to pick them (on a phone, in the
+  system's file picker).
 - **Uploaded files.** **Administration → Files** lists every file uploaded
   to an organization with its size and the pages that show it, in a note or
   on a whiteboard; files used only by pages in the trash are marked as such.
@@ -130,7 +136,7 @@ last. Locally: `scripts/build-android.sh` (needs the Android SDK, NDK r27
 and `cargo-ndk`).
 
 Not built yet: an iOS app (not planned for now), editing that hides the markdown markers while you type inside a block,
-moving or resizing drawings (they can be erased), attachments and images.
+moving or resizing drawings (they can be erased).
 Public links show the page as it was when opened; they do not follow live
 edits until reloaded.
 
