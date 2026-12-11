@@ -21,6 +21,14 @@ type_text() {
   adb shell input text "'${1// /%s}'"
 }
 
+# Start only once the device has finished starting: Android restarts the
+# activities of an app opened before the user is unlocked.
+for _ in $(seq 60); do
+  adb shell dumpsys user 2>/dev/null | grep -q RUNNING_UNLOCKED && break
+  sleep 2
+done
+sleep 10
+
 ADB_TIMEOUT=300 adb install -r "$apk"
 # Stop at once when the device is gone (an emulator crash) instead of
 # timing out on every later step.
@@ -52,6 +60,7 @@ shot signed-in
 # Typing through the soft keyboard: tap the middle of the screen (the page
 # list, or the editor on a wide screen) and type.
 size=$(adb shell wm size | grep -oE '[0-9]+x[0-9]+' | tail -1)
+size=${size:-320x640}
 w=${size%x*} h=${size#*x}
 adb shell input tap $((w / 2)) $((h / 3))
 sleep 3
