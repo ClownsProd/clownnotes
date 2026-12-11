@@ -28,6 +28,10 @@ use crate::ui::{self, PagePicker, Picked};
 
 pub(crate) const SETTING_ORG: &str = "org";
 const SIDEBAR_WIDTH: f32 = 272.;
+/// How often the connection to the server is checked while the window is in front.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+/// How long the server has to answer a ping.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CONTEXT: &str = "Workspace";
 
@@ -101,6 +105,9 @@ pub struct Workspace {
     picker: Option<(Entity<PagePicker>, Subscription)>,
     socket: Option<Socket>,
     connected: bool,
+    /// Counts what the connection has brought, so that a ping can tell
+    /// whether it still works.
+    heard: u64,
     search: Entity<InputState>,
     hits: Option<Vec<SearchHit>>,
     /// Whether the server offers signing in with GitHub (and so linking).
@@ -115,6 +122,8 @@ pub struct Workspace {
     _graph_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _socket_task: Option<Task<()>>,
+    _ping_task: Option<Task<()>>,
+    _heartbeat: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _drop_task: Task<()>,
 }
@@ -179,6 +188,7 @@ impl Workspace {
             picker: None,
             socket: None,
             connected: false,
+            heard: 0,
             search,
             hits: None,
             github: false,
@@ -190,6 +200,8 @@ impl Workspace {
             _graph_events: None,
             _subscriptions,
             _socket_task: None,
+            _ping_task: None,
+            _heartbeat: None,
             _search_task: None,
             _drop_task,
         };
@@ -197,6 +209,8 @@ impl Workspace {
         this.reload_pages(window, cx);
         if this.api.is_local() {
             this.watch_sync(window, cx);
+        } else {
+            this.watch_connection(window, cx);
         }
         let api = this.api.clone();
         cx.spawn(async move |this, cx| {
@@ -324,6 +338,57 @@ impl Workspace {
         }));
     }
 
+    /// A connection can end without a word: the phone was in the
+    /// background, Wi-Fi gave way to mobile data. Edits sent into it would
+    /// wait for the next reconnect, so the connection is checked when the
+    /// window comes back and every half minute while it is in front.
+    fn watch_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_connection(window, cx);
+            }
+        }));
+        self._heartbeat = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HEARTBEAT).await;
+                let checked = this.update_in(cx, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.check_connection(window, cx);
+                    }
+                });
+                if checked.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Pings the server and connects again if no answer comes.
+    fn check_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected {
+            // Between two attempts: make the next one now.
+            if self.socket.is_none() {
+                self.connect(window, cx);
+            }
+            return;
+        }
+        let heard = self.heard;
+        self.send(ClientMsg::Ping);
+        self._ping_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PING_TIMEOUT).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.connected && this.heard == heard {
+                    log::info!("sync: the server did not answer; connecting again");
+                    // The page tree and the open page catch up on connect,
+                    // and the open page sends what the server is missing.
+                    this.connected = false;
+                    this.connect(window, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn send(&self, msg: ClientMsg) {
         if let Some(socket) = &self.socket {
             socket.send(&msg);
@@ -331,6 +396,7 @@ impl Workspace {
     }
 
     fn on_socket(&mut self, event: SocketEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.heard += 1;
         match event {
             SocketEvent::Opened => {
                 let was_connected = std::mem::replace(&mut self.connected, true);

@@ -13,15 +13,38 @@ android {
         // Android 10 and newer.
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI sets both: the run number (each APK installs over the last) and
+        // the tag's version.
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("ANDROID_VERSION_NAME") ?: "0.1.0"
         // The library NativeActivity loads: libclown_app.so.
         manifestPlaceholders["nativeLibraryName"] = "clown_app"
+    }
+
+    // The release key, when the build has it (CI decodes it from the
+    // repository secrets; see .github/workflows/android.yml). Debug builds
+    // are signed with it too, so a newer APK from CI installs over the one
+    // on the phone and keeps its notes; without it each CI machine's own
+    // debug key would make the phone refuse the update.
+    val keystore = System.getenv("ANDROID_KEYSTORE_FILE")?.let(::file)?.takeIf { it.exists() }
+    signingConfigs {
+        if (keystore != null) {
+            create("clownnotes") {
+                storeFile = keystore
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("clownnotes")?.let { signingConfig = it }
+        }
+        debug {
+            signingConfigs.findByName("clownnotes")?.let { signingConfig = it }
         }
     }
 

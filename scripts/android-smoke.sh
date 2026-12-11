@@ -34,7 +34,7 @@ ADB_TIMEOUT=300 adb install -r "$apk"
 # timing out on every later step.
 alive() { adb get-state >/dev/null 2>&1 || { echo "device is gone"; exit 1; }; }
 adb logcat -c
-adb shell am start -n org.clwn.clownnotes/dev.gpui.mobile.GpuiActivity
+adb shell am start -n org.clwn.clownnotes/.MainActivity
 sleep 20
 shot start
 adb shell dumpsys window | grep -E 'mCurrentFocus|mInputMethod' > "$out/focus.txt" || true
@@ -119,7 +119,7 @@ shot keyboard-again
 # Background and back.
 adb shell input keyevent KEYCODE_HOME
 sleep 5
-adb shell am start -n org.clwn.clownnotes/dev.gpui.mobile.GpuiActivity
+adb shell am start -n org.clwn.clownnotes/.MainActivity
 sleep 8
 shot resumed
 
@@ -131,11 +131,37 @@ shot landscape
 adb shell settings put system user_rotation 0
 sleep 4
 
+# A change no manifest can declare (a system overlay; on Android 12+ new
+# wallpaper colours are one) recreates the activity. GPUI cannot start
+# again in the process, so the app opens again in a new one, on the page it
+# showed.
+pid_before=$(adb shell pidof org.clwn.clownnotes | tr -d '\r')
+navbar=$(adb shell cmd overlay list | tr -d '\r' | grep -oE '\[x\] com\.android\.internal\.systemui\.navbar\.[a-z]+' | head -1 | cut -d' ' -f2)
+other=com.android.internal.systemui.navbar.gestural
+[[ $navbar == *gestural ]] && other=com.android.internal.systemui.navbar.threebutton
+echo "navigation bar overlay: ${navbar:-none}; switching to $other"
+adb shell cmd overlay enable-exclusive --category "$other"
+sleep 15
+pid_after=$(adb shell pidof org.clwn.clownnotes | tr -d '\r')
+shot recreated
+if [[ -n $pid_after && $pid_after != "$pid_before" ]]; then
+  check recreated "opened again (pid $pid_before -> $pid_after)"
+elif [[ -n $pid_after ]]; then
+  check recreated "same process (not recreated?)"
+else
+  check recreated APP-CLOSED
+fi
+adb shell dumpsys window | grep -E 'mCurrentFocus' | tee -a "$out/focus.txt" | grep -q 'org.clwn.clownnotes/.*MainActivity' \
+  && check recreated-in-front yes || check recreated-in-front NO
+adb logcat -d > "$out/logcat-recreated.txt"
+[[ -n $navbar ]] && adb shell cmd overlay enable-exclusive --category "$navbar"
+sleep 12
+
 # A fresh start on a phone in dark mode is dark at once (no rotation needed).
 adb shell cmd uimode night yes
 adb shell am force-stop org.clwn.clownnotes
 sleep 2
-adb shell am start -n org.clwn.clownnotes/dev.gpui.mobile.GpuiActivity
+adb shell am start -n org.clwn.clownnotes/.MainActivity
 sleep 12
 shot dark-start
 adb shell cmd uimode night no

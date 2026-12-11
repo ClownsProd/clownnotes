@@ -129,6 +129,15 @@ fn android_main(app: android_activity::AndroidApp) {
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("clownnotes"),
     );
     jni::install_panic_hook();
+    // GPUI cannot start a second time in a process. A recreated activity
+    // (a change the manifest cannot declare) may begin here before the old
+    // one's exit below ends the process: leave quietly, and MainActivity's
+    // RestartActivity opens the app in a new process.
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::info!("android_main: GPUI already ran in this process, exiting");
+        std::process::exit(0);
+    }
     // A panic ends the process: GPUI cannot start again in it, and a process
     // without its UI thread would leave the next start of the app stuck.
     let log_panic = std::panic::take_hook();

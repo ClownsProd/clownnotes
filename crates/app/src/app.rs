@@ -41,8 +41,9 @@ pub struct ClownApp {
     /// While adding an account: the one left for it, to return to on Cancel.
     adding_from: Option<Account>,
     _subscription: Option<Subscription>,
-    /// Saves local notes once more when the app quits.
-    _on_quit: Option<Subscription>,
+    /// Saves local notes at once when the app quits or goes to the
+    /// background (Android may end it there without a word).
+    _saving: Vec<Subscription>,
 }
 
 impl ClownApp {
@@ -82,7 +83,7 @@ impl ClownApp {
             account: None,
             adding_from: None,
             _subscription: None,
-            _on_quit: None,
+            _saving: Vec::new(),
         }
     }
 
@@ -176,11 +177,7 @@ impl ClownApp {
         match crate::local::LocalBackend::open_default() {
             Ok(backend) => {
                 net::save_setting(SETTING_MODE, Some("local"));
-                let saver = backend.clone();
-                self._on_quit = Some(cx.on_app_quit(move |_, _| {
-                    saver.flush();
-                    async {}
-                }));
+                self.keep_saving(&backend, window, cx);
                 let api = Api::local(backend, cx.background_executor().clone());
                 cx.spawn_in(window, async move |this, cx| {
                     let me = api.get::<MeResponse>("/api/me").await;
@@ -200,6 +197,27 @@ impl ClownApp {
         self.show_login(Some("Local notes are only in the desktop app for now.".into()), window, cx);
     }
 
+    /// Writes local notes to disk when the app quits, and when its window
+    /// stops being the active one: on a phone that is going to the
+    /// background, after which the system may end the app at any time.
+    /// (Otherwise they are written every half second.)
+    #[cfg(not(target_family = "wasm"))]
+    fn keep_saving(&mut self, backend: &std::sync::Arc<crate::local::LocalBackend>, window: &mut Window, cx: &mut Context<Self>) {
+        let on_quit = backend.clone();
+        let on_pause = backend.clone();
+        self._saving = vec![
+            cx.on_app_quit(move |_, _| {
+                on_quit.flush();
+                async {}
+            }),
+            cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    on_pause.flush();
+                }
+            }),
+        ];
+    }
+
     /// Opens notes synced through Google Drive: the signed-in account's
     /// copy on this computer, at once, while sync catches up in the
     /// background. The first time on this computer, the notes are first
@@ -210,7 +228,7 @@ impl ClownApp {
             use crate::{google, sync};
             let leave = |this: &mut Self, message: String, window: &mut Window, cx: &mut Context<Self>| {
                 net::save_setting(SETTING_MODE, None);
-                this._on_quit = None;
+                this._saving.clear();
                 this.show_login(Some(message), window, cx);
             };
             let signed_in = (google::client(), net::load_setting(sync::SETTING_REFRESH), sync::saved_account());
@@ -235,11 +253,7 @@ impl ClownApp {
             });
             let drive = std::sync::Arc::new(crate::drive::DriveHttp::new(client.clone(), refresh, None));
             backend.set_sync(sync::start(&backend, &root, drive, client, account));
-            let saver = backend.clone();
-            self._on_quit = Some(cx.on_app_quit(move |_, _| {
-                saver.flush();
-                async {}
-            }));
+            self.keep_saving(&backend, window, cx);
             let ready = !backend.spaces().is_empty();
             if !ready {
                 self.screen = Screen::Starting("Loading your notes from Google Drive…".into());
@@ -303,7 +317,7 @@ impl ClownApp {
         }
         self.screen = Screen::Starting("Opening…".into());
         self._subscription = None;
-        self._on_quit = None;
+        self._saving.clear();
         crate::media::clear_source(cx);
         cx.notify();
     }

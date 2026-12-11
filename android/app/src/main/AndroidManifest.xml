@@ -18,12 +18,13 @@
         android:theme="@style/AppTheme"
     >
         <!-- gpui-mobile's NativeActivity with an InputConnection for the
-             soft keyboard. It loads lib${nativeLibraryName}.so. -->
-        <!-- configChanges lists every change: the activity is never
-             recreated for one (GPUI lives once per process and follows
-             size, density and dark mode itself). -->
+             soft keyboard (MainActivity adds opening again after a change
+             that recreates it; see there). It loads lib${nativeLibraryName}.so. -->
+        <!-- configChanges lists every change that can be declared: the
+             activity is not recreated for those (GPUI lives once per
+             process and follows size, density and dark mode itself). -->
         <activity
-            android:name="dev.gpui.mobile.GpuiActivity"
+            android:name="org.clwn.clownnotes.MainActivity"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|layoutDirection|fontScale|density|colorMode|fontWeightAdjustment|grammaticalGender"
             android:exported="true"
             android:launchMode="singleTask"
@@ -36,6 +37,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Opens the app again once its old process has ended. -->
+        <activity
+            android:name="org.clwn.clownnotes.RestartActivity"
+            android:process=":restart"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+        />
         <activity
             android:name="dev.gpui.mobile.GpuiPathPicker"
             android:exported="false"
