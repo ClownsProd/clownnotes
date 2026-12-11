@@ -74,4 +74,6 @@ dependencies {
     implementation("androidx.core:core-splashscreen:1.0.1")
     // FileProvider: MainActivity hands the app's files to other apps.
     implementation("androidx.core:core:1.13.1")
+    // Google Drive: access tokens from Google Play services (GoogleAuth).
+    implementation("com.google.android.gms:play-services-auth:21.6.0")
 }

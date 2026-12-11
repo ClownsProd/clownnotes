@@ -17,6 +17,9 @@
 //! with `CLOWN_GOOGLE_AUTH_URL`, `CLOWN_GOOGLE_TOKEN_URL` and
 //! `CLOWN_GOOGLE_API_URL`.
 
+// The browser sign-in is the desktop's: on Android Google Play services signs in.
+#![cfg_attr(target_os = "android", allow(dead_code))]
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +80,49 @@ pub fn client() -> Option<Client> {
 pub fn built_in() -> Option<Client> {
     let id = option_env!("CLOWN_GOOGLE_CLIENT_ID").filter(|id| !id.is_empty())?;
     Some(Client { id: id.to_owned(), secret: option_env!("CLOWN_GOOGLE_CLIENT_SECRET").unwrap_or_default().to_owned() })
+}
+
+/// Where Drive's access tokens come from.
+#[derive(Clone, Debug)]
+pub enum Grant {
+    /// The desktop app: an installed-app client and the refresh token its
+    /// browser sign-in gave.
+    Refresh { client: Client, token: String },
+    /// Android: Google Play services hands out tokens for this account (its
+    /// address; empty before the first sign-in has said whose it is).
+    #[cfg(target_os = "android")]
+    Phone { email: String },
+}
+
+/// How long a token from Play services is used: Google's last an hour, and
+/// Play services hands out the same one until then.
+#[cfg(target_os = "android")]
+const PHONE_TOKEN_LIFE: Duration = Duration::from_secs(45 * 60);
+
+impl Grant {
+    /// A fresh access token and when to stop using it. `stale` is one Drive
+    /// turned down, which Play services must forget before handing out
+    /// another.
+    pub fn access_token(&self, stale: Option<&str>) -> Result<(String, Instant), AuthError> {
+        match self {
+            Grant::Refresh { client, token } => {
+                let _ = stale;
+                refresh(client, token)
+            }
+            #[cfg(target_os = "android")]
+            Grant::Phone { email } => {
+                use crate::google_android::{self as phone, Failure};
+                if let Some(stale) = stale {
+                    phone::clear_token(stale);
+                }
+                match phone::authorize(Some(email).filter(|e| !e.is_empty()).map(String::as_str), false) {
+                    Ok(token) => Ok((token, Instant::now() + PHONE_TOKEN_LIFE)),
+                    Err(Failure::NeedsSignIn) => Err(AuthError::Revoked),
+                    Err(failure) => Err(AuthError::Other(failure.to_string())),
+                }
+            }
+        }
+    }
 }
 
 /// What a finished sign-in gives.

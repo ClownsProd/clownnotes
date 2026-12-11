@@ -889,6 +889,8 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let started = api.post::<Started>("/api/sync/sign-in", &()).await;
             let _ = this.update_in(cx, |this, window, cx| match started {
+                // On Android Google shows its own screens: no address.
+                Ok(started) if started.url.is_empty() => {}
                 Ok(started) => net::navigate(&started.url, cx),
                 Err(error) => this.fail(error, window, cx),
             });

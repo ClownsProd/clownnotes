@@ -58,3 +58,5 @@ libc = "0.2"
 gpui-mobile = { path = "../../vendor/gpui-mobile", features = ["clipboard", "url_launcher"] }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
+# Calls into GoogleAuth.java (Drive sign-in); the version gpui-mobile uses.
+jni = "0.22"

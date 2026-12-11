@@ -222,6 +222,8 @@ impl LoginView {
     /// Keeps the Google client typed in, or forgets it when the field is
     /// left empty (the built-in one is used then).
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    // Android signs in through Google Play services, with no client to choose.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn save_google_client(&self, cx: &App) {
         if !self.show_google_client {
             return;
@@ -236,6 +238,59 @@ impl LoginView {
     /// learns which account it is and opens its notes.
     #[cfg(not(target_family = "wasm"))]
     fn sign_in_with_google(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        return self.sign_in_with_google_on_android(window, cx);
+        #[cfg(not(target_os = "android"))]
+        self.sign_in_with_google_in_browser(window, cx);
+    }
+
+    /// Android: Google Play services shows Google's account chooser and
+    /// consent, and hands out an access token; then the account is learnt
+    /// from Drive and its notes open.
+    #[cfg(target_os = "android")]
+    fn sign_in_with_google_on_android(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::drive::{Drive as _, DriveHttp};
+        use crate::google::Grant;
+        use crate::google_android::{self as phone, Failure};
+        use crate::sync;
+        self.cancel = None;
+        self.waiting_for = "Google";
+        self.error = None;
+        let (answer, answered) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            // `None`: the person closed Google's screens; nothing to say.
+            let outcome = match phone::authorize(None, true) {
+                Ok(token) => {
+                    let expires = std::time::Instant::now() + Duration::from_secs(45 * 60);
+                    let drive = DriveHttp::new(Grant::Phone { email: String::new() }, Some((token, expires)));
+                    drive.about().map_err(|e| Some(e.to_string()))
+                }
+                Err(Failure::Cancelled) => Err(None),
+                Err(failure) => Err(Some(failure.to_string())),
+            };
+            let _ = answer.send(outcome);
+        });
+        self.waiting = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = answered.await.unwrap_or_else(|_| Err(Some("The sign-in stopped.".into())));
+            let _ = this.update(cx, |this, cx| {
+                this.waiting = None;
+                match outcome {
+                    Ok(account) => {
+                        sync::save_account(Some(&account));
+                        cx.emit(OpenDrive);
+                    }
+                    Err(error) => this.error = error,
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The desktop app: Google's sign-in page in the system browser, which
+    /// comes back to a port on this computer.
+    #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+    fn sign_in_with_google_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::drive::{Drive as _, DriveHttp};
         use crate::{google, sync};
         self.save_google_client(cx);
@@ -261,7 +316,8 @@ impl LoginView {
         let (answer, answered) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let outcome = sign_in.wait(&cancel).and_then(|tokens| {
-                let drive = DriveHttp::new(client, tokens.refresh.clone(), Some((tokens.access.clone(), tokens.expires)));
+                let grant = google::Grant::Refresh { client, token: tokens.refresh.clone() };
+                let drive = DriveHttp::new(grant, Some((tokens.access.clone(), tokens.expires)));
                 let account = drive.about().map_err(|e| e.to_string())?;
                 Ok((tokens.refresh, account))
             });
@@ -485,7 +541,9 @@ impl LoginView {
                     .text_center()
                     .child(format!("Notes stay on {} and sync through your Google Drive.", crate::ui::THIS_DEVICE)),
             )
-            .child(
+            // Android has no client to choose: Play services finds the app's
+            // own by its package and signing key.
+            .when(!cfg!(target_os = "android"), |this| this.child(
                 h_flex().justify_center().child(
                     Button::new("google-client")
                         .ghost()
@@ -496,7 +554,7 @@ impl LoginView {
                             cx.notify();
                         })),
                 ),
-            )
+            ))
             .when(self.show_google_client, |this| {
                 this.child(
                     div()

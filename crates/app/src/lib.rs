@@ -10,6 +10,8 @@ mod drive;
 mod folders;
 #[cfg(not(target_family = "wasm"))]
 mod google;
+#[cfg(target_os = "android")]
+mod google_android;
 mod graph;
 mod history;
 mod ime;

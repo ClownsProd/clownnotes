@@ -119,8 +119,17 @@ signs in.)
 The browser app also works on a phone (page list and page take turns on a
 narrow screen; the whiteboard takes touch drags and pinch).
 
-Not built yet: native mobile apps (Android is next; iOS is not planned for
-now), editing that hides the markdown markers while you type inside a block,
+The **Android app** (Android 10 and newer) does what the desktop app does:
+sign in to a server, local notes, and Google Drive sync (which needs Google
+Play services). The **Android app** workflow builds an APK on every push
+(the `clownnotes-android-debug` artifact) and, for a `v*` tag, a release APK
+attached to the release; both are signed with the key in the repository
+secrets `ANDROID_KEYSTORE` (base64), `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`, so each installs over the
+last. Locally: `scripts/build-android.sh` (needs the Android SDK, NDK r27
+and `cargo-ndk`).
+
+Not built yet: an iOS app (not planned for now), editing that hides the markdown markers while you type inside a block,
 moving or resizing drawings (they can be erased), attachments and images.
 Public links show the page as it was when opened; they do not follow live
 edits until reloaded.
@@ -253,7 +262,7 @@ folder to back it up.
 ### Google Drive
 
 **Use Google Drive** on the sign-in screen signs in to Google in the system
-browser, then works like local notes, synced through that Google account's
+browser (on Android, in Google's own account chooser), then works like local notes, synced through that Google account's
 Drive: edits on one computer show up on the others within about 20 seconds,
 also in a page that is open there, and edits made offline merge when the
 computers are back online. The first computer makes a workspace "My notes";
@@ -283,7 +292,11 @@ the app:
    `https://www.googleapis.com/auth/drive.file`, and under **Audience**
    publish the app. A project left in "Testing" signs people out every 7
    days.
-3. Under **Clients**, create a client of type **Desktop app**.
+3. Under **Clients**, create a client of type **Desktop app**. For the
+   Android app, also create one of type **Android** with the package name
+   `org.clwn.clownnotes` and the SHA-1 of the key the APK is signed with
+   (`keytool -list -v -keystore … -alias …`). Nothing of it goes into the
+   build: Google Play services finds it by the package and the key.
 4. Build with the client built in:
    `CLOWN_GOOGLE_CLIENT_ID=… CLOWN_GOOGLE_CLIENT_SECRET=… cargo build --release -p clown-app --bin clownnotes`.
    The **Desktop app** workflow does this with repository secrets of the

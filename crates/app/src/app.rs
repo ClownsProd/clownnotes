@@ -225,14 +225,14 @@ impl ClownApp {
     fn open_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(not(target_family = "wasm"))]
         {
-            use crate::{google, sync};
+            use crate::sync;
             let leave = |this: &mut Self, message: String, window: &mut Window, cx: &mut Context<Self>| {
                 net::save_setting(SETTING_MODE, None);
                 this._saving.clear();
                 this.show_login(Some(message), window, cx);
             };
-            let signed_in = (google::client(), net::load_setting(sync::SETTING_REFRESH), sync::saved_account());
-            let (Some(client), Some(refresh), Some(account)) = signed_in else {
+            let Some((grant, account)) = sync::saved_account().and_then(|account| Some((sync::saved_grant(&account)?, account)))
+            else {
                 return leave(self, "Sign in to Google to open your notes.".into(), window, cx);
             };
             let Some(root) = sync::account_root(&account) else {
@@ -251,8 +251,8 @@ impl ClownApp {
                 disabled: false,
                 github_login: None,
             });
-            let drive = std::sync::Arc::new(crate::drive::DriveHttp::new(client.clone(), refresh, None));
-            backend.set_sync(sync::start(&backend, &root, drive, client, account));
+            let drive = std::sync::Arc::new(crate::drive::DriveHttp::new(grant.clone(), None));
+            backend.set_sync(sync::start(&backend, &root, drive, grant, account));
             self.keep_saving(&backend, window, cx);
             let ready = !backend.spaces().is_empty();
             if !ready {

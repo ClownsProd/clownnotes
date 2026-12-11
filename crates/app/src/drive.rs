@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::google::{self, AuthError, Client};
+use crate::google::{self, AuthError, Grant};
 use crate::page::percent_encode;
 
 /// A file's app properties.
@@ -104,16 +104,15 @@ fn query(props: &[(&str, &str)]) -> String {
 
 const FILE_FIELDS: &str = "id,name,md5Checksum,appProperties,trashed";
 
-/// Drive over HTTPS, signed in with a refresh token.
+/// Drive over HTTPS, with access tokens from a [`Grant`].
 pub struct DriveHttp {
-    client: Client,
+    grant: Grant,
     api: String,
     auth: Mutex<Auth>,
     agent: ureq::Agent,
 }
 
 struct Auth {
-    refresh: String,
     access: Option<(String, Instant)>,
 }
 
@@ -129,13 +128,13 @@ impl Answer {
 }
 
 impl DriveHttp {
-    pub fn new(client: Client, refresh: String, access: Option<(String, Instant)>) -> Self {
+    pub fn new(grant: Grant, access: Option<(String, Instant)>) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(300)))
             .build()
             .into();
-        Self { client, api: google::api_url(), auth: Mutex::new(Auth { refresh, access }), agent }
+        Self { grant, api: google::api_url(), auth: Mutex::new(Auth { access }), agent }
     }
 
     /// An access token, made afresh when the last one is (nearly) expired
@@ -148,7 +147,8 @@ impl DriveHttp {
         {
             return Ok(token.clone());
         }
-        match google::refresh(&self.client, &auth.refresh) {
+        let stale = if renew { auth.access.as_ref().map(|(token, _)| token.clone()) } else { None };
+        match self.grant.access_token(stale.as_deref()) {
             Ok((token, expires)) => {
                 auth.access = Some((token.clone(), expires));
                 Ok(token)

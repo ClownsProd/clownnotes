@@ -43,6 +43,15 @@ public class MainActivity extends GpuiActivity {
         super.onDestroy();
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == GoogleAuth.REQUEST) {
+            GoogleAuth.onResult(resultCode, data);
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
     /**
      * Opens one of the app's files with an app that shows its kind, giving
      * that app read access to it alone. Called by gpui-mobile's open_url

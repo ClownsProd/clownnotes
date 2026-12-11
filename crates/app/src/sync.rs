@@ -40,7 +40,7 @@ use clown_core::proto::{b64_decode, b64_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::drive::{Account, Drive, DriveError, DriveHttp, DriveResult, File, props};
-use crate::google::{self, Client};
+use crate::google::{self, Grant};
 use crate::local::{Doc, LocalBackend};
 use crate::net::{self, SyncState, SyncStatus};
 
@@ -117,7 +117,7 @@ struct Shared {
     new_drive: Mutex<Option<Arc<dyn Drive>>>,
     /// How the first round went: `None` until it ended.
     first: Mutex<Option<Result<(), String>>>,
-    client: Client,
+    grant: Grant,
     account: Account,
 }
 
@@ -148,23 +148,52 @@ impl Sync {
     }
 
     /// Starts signing in to Google again (after the sign-in was revoked or
-    /// expired): returns the address to open in the browser, and switches
-    /// sync to the new sign-in once the browser comes back. Only the same
-    /// Google account is accepted.
+    /// expired), and switches sync to the new sign-in once it is done. Only
+    /// the same Google account is accepted. On the desktop this returns the
+    /// address to open in the browser; on Android, where Google shows its
+    /// own screens, nothing.
     pub fn sign_in_again(&self) -> Result<String, String> {
-        let sign_in = google::SignIn::start(self.shared.client.clone())?;
-        let url = sign_in.url.clone();
         let shared = Arc::downgrade(&self.shared);
-        let client = self.shared.client.clone();
-        let stop = Arc::new(AtomicBool::new(false));
+        // The new sign-in, its account, and the refresh token to keep (desktop).
+        type Outcome = Result<(DriveHttp, Account, Option<String>), String>;
+        let (url, sign_in): (String, Box<dyn FnOnce() -> Outcome + Send>) = match &self.shared.grant {
+            Grant::Refresh { client, .. } => {
+                let sign_in = google::SignIn::start(client.clone())?;
+                let url = sign_in.url.clone();
+                let client = client.clone();
+                let stop = Arc::new(AtomicBool::new(false));
+                (
+                    url,
+                    Box::new(move || {
+                        let tokens = sign_in.wait(&stop)?;
+                        let grant = Grant::Refresh { client, token: tokens.refresh.clone() };
+                        let drive = DriveHttp::new(grant, Some((tokens.access, tokens.expires)));
+                        let account = drive.about().map_err(|e| e.to_string())?;
+                        Ok((drive, account, Some(tokens.refresh)))
+                    }),
+                )
+            }
+            #[cfg(target_os = "android")]
+            Grant::Phone { email } => {
+                let email = email.clone();
+                (
+                    String::new(),
+                    Box::new(move || {
+                        let token = crate::google_android::authorize(Some(&email), true).map_err(|e| e.to_string())?;
+                        let drive = DriveHttp::new(
+                            Grant::Phone { email },
+                            Some((token, std::time::Instant::now() + std::time::Duration::from_secs(45 * 60))),
+                        );
+                        let account = drive.about().map_err(|e| e.to_string())?;
+                        Ok((drive, account, None))
+                    }),
+                )
+            }
+        };
         std::thread::Builder::new()
             .name("clownnotes-google".into())
             .spawn(move || {
-                let outcome = sign_in.wait(&stop).and_then(|tokens| {
-                    let drive = DriveHttp::new(client, tokens.refresh.clone(), Some((tokens.access, tokens.expires)));
-                    let account = drive.about().map_err(|e| e.to_string())?;
-                    Ok((drive, account, tokens.refresh))
-                });
+                let outcome = sign_in();
                 let Some(shared) = shared.upgrade() else { return };
                 let mut status = shared.status.lock().unwrap_or_else(|p| p.into_inner());
                 match outcome {
@@ -175,7 +204,9 @@ impl Sync {
                         ));
                     }
                     Ok((drive, _, refresh)) => {
-                        net::save_setting(SETTING_REFRESH, Some(&refresh));
+                        if let Some(refresh) = refresh {
+                            net::save_setting(SETTING_REFRESH, Some(&refresh));
+                        }
                         *shared.new_drive.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(drive));
                         status.message = None;
                     }
@@ -188,14 +219,14 @@ impl Sync {
 }
 
 /// Starts syncing `backend` (whose workspaces live in `root`) with `drive`.
-pub fn start(backend: &Arc<LocalBackend>, root: &Path, drive: Arc<dyn Drive>, client: Client, account: Account) -> Sync {
+pub fn start(backend: &Arc<LocalBackend>, root: &Path, drive: Arc<dyn Drive>, grant: Grant, account: Account) -> Sync {
     let shared = Arc::new(Shared {
         status: Mutex::new(SyncStatus { state: SyncState::Syncing, account: account.email.clone(), ..Default::default() }),
         stop: AtomicBool::new(false),
         wake: AtomicBool::new(false),
         new_drive: Mutex::new(None),
         first: Mutex::new(None),
-        client,
+        grant,
         account,
     });
     let engine = Engine::open(root, drive);
@@ -601,13 +632,32 @@ pub fn save_account(account: Option<&Account>) {
 }
 
 /// Signs out of Google Drive mode: forgets the sign-in here and asks Google
-/// to forget it too. The notes stay on this computer for the next sign-in.
+/// to forget it too. The notes stay on this device for the next sign-in.
 pub fn forget_sign_in() {
     let refresh = net::load_setting(SETTING_REFRESH);
     net::save_setting(SETTING_REFRESH, None);
+    #[cfg(target_os = "android")]
+    if let Some(account) = saved_account() {
+        std::thread::spawn(move || crate::google_android::revoke(&account.email));
+    }
     save_account(None);
     if let Some(token) = refresh {
         std::thread::spawn(move || google::revoke(&token));
+    }
+}
+
+/// Where the signed-in account's access comes from: the desktop's refresh
+/// token (with the Google client it belongs to), or on Android Google Play
+/// services.
+pub fn saved_grant(account: &Account) -> Option<Grant> {
+    #[cfg(target_os = "android")]
+    {
+        Some(Grant::Phone { email: account.email.clone() })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = account;
+        Some(Grant::Refresh { client: google::client()?, token: net::load_setting(SETTING_REFRESH)? })
     }
 }
 

@@ -1118,6 +1118,7 @@ dependencies = [
  "gpui-kit",
  "gpui-mobile",
  "image",
+ "jni 0.22.4",
  "js-sys",
  "latex-rust",
  "libc",

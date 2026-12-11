@@ -207,6 +207,18 @@ tap_at() { adb shell input tap $((w * $1 / 100)) $((h * $2 / 100)); }
 adb shell pm clear org.clwn.clownnotes >/dev/null
 adb shell am start -n org.clwn.clownnotes/.MainActivity
 sleep 15
+# Google Drive: Google Play services shows Google's own sign-in (the
+# emulator has no Google account, so it goes no further); Back closes it
+# and the sign-in screen stays, without an error.
+tap_at 50 54   # Use Google Drive
+sleep 8
+shot google-sign-in
+adb shell dumpsys window | grep -E 'mCurrentFocus' | tee "$out/google-focus.txt" | grep -q 'com.google.android.gms' \
+  && check google-sign-in-shows yes || check google-sign-in-shows "NO ($(tr -d '\r' < "$out/google-focus.txt" | xargs))"
+adb logcat -d | grep -iE 'GoogleAuth|gms.*(auth|Authorization)' | tail -20 > "$out/google.txt"
+adb shell input keyevent KEYCODE_BACK
+sleep 4
+shot google-cancelled
 tap_at 50 44   # Use without a server
 sleep 8
 shot local-notes
