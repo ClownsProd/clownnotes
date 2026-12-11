@@ -1,8 +1,6 @@
 //! UI-thread IME events are queued, then applied on GPUI's native thread.
 
-use gpui::{
-    DispatchEventResult, KeyDownEvent, Keystroke, Modifiers, PlatformInput, PlatformInputHandler,
-};
+use gpui::{DispatchEventResult, PlatformInput, PlatformInputHandler};
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
@@ -39,7 +37,8 @@ pub(super) fn enqueue(event: ImeEvent) {
 
 pub(super) fn drain(
     slot: &Rc<RefCell<Option<PlatformInputHandler>>>,
-    input: &mut dyn FnMut(PlatformInput) -> DispatchEventResult,
+    // ClownNotes: unused since Back no longer sends Escape (below).
+    _input: &mut dyn FnMut(PlatformInput) -> DispatchEventResult,
 ) {
     let events = std::mem::take(&mut *EVENTS.lock());
     for event in events {
@@ -47,16 +46,12 @@ pub(super) fn drain(
             continue;
         }
         if event.kind == 4 {
+            // ClownNotes: Back closed the keyboard. That is all it does: no
+            // Escape for the app as well, which made the same press leave
+            // the page. The input keeps its focus, and a tap on it brings the
+            // keyboard back (`reveal_keyboard_android`). A Back with the
+            // keyboard already closed reaches the app as Escape the usual way.
             finish_composition(slot);
-            input(PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke {
-                    key: "escape".into(),
-                    key_char: None,
-                    modifiers: Modifiers::default(),
-                },
-                is_held: false,
-                prefer_character_input: false,
-            }));
             continue;
         }
         // No RefCell borrow spans a GPUI update (which may replace the handler).

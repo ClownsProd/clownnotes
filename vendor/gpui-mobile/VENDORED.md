@@ -18,6 +18,8 @@ ClownNotes changes, each marked "ClownNotes" in the code:
   out, and asked for again when a tap leaves a text input focused
   (`GpuiInputActivity.java`, `jni.rs` `reveal_keyboard_android`,
   `window.rs` `set_input_handler`).
+- Back that closes the soft keyboard no longer also sends the app an
+  Escape (`text_input.rs`, `drain`): the next Back does.
 
 Related: `vendor/gpui-pre-wgpu` picks one graphics API per Android window
 (Vulkan, or OpenGL ES on the emulator and on devices without Vulkan); see
