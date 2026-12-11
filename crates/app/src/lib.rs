@@ -133,6 +133,11 @@ fn android_main(app: android_activity::AndroidApp) {
         return;
     };
     Application::with_platform(shared.into_rc()).with_assets(AppAssets).run(launch);
+    // The activity is gone. GPUI belongs to the thread that started it and
+    // cannot start again in this process, so end the process: the next
+    // start of the app gets a new one.
+    log::info!("android_main: activity destroyed, exiting");
+    std::process::exit(0);
 }
 
 #[cfg(target_family = "wasm")]

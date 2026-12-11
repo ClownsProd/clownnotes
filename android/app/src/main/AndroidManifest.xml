@@ -19,9 +19,12 @@
     >
         <!-- gpui-mobile's NativeActivity with an InputConnection for the
              soft keyboard. It loads lib${nativeLibraryName}.so. -->
+        <!-- configChanges lists every change: the activity is never
+             recreated for one (GPUI lives once per process and follows
+             size, density and dark mode itself). -->
         <activity
             android:name="dev.gpui.mobile.GpuiActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|layoutDirection|fontScale|density|colorMode|fontWeightAdjustment|grammaticalGender"
             android:exported="true"
             android:launchMode="singleTask"
             android:theme="@style/SplashTheme"
