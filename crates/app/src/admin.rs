@@ -1203,6 +1203,12 @@ impl Render for AdminView {
 struct TokensView {
     api: Api,
     tokens: Vec<ApiToken>,
+    /// The organizations a token can be limited to: those the user can open.
+    orgs: Vec<Org>,
+    /// Ticked for the next token; none: every organization.
+    new_orgs: HashSet<Id>,
+    /// The token whose organizations are being changed, and the ticks so far.
+    editing: Option<(Id, HashSet<Id>)>,
     name: Entity<InputState>,
     /// The token just created, shown once so it can be copied.
     fresh: Option<Entity<InputState>>,
@@ -1212,14 +1218,25 @@ struct TokensView {
 }
 
 impl TokensView {
-    fn new(api: Api, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(api: Api, orgs: Vec<Org>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("What the token is for, e.g. “research agent”"));
         let _subscription = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.create(window, cx);
             }
         });
-        let mut this = Self { api, tokens: Vec::new(), name, fresh: None, error: None, creating: false, _subscription };
+        let mut this = Self {
+            api,
+            tokens: Vec::new(),
+            orgs,
+            new_orgs: HashSet::new(),
+            editing: None,
+            name,
+            fresh: None,
+            error: None,
+            creating: false,
+            _subscription,
+        };
         this.reload(window, cx);
         this
     }
@@ -1256,18 +1273,80 @@ impl TokensView {
         }
         self.creating = true;
         let api = self.api.clone();
+        let orgs = self.ordered(&self.new_orgs);
         cx.spawn_in(window, async move |this, cx| {
-            let outcome = api.post::<CreateTokenResponse>("/api/tokens", &CreateTokenRequest { name }).await;
+            let outcome = api.post::<CreateTokenResponse>("/api/tokens", &CreateTokenRequest { name, orgs }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.creating = false;
                 if let Some(created) = this.finish(outcome, cx) {
                     this.name.update(cx, |state, cx| state.set_value("", window, cx));
+                    this.new_orgs.clear();
                     this.fresh = Some(cx.new(|cx| InputState::new(window, cx).default_value(created.token)));
                     this.tokens.insert(0, created.info);
                 }
             });
         })
         .detach();
+    }
+
+    /// The ticked organizations in the order they are listed.
+    fn ordered(&self, ticked: &HashSet<Id>) -> Vec<Id> {
+        self.orgs.iter().filter(|org| ticked.contains(&org.id)).map(|org| org.id.clone()).collect()
+    }
+
+    /// What a token reaches, for its row.
+    fn reach(&self, token: &ApiToken) -> String {
+        if token.orgs.is_empty() {
+            return "All organizations".into();
+        }
+        let names: Vec<&str> = token
+            .orgs
+            .iter()
+            .map(|id| self.orgs.iter().find(|org| &org.id == id).map_or("(an organization you left)", |org| org.name.as_str()))
+            .collect();
+        names.join(", ")
+    }
+
+    fn save_orgs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, ticked)) = self.editing.take() else { return };
+        let orgs = self.ordered(&ticked);
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let request = UpdateTokenRequest { orgs: orgs.clone() };
+            let outcome = api.patch::<()>(&format!("/api/tokens/{id}"), &request).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.finish(outcome, cx).is_some()
+                    && let Some(token) = this.tokens.iter_mut().find(|token| token.id == id)
+                {
+                    token.orgs = orgs;
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Tick boxes for the organizations: `ticked` of `id_base`'s list.
+    fn org_ticks(
+        &self,
+        id_base: &'static str,
+        ticked: &HashSet<Id>,
+        on_tick: impl Fn(&mut Self, Id, bool) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut ticks = h_flex().gap_x_4().gap_y_1().flex_wrap();
+        for (ix, org) in self.orgs.iter().enumerate() {
+            let (id, on_tick) = (org.id.clone(), on_tick.clone());
+            ticks = ticks.child(
+                Checkbox::new((id_base, ix)).label(org.name.clone()).checked(ticked.contains(&org.id)).on_click(
+                    cx.listener(move |this, checked: &bool, _, cx| {
+                        on_tick(this, id.clone(), *checked);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        ticks
     }
 
     fn confirm_revoke(&mut self, token: &ApiToken, window: &mut Window, cx: &mut Context<Self>) {
@@ -1314,31 +1393,83 @@ impl Render for TokensView {
                 Some(at) => format!("created {}, last used {}", format_date(token.created_at), format_date(at)),
                 None => format!("created {}, never used", format_date(token.created_at)),
             };
-            list = list.child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().truncate().child(token.name.clone()))
-                            .child(div().text_xs().text_color(muted).child(used)),
-                    )
-                    .child(
-                        Button::new(("revoke", ix))
-                            .ghost()
-                            .small()
-                            .label("Revoke")
-                            .on_click(cx.listener(move |this, _, window, cx| this.confirm_revoke(&for_revoke, window, cx))),
-                    ),
-            );
+            let editing = self.editing.as_ref().filter(|(id, _)| id == &token.id).map(|(_, ticked)| ticked.clone());
+            let (token_id, token_orgs) = (token.id.clone(), token.orgs.clone());
+            let row = h_flex()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(token.name.clone()))
+                        .child(div().text_xs().text_color(muted).child(used))
+                        .child(div().text_xs().text_color(muted).child(self.reach(token))),
+                )
+                .when(editing.is_none() && !self.orgs.is_empty(), |row| {
+                    row.child(Button::new(("token-orgs", ix)).ghost().small().label("Organizations…").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.editing = Some((token_id.clone(), token_orgs.iter().cloned().collect()));
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .child(
+                    Button::new(("revoke", ix))
+                        .ghost()
+                        .small()
+                        .label("Revoke")
+                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_revoke(&for_revoke, window, cx))),
+                );
+            list = list.child(row);
+            if let Some(ticked) = editing {
+                list = list.child(
+                    v_flex()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().text_color(muted).child(
+                            "The organizations this token reaches. None ticked: all you can open, now and later.",
+                        ))
+                        .child(self.org_ticks(
+                            "edit-org",
+                            &ticked,
+                            |this, id, checked| {
+                                if let Some((_, ticked)) = &mut this.editing {
+                                    if checked { ticked.insert(id) } else { ticked.remove(&id) };
+                                }
+                            },
+                            cx,
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(Button::new("orgs-cancel").ghost().small().label("Cancel").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.editing = None;
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(
+                                    Button::new("orgs-save")
+                                        .primary()
+                                        .small()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, window, cx| this.save_orgs(window, cx))),
+                                ),
+                        ),
+                );
+            }
         }
 
         v_flex()
             .gap_3()
             .child(div().text_sm().text_color(muted).child(format!(
                 "An agent connects over MCP at {}/mcp and sends a token as its Bearer credential. \
-                 It can then read and change everything you can.",
+                 It can then read and change what you can in the organizations the token \
+                 reaches, but not administer the server or your account.",
                 self.api.base()
             )))
             .child(list)
@@ -1350,6 +1481,24 @@ impl Render for TokensView {
                         .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                 ),
             )
+            .when(!self.orgs.is_empty(), |this| {
+                let new_orgs = self.new_orgs.clone();
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child(
+                            "Only for these organizations (none ticked: all you can open, now and later):",
+                        ))
+                        .child(self.org_ticks(
+                            "new-org",
+                            &new_orgs,
+                            |this, id, checked| {
+                                if checked { this.new_orgs.insert(id) } else { this.new_orgs.remove(&id) };
+                            },
+                            cx,
+                        )),
+                )
+            })
             .when_some(self.fresh.clone(), |this, fresh| {
                 let for_copy = fresh.clone();
                 this.child(
@@ -1379,8 +1528,8 @@ impl Render for TokensView {
     }
 }
 
-pub fn open_tokens_dialog(api: Api, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| TokensView::new(api, window, cx));
+pub fn open_tokens_dialog(api: Api, orgs: Vec<Org>, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| TokensView::new(api, orgs, window, cx));
     let name = view.read(cx).name.clone();
     let focus_once = Rc::new(Cell::new(true));
     window.open_dialog(cx, move |dialog, window, cx| {

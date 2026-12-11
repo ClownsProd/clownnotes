@@ -230,6 +230,7 @@ fn local_user() -> User {
         is_admin: false,
         disabled: false,
         github_login: None,
+        key_orgs: None,
     }
 }
 

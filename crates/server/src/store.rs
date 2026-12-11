@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     name TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     last_used_at INTEGER,
-    expires_at INTEGER
+    expires_at INTEGER,
+    orgs TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS orgs (
     id TEXT PRIMARY KEY,
@@ -217,6 +218,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
         is_admin: row.get(3)?,
         disabled: row.get(4)?,
         github_login: row.get(5)?,
+        key_orgs: None,
     })
 }
 
@@ -289,8 +291,25 @@ fn oauth_state_from(row: &Row<'_>) -> rusqlite::Result<OAuthState> {
 
 /// What a signed-in request is acting as.
 pub struct Session {
+    /// With `key_orgs` set when an API token limited to some organizations
+    /// signed the request in.
     pub user: User,
     pub token_id: Id,
+    /// Signed in with a personal API token (an agent), not by signing in.
+    pub is_key: bool,
+}
+
+/// Whether the API token behind `user`, if it is limited, reaches `org_id`.
+fn within_key(user: &User, org_id: &str) -> bool {
+    user.key_orgs.as_ref().is_none_or(|orgs| orgs.iter().any(|id| id == org_id))
+}
+
+fn join_ids(ids: &[Id]) -> String {
+    ids.join(",")
+}
+
+fn split_ids(text: &str) -> Vec<Id> {
+    text.split(',').filter(|id| !id.is_empty()).map(str::to_owned).collect()
 }
 
 impl Store {
@@ -334,6 +353,13 @@ impl Store {
                  CREATE UNIQUE INDEX users_github ON users(github_id);",
             )?;
         }
+        // The organizations an API token is limited to, comma-separated;
+        // empty (as for every token made before): all of its owner's.
+        let has_token_orgs: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('tokens') WHERE name = 'orgs'")?.exists([])?;
+        if !has_token_orgs {
+            conn.execute_batch("ALTER TABLE tokens ADD COLUMN orgs TEXT NOT NULL DEFAULT ''")?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -374,6 +400,7 @@ impl Store {
             is_admin,
             disabled: false,
             github_login: None,
+            key_orgs: None,
         };
         db.execute(
             "INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at)
@@ -587,17 +614,40 @@ impl Store {
     /// Creates a session (`kind = "session"`) or a personal API token
     /// (`kind = "api"`). The plain token is returned once and never stored.
     pub fn create_token(&self, user_id: &str, kind: &str, name: &str) -> AppResult<(String, ApiToken)> {
+        self.create_token_for(user_id, kind, name, &[])
+    }
+
+    /// [`Store::create_token`] for an API token limited to `orgs` (empty: all).
+    pub fn create_token_for(&self, user_id: &str, kind: &str, name: &str, orgs: &[Id]) -> AppResult<(String, ApiToken)> {
         let prefix = if kind == "api" { "cnp_" } else { "cns_" };
         let plain = format!("{prefix}{}", hex(&random_bytes::<32>()));
         let now = now_ms();
-        let info = ApiToken { id: new_id(), name: name.trim().to_owned(), created_at: now, last_used_at: None };
+        let info = ApiToken {
+            id: new_id(),
+            name: name.trim().to_owned(),
+            created_at: now,
+            last_used_at: None,
+            orgs: orgs.to_vec(),
+        };
         let expires = (kind == "session").then_some(now + SESSION_TTL_MS);
         self.db().execute(
-            "INSERT INTO tokens (id, user_id, hash, kind, name, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![info.id, user_id, token_hash(&plain), kind, info.name, now, expires],
+            "INSERT INTO tokens (id, user_id, hash, kind, name, created_at, expires_at, orgs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![info.id, user_id, token_hash(&plain), kind, info.name, now, expires, join_ids(orgs)],
         )?;
         Ok((plain, info))
+    }
+
+    /// Changes which organizations one of the user's API tokens may reach.
+    pub fn set_token_orgs(&self, user_id: &str, token_id: &str, orgs: &[Id]) -> AppResult<()> {
+        let changed = self.db().execute(
+            "UPDATE tokens SET orgs = ?3 WHERE id = ?1 AND user_id = ?2 AND kind = 'api'",
+            params![token_id, user_id, join_ids(orgs)],
+        )?;
+        if changed == 0 {
+            return Err(AppError::NotFound("token"));
+        }
+        Ok(())
     }
 
     /// Resolves a bearer token to its user. Expired tokens and disabled users
@@ -607,20 +657,34 @@ impl Store {
         let now = now_ms();
         let found = db
             .query_row(
-                "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.github_login, t.id, t.expires_at
+                "SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.github_login, t.id, t.expires_at,
+                        t.kind, t.orgs
                  FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.hash = ?1",
                 [token_hash(token)],
-                |row| Ok((user_from(row)?, row.get::<_, Id>(6)?, row.get::<_, Option<i64>>(7)?)),
+                |row| {
+                    Ok((
+                        user_from(row)?,
+                        row.get::<_, Id>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((user, token_id, expires_at)) = found else {
+        let Some((mut user, token_id, expires_at, kind, orgs)) = found else {
             return Err(AppError::Unauthorized);
         };
         if user.disabled || expires_at.is_some_and(|at| at < now) {
             return Err(AppError::Unauthorized);
         }
         db.execute("UPDATE tokens SET last_used_at = ?2 WHERE id = ?1", params![token_id, now])?;
-        Ok(Session { user, token_id })
+        let is_key = kind == "api";
+        let orgs = split_ids(&orgs);
+        if is_key && !orgs.is_empty() {
+            user.key_orgs = Some(orgs);
+        }
+        Ok(Session { user, token_id, is_key })
     }
 
     pub fn delete_token(&self, user_id: &str, token_id: &str) -> AppResult<()> {
@@ -631,7 +695,7 @@ impl Store {
     pub fn list_api_tokens(&self, user_id: &str) -> AppResult<Vec<ApiToken>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, name, created_at, last_used_at FROM tokens
+            "SELECT id, name, created_at, last_used_at, orgs FROM tokens
              WHERE user_id = ?1 AND kind = 'api' ORDER BY created_at",
         )?;
         let rows = stmt
@@ -641,6 +705,7 @@ impl Store {
                     name: row.get(1)?,
                     created_at: row.get(2)?,
                     last_used_at: row.get(3)?,
+                    orgs: split_ids(&row.get::<_, String>(4)?),
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -683,7 +748,8 @@ impl Store {
     }
 
     /// Organizations the user can open: all of them for an administrator,
-    /// otherwise those the user is a member of.
+    /// otherwise those the user is a member of; with a limited API token,
+    /// only those of them it reaches.
     pub fn orgs_for(&self, user: &User) -> AppResult<Vec<Org>> {
         let db = self.db();
         let sql = if user.is_admin {
@@ -693,10 +759,10 @@ impl Store {
              WHERE m.user_id = ?1 ORDER BY o.name"
         };
         let mut stmt = db.prepare(sql)?;
-        let rows = stmt
+        let rows: Vec<Org> = stmt
             .query_map([&user.id], |row| Ok(Org { id: row.get(0)?, name: row.get(1)? }))?
             .collect::<Result<_, _>>()?;
-        Ok(rows)
+        Ok(rows.into_iter().filter(|org| within_key(user, &org.id)).collect())
     }
 
     pub fn org(&self, id: &str) -> AppResult<Org> {
@@ -711,6 +777,9 @@ impl Store {
     /// Whether the user may change the organization's settings: an
     /// administrator, or one of its owners.
     pub fn is_org_owner(&self, user: &User, org_id: &str) -> AppResult<bool> {
+        if !within_key(user, org_id) {
+            return Ok(false);
+        }
         if user.is_admin {
             return self.can_access_org(user, org_id);
         }
@@ -722,6 +791,9 @@ impl Store {
     }
 
     pub fn can_access_org(&self, user: &User, org_id: &str) -> AppResult<bool> {
+        if !within_key(user, org_id) {
+            return Ok(false);
+        }
         let db = self.db();
         if user.is_admin {
             return Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM orgs WHERE id = ?1)", [org_id], |r| r.get(0))?);
@@ -1843,6 +1915,41 @@ mod tests {
         store.update_user(&user.id, None, None, None, Some(true)).unwrap();
         let (session, _) = store.create_token(&user.id, "session", "").unwrap();
         assert!(store.authenticate(&session).is_err(), "disabled users cannot sign in");
+    }
+
+    #[test]
+    fn a_limited_token_reaches_only_its_organizations() {
+        // `setup`'s user is an administrator: one who can open everything.
+        let (store, admin, acme) = setup();
+        let other = store.create_org("Other").unwrap();
+
+        // No organizations chosen: everything its owner can open.
+        let (open, _) = store.create_token(&admin.id, "api", "open").unwrap();
+        let session = store.authenticate(&open).unwrap();
+        assert!(session.is_key && session.user.key_orgs.is_none());
+        assert_eq!(store.orgs_for(&session.user).unwrap().len(), 2);
+
+        let (plain, info) = store.create_token_for(&admin.id, "api", "acme only", &[acme.id.clone()]).unwrap();
+        let user = store.authenticate(&plain).unwrap().user;
+        assert!(store.can_access_org(&user, &acme.id).unwrap());
+        assert!(!store.can_access_org(&user, &other.id).unwrap());
+        assert!(store.is_org_owner(&user, &acme.id).unwrap());
+        assert!(!store.is_org_owner(&user, &other.id).unwrap());
+        assert_eq!(store.orgs_for(&user).unwrap(), vec![acme.clone()]);
+        assert_eq!(store.list_api_tokens(&admin.id).unwrap()[1].orgs, vec![acme.id.clone()]);
+
+        // Changed to the other one, and back to all.
+        store.set_token_orgs(&admin.id, &info.id, &[other.id.clone()]).unwrap();
+        let user = store.authenticate(&plain).unwrap().user;
+        assert_eq!(store.orgs_for(&user).unwrap(), vec![other.clone()]);
+        store.set_token_orgs(&admin.id, &info.id, &[]).unwrap();
+        assert!(store.authenticate(&plain).unwrap().user.key_orgs.is_none());
+
+        // Someone else's token, or a session, cannot be changed this way.
+        let bob = store.create_user("bob", "", "hash", false).unwrap();
+        assert!(store.set_token_orgs(&bob.id, &info.id, &[]).is_err());
+        let (signed_in, _) = store.create_token(&admin.id, "session", "").unwrap();
+        assert!(!store.authenticate(&signed_in).unwrap().is_key);
     }
 
     #[test]

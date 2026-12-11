@@ -9,7 +9,7 @@ use clown_core::*;
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::{Admin, Auth, hash_password, verify_password};
+use crate::auth::{Admin, Auth, SignedIn, hash_password, verify_password};
 use crate::error::{AppError, AppResult};
 use crate::{blobs, ops};
 
@@ -26,7 +26,7 @@ pub fn router() -> Router<AppState> {
         .route("/auth/github/finish", post(crate::github::finish_handler))
         .route("/auth/github/poll", post(crate::github::poll_handler))
         .route("/tokens", get(list_tokens).post(create_token))
-        .route("/tokens/{id}", delete(delete_token))
+        .route("/tokens/{id}", patch(update_token).delete(delete_token))
         .route("/admin/users", get(list_users).post(create_user))
         .route("/admin/users/{id}", patch(update_user))
         .route("/admin/orgs", post(create_org))
@@ -101,7 +101,7 @@ async fn me(State(state): State<AppState>, auth: Auth) -> AppResult<Json<MeRespo
 
 async fn change_password(
     State(state): State<AppState>,
-    auth: Auth,
+    SignedIn(auth): SignedIn,
     Json(req): Json<ChangePasswordRequest>,
 ) -> AppResult<()> {
     let current = state.store.password_hash(&auth.user.id)?;
@@ -120,23 +120,49 @@ async fn change_password(
 
 // ---- Personal API tokens (used by MCP clients) ----
 
-async fn list_tokens(State(state): State<AppState>, auth: Auth) -> AppResult<Json<Vec<ApiToken>>> {
+// Signed in only: a token cannot make, widen or remove tokens.
+
+async fn list_tokens(State(state): State<AppState>, SignedIn(auth): SignedIn) -> AppResult<Json<Vec<ApiToken>>> {
     Ok(Json(state.store.list_api_tokens(&auth.user.id)?))
 }
 
 async fn create_token(
     State(state): State<AppState>,
-    auth: Auth,
+    SignedIn(auth): SignedIn,
     Json(req): Json<CreateTokenRequest>,
 ) -> AppResult<Json<CreateTokenResponse>> {
     if req.name.trim().is_empty() {
         return Err(AppError::bad("give the token a name so you can recognise it later"));
     }
-    let (token, info) = state.store.create_token(&auth.user.id, "api", &req.name)?;
+    let orgs = token_orgs(&state, &auth.user, req.orgs)?;
+    let (token, info) = state.store.create_token_for(&auth.user.id, "api", &req.name, &orgs)?;
     Ok(Json(CreateTokenResponse { token, info }))
 }
 
-async fn delete_token(State(state): State<AppState>, auth: Auth, Path(id): Path<Id>) -> AppResult<()> {
+async fn update_token(
+    State(state): State<AppState>,
+    SignedIn(auth): SignedIn,
+    Path(id): Path<Id>,
+    Json(req): Json<UpdateTokenRequest>,
+) -> AppResult<()> {
+    let orgs = token_orgs(&state, &auth.user, req.orgs)?;
+    state.store.set_token_orgs(&auth.user.id, &id, &orgs)
+}
+
+/// The organizations a token is to be limited to: each one the user can
+/// open, each once.
+fn token_orgs(state: &AppState, user: &User, mut orgs: Vec<Id>) -> AppResult<Vec<Id>> {
+    orgs.sort();
+    orgs.dedup();
+    for org in &orgs {
+        if !state.store.can_access_org(user, org)? {
+            return Err(AppError::NotFound("organization"));
+        }
+    }
+    Ok(orgs)
+}
+
+async fn delete_token(State(state): State<AppState>, SignedIn(auth): SignedIn, Path(id): Path<Id>) -> AppResult<()> {
     state.store.delete_token(&auth.user.id, &id)
 }
 

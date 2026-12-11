@@ -315,8 +315,9 @@ Drive sync in the browser app is planned.
 ## Agents over MCP
 
 1. In the app, open the account menu at the bottom of the sidebar → **API
-   tokens for agents** and create a
-   token. It is shown once.
+   tokens for agents** and create a token. Tick the organizations it is for,
+   or none for all you can open (now and later); **Organizations…** on a
+   token changes that. The token is shown once.
 2. Point the agent at `https://your-server/mcp` with the token as a Bearer
    credential. For Claude Code:
 
@@ -325,11 +326,16 @@ Drive sync in the browser app is planned.
      --header "Authorization: Bearer cnp_..."
    ```
 
-The agent can do what the token's owner can do.
+The agent can do what the token's owner can do in the organizations the
+token reaches: other organizations look as if they did not exist. No token
+reaches the administration, the token list or the owner's account (password,
+GitHub), even an administrator's. Over the API: `POST /api/tokens` with
+`{"name": …, "orgs": [ids]}` and `PATCH /api/tokens/<id>` with
+`{"orgs": [ids]}`, both only for someone signed in.
 
 | Tool | Purpose |
 | --- | --- |
-| `list_orgs` | Organizations the token's owner can access. |
+| `list_orgs` | Organizations the token reaches. |
 | `get_page_tree` | All pages of an organization with their parents. |
 | `get_page` | A page's body and relations. |
 | `search_pages` | Search titles and bodies. |

@@ -16,6 +16,10 @@ pub struct User {
     /// The GitHub account linked for signing in, by its login name.
     #[serde(default)]
     pub github_login: Option<String>,
+    /// On the server only, never sent: the organizations the API token this
+    /// request came with is limited to (`None`: every one the user can open).
+    #[serde(skip)]
+    pub key_orgs: Option<Vec<Id>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -109,6 +113,9 @@ pub struct ApiToken {
     pub name: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// The organizations the token may reach; empty: every one its owner can.
+    #[serde(default)]
+    pub orgs: Vec<Id>,
 }
 
 // ---- Requests and responses ----
@@ -229,6 +236,15 @@ pub struct MovePageRequest {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CreateTokenRequest {
     pub name: String,
+    /// See [`ApiToken::orgs`].
+    #[serde(default)]
+    pub orgs: Vec<Id>,
+}
+
+/// Changes which organizations a token may reach.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UpdateTokenRequest {
+    pub orgs: Vec<Id>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

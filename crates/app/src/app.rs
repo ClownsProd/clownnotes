@@ -250,6 +250,7 @@ impl ClownApp {
                 is_admin: false,
                 disabled: false,
                 github_login: None,
+                key_orgs: None,
             });
             let drive = std::sync::Arc::new(crate::drive::DriveHttp::new(grant.clone(), None));
             backend.set_sync(sync::start(&backend, &root, drive, grant, account));

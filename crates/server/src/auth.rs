@@ -27,9 +27,13 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 }
 
 /// The signed-in user of a request, from its `Authorization: Bearer` header.
+/// With a personal API token limited to some organizations, `user` reaches
+/// only those (see `User::key_orgs`).
 pub struct Auth {
     pub user: User,
     pub token_id: Id,
+    /// A personal API token (an agent), not someone who signed in.
+    pub is_key: bool,
 }
 
 impl FromRequestParts<AppState> for Auth {
@@ -45,18 +49,36 @@ impl FromRequestParts<AppState> for Auth {
             .filter(|token| !token.is_empty())
             .ok_or(AppError::Unauthorized)?;
         let session = state.store.authenticate(token)?;
-        Ok(Auth { user: session.user, token_id: session.token_id })
+        Ok(Auth { user: session.user, token_id: session.token_id, is_key: session.is_key })
     }
 }
 
-/// Like [`Auth`], but only for application administrators.
+/// Like [`Auth`], but only for someone who signed in, never an API token:
+/// for the account itself (password, GitHub, the tokens) and administration,
+/// which an agent's token must not reach whatever its owner may do.
+pub struct SignedIn(pub Auth);
+
+impl FromRequestParts<AppState> for SignedIn {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let auth = Auth::from_request_parts(parts, state).await?;
+        if auth.is_key {
+            return Err(AppError::Forbidden);
+        }
+        Ok(SignedIn(auth))
+    }
+}
+
+/// Like [`Auth`], but only for application administrators (signed in, not
+/// through an API token).
 pub struct Admin(pub User);
 
 impl FromRequestParts<AppState> for Admin {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let auth = Auth::from_request_parts(parts, state).await?;
+        let SignedIn(auth) = SignedIn::from_request_parts(parts, state).await?;
         if !auth.user.is_admin {
             return Err(AppError::Forbidden);
         }

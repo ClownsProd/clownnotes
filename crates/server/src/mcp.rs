@@ -1,7 +1,8 @@
 //! Model Context Protocol endpoint (`POST /mcp`, streamable HTTP, stateless).
 //!
 //! Agents authenticate with a personal API token as a bearer token and see
-//! exactly what that user sees. The tools expose the page tree, note bodies
+//! what that user sees in the organizations the token reaches (all of them,
+//! unless it was limited; see `User::key_orgs`). The tools expose the page tree, note bodies
 //! and every kind of relation, including connections drawn on whiteboards.
 
 use std::collections::HashMap;

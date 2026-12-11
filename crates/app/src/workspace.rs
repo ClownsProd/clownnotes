@@ -1244,7 +1244,9 @@ impl Workspace {
                 .when(!local, |menu| {
                     menu.item(PopupMenuItem::new("API tokens for agents").on_click(window.listener_for(
                         &view,
-                        |this, _, window, cx| crate::admin::open_tokens_dialog(this.api.clone(), window, cx),
+                        |this, _, window, cx| {
+                            crate::admin::open_tokens_dialog(this.api.clone(), this.orgs.clone(), window, cx)
+                        },
                     )))
                 })
                 .when(github, |menu| match &github_login {

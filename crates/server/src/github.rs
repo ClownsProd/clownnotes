@@ -34,7 +34,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
-use crate::auth::Auth;
+use crate::auth::SignedIn;
 use crate::error::{AppError, AppResult};
 use crate::store::{OAuthState, now_ms};
 
@@ -448,14 +448,14 @@ pub async fn poll_handler(State(state): State<AppState>, Json(req): Json<GithubP
 
 pub async fn link_handler(
     State(state): State<AppState>,
-    auth: Auth,
+    SignedIn(auth): SignedIn,
     Json(req): Json<GithubLinkRequest>,
 ) -> AppResult<Json<GithubLinkResponse>> {
     let url = start_link(&state, &auth.user, req.return_to.as_deref())?;
     Ok(Json(GithubLinkResponse { url }))
 }
 
-pub async fn unlink_handler(State(state): State<AppState>, auth: Auth) -> AppResult<Json<User>> {
+pub async fn unlink_handler(State(state): State<AppState>, SignedIn(auth): SignedIn) -> AppResult<Json<User>> {
     Ok(Json(state.store.unlink_github(&auth.user.id)?))
 }
 
