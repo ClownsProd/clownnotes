@@ -250,6 +250,9 @@ pub struct RichEditor {
     pending: Option<Style>,
     layouts: HashMap<u64, (Bounds<Pixels>, Rc<TextLayout>)>,
     selecting: bool,
+    /// What a double or triple click selected, while its drag goes on:
+    /// the selection then grows by whole words or blocks from it.
+    drag_unit: Option<DragUnit>,
     /// Whether the caret moved in a way that should bring it into view.
     reveal: bool,
     menu: Option<Menu>,
@@ -284,6 +287,39 @@ fn next_boundary(text: &str, offset: usize) -> usize {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// The word at `offset` (or before it, at the end of the text), the run of
+/// spaces there, or the single other character there.
+fn word_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = offset.min(text.len());
+    let at = if offset == text.len() { prev_boundary(text, offset) } else { offset };
+    let Some(c) = text[at..].chars().next() else { return offset..offset };
+    let same: fn(char) -> bool = if is_word(c) {
+        is_word
+    } else if c.is_whitespace() && c != '\n' {
+        |c| c.is_whitespace() && c != '\n'
+    } else {
+        return at..at + c.len_utf8();
+    };
+    let mut start = at;
+    while start > 0 && text[..start].chars().next_back().is_some_and(same) {
+        start = prev_boundary(text, start);
+    }
+    let mut end = at;
+    while end < text.len() && text[end..].chars().next().is_some_and(same) {
+        end = next_boundary(text, end);
+    }
+    start..end
+}
+
+/// The words or blocks a double or triple click selected; see
+/// `RichEditor::drag_unit`.
+#[derive(Clone, Copy)]
+struct DragUnit {
+    start: Pos,
+    end: Pos,
+    blocks: bool,
 }
 
 fn word_start(text: &str, offset: usize) -> usize {
@@ -737,6 +773,7 @@ impl RichEditor {
             pending: None,
             layouts: HashMap::new(),
             selecting: false,
+            drag_unit: None,
             reveal: false,
             menu: None,
             menu_scroll: ScrollHandle::new(),
@@ -968,6 +1005,14 @@ impl RichEditor {
 
     fn ordered(&self) -> (Pos, Pos) {
         if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+
+    /// The word, or with `blocks` the whole block, at `pos`.
+    fn unit_at(&self, pos: Pos, blocks: bool) -> (Pos, Pos) {
+        let block = pos.block;
+        let text = &self.blocks[block].text.text;
+        let range = if blocks { 0..self.blocks[block].text.len() } else { word_at(text, pos.offset) };
+        (Pos { block, offset: range.start }, Pos { block, offset: range.end })
     }
 
     fn has_selection(&self) -> bool {
@@ -2603,18 +2648,15 @@ impl Render for RichEditor {
                     let Some(pos) = this.hit(event.position) else { return };
                     this.kinds_open = false;
                     this.tints_open = false;
+                    this.drag_unit = None;
                     if event.modifiers.shift {
                         this.move_to(pos, true, window, cx);
-                    } else if event.click_count == 2 {
-                        let text = &this.blocks[pos.block].text.text;
-                        let start = word_start(text, next_boundary(text, pos.offset).min(text.len()));
-                        let end = word_end(text, start);
-                        this.anchor = Pos { block: pos.block, offset: start };
-                        this.move_to(Pos { block: pos.block, offset: end }, true, window, cx);
-                    } else if event.click_count >= 3 {
-                        this.anchor = Pos { block: pos.block, offset: 0 };
-                        let end = this.blocks[pos.block].text.len();
-                        this.move_to(Pos { block: pos.block, offset: end }, true, window, cx);
+                    } else if event.click_count >= 2 {
+                        let blocks = event.click_count >= 3;
+                        let (start, end) = this.unit_at(pos, blocks);
+                        this.drag_unit = Some(DragUnit { start, end, blocks });
+                        this.anchor = start;
+                        this.move_to(end, true, window, cx);
                     } else {
                         this.move_to(pos, false, window, cx);
                         // A reader, or a writer holding Ctrl or Cmd, follows links.
@@ -2632,13 +2674,23 @@ impl Render for RichEditor {
                 if !this.selecting || event.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                if let Some(pos) = this.hit(event.position)
-                    && pos != this.head
-                {
-                    this.move_to(pos, true, window, cx);
+                let Some(pos) = this.hit(event.position) else { return };
+                // After a double or triple click, whole words or blocks from
+                // the first one: dragging back keeps it all selected.
+                let (anchor, head) = match this.drag_unit {
+                    Some(unit) => {
+                        let (start, end) = this.unit_at(pos, unit.blocks);
+                        if start < unit.start { (unit.end, start) } else { (unit.start, end.max(unit.end)) }
+                    }
+                    None => (this.anchor, pos),
+                };
+                if anchor != this.anchor || head != this.head {
+                    this.anchor = anchor;
+                    this.move_to(head, true, window, cx);
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.drag_unit = None;
                 if this.selecting {
                     this.selecting = false;
                     cx.notify();
@@ -2654,8 +2706,20 @@ impl Render for RichEditor {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in GPUI's own `test` attribute.
-    use super::headings_of;
+    use super::{headings_of, word_at};
     use super::model::{self, Kind};
+
+    #[test]
+    fn word_at_finds_words_spaces_and_marks() {
+        let text = "one  two, été";
+        assert_eq!(word_at(text, 0), 0..3);
+        assert_eq!(word_at(text, 2), 0..3);
+        assert_eq!(word_at(text, 3), 3..5);
+        assert_eq!(word_at(text, 6), 5..8);
+        assert_eq!(word_at(text, 8), 8..9);
+        assert_eq!(word_at(text, text.len()), 10..text.len());
+        assert_eq!(word_at("", 0), 0..0);
+    }
 
     #[test]
     fn headings_list_levels_and_plain_text() {
