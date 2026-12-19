@@ -25,6 +25,10 @@ ClownNotes changes, each marked "ClownNotes" in the code:
   Escape (`text_input.rs`, `drain`): the next Back does.
 - `open_url` opens addresses with the system (`url_launcher`), and hands
   `file://` addresses to the activity's `gpuiOpenFile` (`platform.rs`).
+- A soft-keyboard deletion with nothing to delete in the focused input's
+  text (Backspace at the start of an empty line in the editor) becomes a
+  Backspace or Delete key press, so the app's binding joins the lines
+  (`text_input.rs`, `drain`).
 - A resize (turning the phone) repaints the whole window and asks for the
   frame itself, as a new surface does; before, the old frame stayed in a
   corner of the turned window (`window.rs` `handle_resize`).

@@ -37,8 +37,7 @@ pub(super) fn enqueue(event: ImeEvent) {
 
 pub(super) fn drain(
     slot: &Rc<RefCell<Option<PlatformInputHandler>>>,
-    // ClownNotes: unused since Back no longer sends Escape (below).
-    _input: &mut dyn FnMut(PlatformInput) -> DispatchEventResult,
+    input: &mut dyn FnMut(PlatformInput) -> DispatchEventResult,
 ) {
     let events = std::mem::take(&mut *EVENTS.lock());
     for event in events {
@@ -61,6 +60,8 @@ pub(super) fn drain(
             });
             continue;
         };
+        // ClownNotes: a deletion with nothing to delete in the input's text.
+        let mut key = None;
         match event.kind {
             0 => {
                 COMPOSING.store(true, Ordering::Release);
@@ -86,17 +87,50 @@ pub(super) fn drain(
                             event.end,
                             event.kind == 3,
                         );
-                        handler.replace_text_in_range(Some(range), "");
+                        if range.is_empty() {
+                            // The caret is at the start (or end) of what the
+                            // input hands the keyboard, such as an empty line
+                            // in an editor of many: let its Backspace (or
+                            // Delete) binding join it to the one before.
+                            if event.start > 0 {
+                                key = Some("backspace");
+                            } else if event.end > 0 {
+                                key = Some("delete");
+                            }
+                        } else {
+                            handler.replace_text_in_range(Some(range), "");
+                        }
                     }
                 }
             }
             _ => {}
         }
-        let mut current = slot.borrow_mut();
-        if current.is_none() {
-            *current = Some(handler);
+        {
+            let mut current = slot.borrow_mut();
+            if current.is_none() {
+                *current = Some(handler);
+            }
+        }
+        if let Some(key) = key {
+            press_key(key, input);
         }
     }
+}
+
+/// ClownNotes: sends a key press and release with no character, as a
+/// hardware key would, so the focused view's key bindings take it.
+fn press_key(key: &str, input: &mut dyn FnMut(PlatformInput) -> DispatchEventResult) {
+    let keystroke = gpui::Keystroke {
+        modifiers: gpui::Modifiers::default(),
+        key: key.to_string(),
+        key_char: None,
+    };
+    input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    }));
+    input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
 }
 
 pub(super) fn finish_composition(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
