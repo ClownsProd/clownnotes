@@ -42,6 +42,15 @@ fn min_w(node: &BoardNode) -> f64 {
     MIN_W * node.scale
 }
 
+/// Where a card starts and how wide it is once its left or right edge has
+/// been dragged by `dx` board units. The other edge stays where it was, also
+/// when the card is as narrow as it gets.
+fn resized(node: &BoardNode, left: bool, dx: f64) -> (f64, f64) {
+    let old = node.w.max(min_w(node));
+    let w = (if left { old - dx } else { old + dx }).max(min_w(node));
+    (if left { node.x + old - w } else { node.x }, w)
+}
+
 /// The height of a card that does not follow its content (a page card).
 fn fixed_h(node: &BoardNode) -> f64 {
     CARD_H * node.scale
@@ -138,8 +147,9 @@ enum Drag {
     /// Drawing a rectangle on the surface to select what it touches.
     /// `kept` was selected before and stays selected (with Shift).
     Area { start: Point<Pixels>, at: Point<Pixels>, kept: Vec<Selected> },
-    /// Changing a card's width.
-    Resize { id: Id, start: Point<Pixels>, dw: f32 },
+    /// Changing a card's width by its left or right edge, which is `dx`
+    /// screen pixels from where it was; the other edge stays in place.
+    Resize { id: Id, left: bool, start: Point<Pixels>, dx: f32 },
     /// Pulling a connector out of one side of a card towards the pointer.
     Connect { from: Id, side: &'static str, at: Point<Pixels> },
     /// Moving one end of a connector to another card or side: its `to`
@@ -549,7 +559,11 @@ impl PageView {
                 x += dx;
                 y += dy;
             }
-            Some(Drag::Resize { id, dw, .. }) if *id == node.id => w = (w + dw / zoom).max(min_w(node) as f32),
+            Some(Drag::Resize { id, left, dx, .. }) if *id == node.id => {
+                let (new_x, new_w) = resized(node, *left, (dx / zoom) as f64);
+                x = new_x as f32 * zoom + pan_x;
+                w = new_w as f32;
+            }
             _ => {}
         }
         let h = if self.grows(node) {
@@ -1058,7 +1072,7 @@ impl PageView {
                 }
                 self.board.selected = selected;
             }
-            Some(Drag::Resize { start, dw, .. }) => *dw = f(position.x - start.x),
+            Some(Drag::Resize { start, dx, .. }) => *dx = f(position.x - start.x),
             Some(Drag::Connect { at, .. } | Drag::MoveEnd { at, .. }) => *at = position,
             Some(Drag::Draw { points }) => {
                 // A point every pixel and a half on screen is plenty.
@@ -1110,11 +1124,11 @@ impl PageView {
         let (board, cards) = self.board_cards();
         match self.board.drag.take() {
             Some(Drag::Move { dx, dy, .. }) => self.move_selected(dx, dy, cx),
-            Some(Drag::Resize { id, dw, .. }) => {
-                if dw != 0.
+            Some(Drag::Resize { id, left, dx, .. }) => {
+                if dx != 0.
                     && let Some(mut node) = cards.into_iter().find(|n| n.id == id)
                 {
-                    node.w = (node.w.max(min_w(&node)) + dw as f64 / zoom).max(min_w(&node));
+                    (node.x, node.w) = resized(&node, left, dx as f64 / zoom);
                     self.change_board(cx, |doc| doc.put_node(&node));
                 }
             }
@@ -2043,7 +2057,6 @@ impl PageView {
         });
 
         let node_for_down = node.clone();
-        let resized = node.id.clone();
         // Per card, so that hovering one card reveals only its own connector dots.
         let hover_group = SharedString::from(format!("board-node-{}", node.id));
         let handles = !read_only && matches!(self.board.tool, Tool::Select | Tool::Note) && !editing && !self.board.space;
@@ -2156,14 +2169,16 @@ impl PageView {
                     cx.notify();
                 }),
             )
-            // The right edge of a selected note changes its width.
+            // The left and right edges of a selected note change its width;
+            // its height follows its text.
             .when(handles && alone && grows, |this| {
-                this.child(
+                this.children([true, false].map(|left| {
+                    let id = node.id.clone();
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .right(px(-4.))
+                        .map(|this| if left { this.left(px(-4.)) } else { this.right(px(-4.)) })
                         .w(px(8.))
                         .cursor_col_resize()
                         .on_mouse_down(
@@ -2171,11 +2186,11 @@ impl PageView {
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.board.drag =
-                                    Some(Drag::Resize { id: resized.clone(), start: event.position, dw: 0. });
+                                    Some(Drag::Resize { id: id.clone(), left, start: event.position, dx: 0. });
                                 cx.notify();
                             }),
-                        ),
-                )
+                        )
+                }))
             })
             // The dots connectors are pulled out of, one on each side.
             .children(dots)
@@ -2542,7 +2557,7 @@ pub(crate) fn touch_reaches(hitbox: &Hitbox, at: Point<Pixels>, window: &mut Win
 
 #[cfg(test)]
 mod tests {
-    use super::{Curve, LABEL_MAX_W, Rect, label_half_size, near_line};
+    use super::{BoardNode, Curve, LABEL_MAX_W, NodeKind, Rect, label_half_size, near_line, resized};
 
     fn close(a: (f32, f32), b: (f32, f32)) -> bool {
         (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
@@ -2595,6 +2610,28 @@ mod tests {
         assert_eq!(card.side_touched((290., 140.), 36.), Some("right"));
         assert_eq!(card.side_touched((200., 175.), 36.), Some("bottom"));
         assert_eq!(card.side_touched((200., 140.), 36.), None);
+    }
+
+    #[test]
+    fn a_card_is_resized_by_either_edge() {
+        let node = BoardNode {
+            id: "n".to_owned(),
+            kind: NodeKind::Text,
+            page_id: None,
+            text: String::new(),
+            x: 100.,
+            y: 0.,
+            w: 300.,
+            h: 0.,
+            color: None,
+            scale: 1.,
+        };
+        assert_eq!(resized(&node, false, 50.), (100., 350.));
+        assert_eq!(resized(&node, true, -50.), (50., 350.));
+        assert_eq!(resized(&node, true, 50.), (150., 250.));
+        // At its narrowest, the edge that is not dragged is still in place.
+        assert_eq!(resized(&node, true, 500.), (220., 180.));
+        assert_eq!(resized(&node, false, -500.), (100., 180.));
     }
 
     #[test]
