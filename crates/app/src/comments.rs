@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use clown_core::comments::{Anchor, Comment, CommentBody, NewThread, PageThreads, Thread};
 use clown_core::links::mentions;
 use clown_core::search::Query;
+use clown_core::tasks::{PageTask, find, last_for};
 use clown_core::{BoardNode, Id};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,6 +47,10 @@ pub enum Spot {
     Mention(Id),
     /// Where the page says what was searched for.
     Words(Query),
+    /// A task, in the note or on a card.
+    Task(PageTask),
+    /// The last open task of this person.
+    TaskOf(Id),
 }
 
 /// Where on the page a thread belongs.
@@ -849,6 +854,24 @@ impl PageView {
                     self.show_on_board(card.id.clone(), window, cx);
                 }
             }
+            Some(Spot::Task(task)) => {
+                self.awaited = None;
+                match task.node_id {
+                    Some(node) => self.show_on_board(node, window, cx),
+                    None => {
+                        let line = find(&self.doc.text(), task.line, &task.text).map_or(task.line, |task| task.line);
+                        self.show_line(line, window, cx);
+                    }
+                }
+            }
+            Some(Spot::TaskOf(user)) => {
+                self.awaited = None;
+                if let Some(task) = last_for(&self.doc.text(), &user) {
+                    self.show_line(task.line, window, cx);
+                } else if let Some(card) = self.board_cards().1.iter().find(|card| last_for(&card.text, &user).is_some()) {
+                    self.show_on_board(card.id.clone(), window, cx);
+                }
+            }
             Some(Spot::Words(query)) => {
                 self.awaited = None;
                 let in_note = query.place(&self.doc.text());
@@ -858,7 +881,7 @@ impl PageView {
                 let card = on_cards.rev().max_by_key(|(count, _)| *count);
                 match (in_note, card) {
                     (Some((count, at)), card) if card.is_none_or(|(on_card, _)| on_card <= count) => {
-                        self.note.update(cx, |note, cx| note.set_found(Some(query), cx));
+                        self.note.update(cx, |note, cx| note.mark_words(query, cx));
                         self.show_text(at, window, cx);
                     }
                     (_, Some((_, card))) => self.show_on_board(card.clone(), window, cx),
@@ -866,6 +889,14 @@ impl PageView {
                 }
             }
         }
+    }
+
+    /// Brings a line of the note's markdown into view and marks it.
+    fn show_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.doc.text();
+        let at = text.split_inclusive('\n').take(line as usize).map(str::len).sum();
+        self.note.update(cx, |note, cx| note.mark_block(at, cx));
+        self.show_text(at, window, cx);
     }
 
     /// Brings a place in the note, given in its markdown, into view.

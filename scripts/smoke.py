@@ -254,6 +254,17 @@ ids = [t["thread_id"] for t in every_thread]
 check("MCP resolves threads", started["thread_id"] in ids and started["thread_id"] not in [t["thread_id"] for t in open_threads], str(every_thread))
 check("MCP reads the inbox", "unread" in json.loads(tool(api, "list_inbox", include_read=True)[1]))
 
+# Tasks: one list of what the pages say.
+todo = call("POST", f"/api/orgs/{org['id']}/pages", {"title": "To do", "markdown": f"- [ ] Second due:2031-02-02\n- [ ] First [@A](user:{people[0]['id']}) due:2031-01-01\n"}, admin)
+error, text = tool(api, "list_tasks", org_id=org["id"], due="2031-12-31")
+tasks = json.loads(text)
+check("tasks are listed by date", [t["line"] for t in tasks] == [1, 0] and tasks[0]["people"][0]["id"] == people[0]["id"], text)
+error, text = tool(api, "set_task_done", page_id=todo["id"], line=1, text=tasks[0]["text"])
+check("MCP ticks a task on its page", not error and "- [x] First" in json.loads(tool(api, "get_page", page_id=todo["id"])[1])["markdown"], text)
+call("POST", f"/api/pages/{todo['id']}/tasks", {"line": 0, "text": "Another", "done": True}, admin, expect=400)
+left = call("GET", f"/api/orgs/{org['id']}/tasks?due=2031-12-31", token=admin)
+check("done tasks leave the list", [t["line"] for t in left] == [0], str(left))
+
 # Export: a zip of markdown files, an exact copy and the files, for members.
 call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, stranger, expect=403)
 ticket = call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, user)

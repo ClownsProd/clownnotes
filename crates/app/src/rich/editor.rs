@@ -11,12 +11,13 @@ use std::sync::Arc;
 use clown_core::Viewer;
 use clown_core::links::USER_SCHEME;
 use clown_core::search::Query;
+use clown_core::tasks::{DUE, due_in};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::element::{BlockText, EditState, InlineMath, PeerMark, TextLayout};
+use super::element::{BlockText, EditState, InlineMath, PeerMark, TextLayout, restyle};
 use super::math::MathBlock;
 use super::model::{self, BOLD, Block, CODE, ITALIC, Kind, MATH, Rich, STRIKE, Style, TINTS, UNDERLINE};
 use crate::media::{self, Loaded, MediaKind};
@@ -185,6 +186,9 @@ pub enum RichEvent {
     Comment,
     /// A [`TextMark`] was clicked.
     PickMark(String),
+    /// A due date is to be chosen for the to-do with the caret; see
+    /// [`RichEditor::set_due`].
+    PickDate,
 }
 
 /// A piece of the note shown on a tinted ground, given by its places in the
@@ -194,6 +198,13 @@ pub struct TextMark {
     pub range: Range<usize>,
     /// Shown stronger, as the one being looked at.
     pub strong: bool,
+}
+
+/// What to show marked in a note just opened.
+enum Found {
+    Words(Query),
+    /// The block with this id.
+    Block(u64),
 }
 
 /// A [`TextMark`] placed in the blocks.
@@ -245,6 +256,7 @@ pub enum Caret {
 enum MenuAction {
     Kind(Kind),
     LinkPage,
+    DueDate,
     /// Upload pictures and videos (`true`) or any file.
     Upload(bool),
     Mention(Viewer),
@@ -271,6 +283,7 @@ fn menu_items() -> Vec<MenuItem> {
         item("Bulleted list", "A simple list", Lucide::List, MenuAction::Kind(Kind::Bullet)),
         item("Numbered list", "A list with numbers", Lucide::ListOrdered, MenuAction::Kind(Kind::Numbered(1))),
         item("To-do list", "Tasks to tick off", Lucide::ListTodo, MenuAction::Kind(Kind::Todo(false))),
+        item("Due date", "A to-do with a date", Lucide::CalendarDays, MenuAction::DueDate),
         item("Code block", "Code with formatting kept", Lucide::SquareCode, MenuAction::Kind(Kind::Code(String::new()))),
         item("Quote", "A quotation", Lucide::TextQuote, MenuAction::Kind(Kind::Quote)),
         item("Formula", "Mathematics in LaTeX", Lucide::Sigma, MenuAction::Kind(Kind::Math)),
@@ -322,9 +335,9 @@ pub struct RichEditor {
     starts: Vec<usize>,
     peers: Vec<Peer>,
     marks: Vec<Mark>,
-    /// The words searched for, shown marked until the note is clicked or
-    /// written in.
-    found: Option<Query>,
+    /// What the person came here for, shown marked until the note is clicked
+    /// or written in.
+    found: Option<Found>,
     /// Whether text can be commented on.
     can_comment: bool,
     /// Whether this is for writing something short that is then sent, such
@@ -505,6 +518,15 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
             background_color: None,
             underline: None,
             strikethrough: None,
+        });
+    }
+    if let Some((range, date)) = due_of(block) {
+        let color = if !done && date < crate::ui::today() { theme.danger } else { theme.muted_foreground };
+        restyle(&mut runs, range, |run| TextRun {
+            color,
+            background_color: Some(color.opacity(0.14)),
+            underline: None,
+            ..run
         });
     }
     runs
@@ -769,6 +791,23 @@ fn inline_math(block: &Block, caret: Option<usize>, cx: &App) -> InlineMath {
     InlineMath { formulas, color: base, error_color: theme.red, source_background: theme.muted }
 }
 
+/// Where a to-do gives its due date, and which.
+fn due_of(block: &Block) -> Option<(Range<usize>, String)> {
+    let first_line = block.text.text.split('\n').next().filter(|_| matches!(block.kind, Kind::Todo(_)))?;
+    due_in(first_line)
+}
+
+/// What a block's text shows instead of what it says: the names people go by
+/// now, where it names them by others, and a due date in a few letters.
+fn shown_instead(block: &Block, cx: &App) -> Vec<(Range<usize>, SharedString)> {
+    let mut instead = new_names(block, cx);
+    if let Some((range, date)) = due_of(block) {
+        instead.push((range, format!("\u{a0}{}\u{a0}", crate::ui::short_date(&date, &crate::ui::today())).into()));
+        instead.sort_by_key(|(range, _)| range.start);
+    }
+    instead
+}
+
 /// Where a block's text names people by names they do not go by any more,
 /// and the ones they do.
 fn new_names(block: &Block, cx: &App) -> Vec<(Range<usize>, SharedString)> {
@@ -797,7 +836,7 @@ fn static_text(block: &Block, cx: &App) -> AnyElement {
     let (size, line) = text_metrics(&block.kind);
     BlockText::new(block.text.text.clone().into(), text_runs(block, false, cx), rems(size), rems(line))
         .math(inline_math(block, None, cx))
-        .names(new_names(block, cx))
+        .names(shown_instead(block, cx))
         .into_any_element()
 }
 
@@ -1039,8 +1078,14 @@ impl RichEditor {
     }
 
     /// Marks the words of a search.
-    pub fn set_found(&mut self, found: Option<Query>, cx: &mut Context<Self>) {
-        self.found = found;
+    pub fn mark_words(&mut self, query: Query, cx: &mut Context<Self>) {
+        self.found = Some(Found::Words(query));
+        cx.notify();
+    }
+
+    /// Marks the block at a place in the markdown.
+    pub fn mark_block(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.found = Some(Found::Block(self.ids[self.block_at_source(at)]));
         cx.notify();
     }
 
@@ -2010,6 +2055,49 @@ impl RichEditor {
         self.commit(cx);
     }
 
+    /// The due date of the to-do with the caret.
+    pub fn due(&self) -> Option<String> {
+        due_of(self.blocks.get(self.head.block)?).map(|(_, date)| date)
+    }
+
+    /// Gives the to-do with the caret another due date, or none.
+    pub fn set_due(&mut self, date: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let ix = self.head.block;
+        let known = self.blocks.get(ix).and_then(due_of).map(|(range, _)| range);
+        self.anchor = self.head;
+        if let Some(mut range) = known {
+            let with = date.map(|date| Rich::plain(&format!("{DUE}{date}"))).unwrap_or_default();
+            let text = &mut self.blocks[ix].text;
+            // The space before it goes with it.
+            if with.is_empty() && text.text[..range.start].ends_with(' ') {
+                range.start -= 1;
+            }
+            let end = range.start + with.len();
+            text.replace(range, with);
+            self.touch(ix);
+            self.set_caret(Pos { block: ix, offset: end }, false);
+        } else if let Some(date) = date {
+            let before = &self.blocks[ix].text.text[..self.head.offset];
+            let space = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+            self.insert_rich(Rich::plain(&format!("{space}{DUE}{date} ")));
+        }
+        self.commit(cx);
+        window.focus(&self.focus, cx);
+    }
+
+    /// The block whose due date is drawn at `position`, and the end of it.
+    fn due_at(&self, position: Point<Pixels>) -> Option<Pos> {
+        (0..self.blocks.len()).find_map(|ix| {
+            let (range, _) = due_of(&self.blocks[ix])?;
+            let (bounds, layout) = self.layout_of(ix)?;
+            let hit = layout.selection_rects(range.clone(), bounds.origin).iter().any(|rect| rect.contains(&position));
+            hit.then_some(Pos { block: ix, offset: range.end })
+        })
+    }
+
     pub fn insert_page_link(&mut self, title: &str, target: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut rich = Rich::default();
         rich.push(title, &Style { link: Some(target.into()), ..Style::default() });
@@ -2100,6 +2188,13 @@ impl RichEditor {
             MenuAction::LinkPage => {
                 self.commit(cx);
                 cx.emit(RichEvent::PickPage);
+            }
+            MenuAction::DueDate => {
+                if matches!(self.blocks[ix].kind, Kind::Paragraph | Kind::Bullet | Kind::Numbered(_)) {
+                    self.set_kind(Kind::Todo(false), cx);
+                }
+                self.commit(cx);
+                cx.emit(RichEvent::PickDate);
             }
             MenuAction::Upload(media) => {
                 self.commit(cx);
@@ -2642,8 +2737,12 @@ impl Render for RichEditor {
                 .filter_map(|mark| Some((self.part_between(mark.start, mark.end, ix)?, crate::theme::commented(mark.strong))))
                 .collect();
             if let Some(found) = &self.found {
-                let color = crate::theme::commented(true);
-                marks.extend(found.marks(&block.text.text).into_iter().map(|range| (range, color)));
+                let ranges = match found {
+                    Found::Words(query) => query.marks(&block.text.text),
+                    Found::Block(found) if *found == id => vec![0..block.text.len()],
+                    Found::Block(_) => Vec::new(),
+                };
+                marks.extend(ranges.into_iter().map(|range| (range, crate::theme::commented(true))));
             }
             let commented = marks.first().map(|(_, color)| *color);
             let text = if !block.kind.has_text() || (shown_whole(&block.kind) && !raw_editing) {
@@ -2654,7 +2753,7 @@ impl Render for RichEditor {
                 let caret_here = (is_head && editing).then_some(self.head.offset);
                 let mut element = BlockText::new(block.text.text.clone().into(), runs, rems(size), rems(line))
                     .math(inline_math(block, caret_here, cx))
-                    .names(new_names(block, cx));
+                    .names(shown_instead(block, cx));
                 let wants_placeholder = (is_head && editing) || (only_empty && !self.read_only);
                 if wants_placeholder && block.text.is_empty() {
                     let text = if only_empty && !is_head || (only_empty && !focused) {
@@ -2923,10 +3022,19 @@ impl Render for RichEditor {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
+                    this.found = None;
+                    if !this.read_only
+                        && event.click_count == 1
+                        && !event.modifiers.modified()
+                        && let Some(pos) = this.due_at(event.position)
+                    {
+                        this.move_to(pos, false, window, cx);
+                        cx.emit(RichEvent::PickDate);
+                        return;
+                    }
                     if !this.read_only {
                         window.request_virtual_keyboard();
                     }
-                    this.found = None;
                     let Some(pos) = this.hit(event.position) else { return };
                     this.kinds_open = false;
                     this.tints_open = false;

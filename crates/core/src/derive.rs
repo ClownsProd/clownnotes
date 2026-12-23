@@ -9,6 +9,7 @@ use crate::doc::{Board, NodeKind};
 use crate::links::{LinkTarget, ParsedLink, normalize_title, parse_links};
 use crate::model::{GraphEdge, GraphPage, Id, LinkKind, OrgGraph, PageBrief, PageMeta, PageRelations, Relation, SearchHit};
 use crate::search::{Candidate, Query, Search};
+use crate::tasks::{PageTask, Task, TaskFilter, page_tasks, sort};
 
 /// What relations and search read from one page's document.
 #[derive(Clone, Debug, Default)]
@@ -16,11 +17,13 @@ pub struct PageContent {
     pub text: String,
     pub links: Vec<ParsedLink>,
     pub board: Board,
+    /// Its tasks, each with the card it is on.
+    pub tasks: Vec<(Option<Id>, Task)>,
 }
 
 impl PageContent {
     pub fn new(text: String, board: Board) -> Self {
-        Self { links: parse_links(&text), text, board }
+        Self { links: parse_links(&text), tasks: page_tasks(&text, &board), text, board }
     }
 
     /// Everything relations are built from: when it is unchanged after an
@@ -315,6 +318,26 @@ impl<'a> Corpus<'a> {
             }
         }
         graph
+    }
+
+    /// The tasks on every page. There is nobody here to give them to, so
+    /// nobody they name is listed.
+    pub fn tasks(&self, filter: &TaskFilter) -> Vec<PageTask> {
+        let mut tasks: Vec<PageTask> = Vec::new();
+        for page in self.pages {
+            let wanted = |task: &Task| filter.allows(task.done, &task.people, task.due.as_deref());
+            tasks.extend(self.content(&page.id).tasks.iter().filter(|(_, task)| wanted(task)).map(|(node_id, task)| PageTask {
+                page: PageBrief { id: page.id.clone(), title: page.title.clone() },
+                node_id: node_id.clone(),
+                line: task.line,
+                text: task.text.clone(),
+                done: task.done,
+                people: Vec::new(),
+                due: task.due.clone(),
+            }));
+        }
+        sort(&mut tasks);
+        tasks
     }
 
     /// Pages holding the words of `query` (see `search.rs`), best first.

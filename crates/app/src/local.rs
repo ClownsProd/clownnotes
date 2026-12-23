@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use clown_core::derive::{Corpus, PageContent};
+use clown_core::tasks::{self, TaskFilter, TickTask};
 use clown_core::doc::{DocError, VersionVector};
 use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
 use clown_core::workspace_doc::WorkspaceDoc;
@@ -90,6 +91,12 @@ impl Doc {
             Doc::Page(id) => format!("page:{id}"),
         }
     }
+}
+
+/// What of a page's content changed.
+struct Changed {
+    relations: bool,
+    tasks: bool,
 }
 
 /// One workspace, loaded.
@@ -178,10 +185,14 @@ impl Space {
 
     /// Re-reads a page's content after its document changed; true when its
     /// relations may have changed.
-    fn refresh(&mut self, page: &str) -> bool {
+    fn refresh(&mut self, page: &str) -> Changed {
         let doc = self.doc(page);
         let content = PageContent::new(doc.text(), doc.board());
-        let changed = self.content.get(page).is_none_or(|old| old.signature() != content.signature());
+        let old = self.content.get(page);
+        let changed = Changed {
+            relations: old.is_none_or(|old| old.signature() != content.signature()),
+            tasks: old.map_or(!content.tasks.is_empty(), |old| old.tasks != content.tasks),
+        };
         self.content.insert(page.to_owned(), content);
         self.dirty.insert(page.to_owned());
         changed
@@ -466,11 +477,15 @@ impl LocalBackend {
                 let update = page_doc.updates_since(&before);
                 let after = page_doc.version();
                 if !update.is_empty() {
-                    let relations_changed = space.refresh(page);
+                    let changed = space.refresh(page);
+                    let org = space.id();
                     // Open pages merge it like an edit from the server.
                     Self::broadcast(state, ServerMsg::Update { page: page.clone(), data: b64_encode(&update) });
-                    if relations_changed {
+                    if changed.relations {
                         Self::broadcast(state, ServerMsg::RelationsChanged { page: page.clone() });
+                    }
+                    if changed.tasks {
+                        Self::broadcast(state, ServerMsg::TasksChanged { org });
                     }
                 }
                 Ok((before, after))
@@ -598,6 +613,31 @@ impl LocalBackend {
                 let space = &state.spaces[space_of(&state.spaces, org)?];
                 let pages = space.tree.pages();
                 json(&Corpus::new(&pages, &space.content).graph())
+            }
+            ("GET", ["orgs", org, "tasks"]) => {
+                let space = &state.spaces[space_of(&state.spaces, org)?];
+                let pages = space.tree.pages();
+                let filter = TaskFilter { done: param("done").as_deref() == Some("true"), ..Default::default() };
+                json(&Corpus::new(&pages, &space.content).tasks(&filter))
+            }
+            ("POST", ["pages", id, "tasks"]) => {
+                let task: TickTask = parse(body)?;
+                let at = space_of_page(&state.spaces, id)?;
+                let space = &mut state.spaces[at];
+                let doc = space.doc(id);
+                let before = doc.version();
+                if !tasks::tick(doc, &task).map_err(bad)? {
+                    return Err(fail(400, "this task has been changed or removed in the meantime"));
+                }
+                let data = b64_encode(&doc.updates_since(&before));
+                space.refresh(id);
+                space.tree.touch(id, now).map_err(bad)?;
+                space.tree_dirty = true;
+                state.changed_here();
+                let org = state.spaces[at].id();
+                Self::broadcast(state, ServerMsg::Update { page: (*id).to_owned(), data });
+                Self::broadcast(state, ServerMsg::TasksChanged { org });
+                (200, Vec::new())
             }
             ("GET", ["orgs", org, "search"]) => {
                 let space = &state.spaces[space_of(&state.spaces, org)?];
@@ -789,13 +829,17 @@ impl LocalBackend {
                     log::error!("page {page}: an update did not import: {e}");
                     return;
                 }
-                let relations_changed = space.refresh(&page);
+                let changed = space.refresh(&page);
+                let org = space.id();
                 if space.tree.touch(&page, net::now_ms()).is_ok() {
                     space.tree_dirty = true;
                 }
                 state.changed_here();
-                if relations_changed {
+                if changed.relations {
                     Self::broadcast(state, ServerMsg::RelationsChanged { page });
+                }
+                if changed.tasks {
+                    Self::broadcast(state, ServerMsg::TasksChanged { org });
                 }
             }
             ClientMsg::Ping => {
@@ -852,6 +896,7 @@ impl net::Transport for LocalBackend {
 
 #[cfg(test)]
 mod tests {
+    use clown_core::tasks::PageTask;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
     use super::*;
@@ -911,6 +956,24 @@ mod tests {
         assert!(hits.is_empty());
         let hits: Vec<SearchHit> = call(&backend, "GET", &format!("/api/orgs/{org}/search?q=roadmap"), ());
         assert_eq!(hits[0].page.id, b.id);
+        let todo: PageMeta = call(&backend, "POST", &format!("/api/orgs/{org}/pages"), CreatePageRequest {
+            title: Some("To do".into()),
+            markdown: Some("- [ ] later\n- [ ] first due:2026-01-01".into()),
+            ..Default::default()
+        });
+        let listed = || -> Vec<PageTask> { call(&backend, "GET", &format!("/api/orgs/{org}/tasks"), ()) };
+        assert_eq!(listed().iter().map(|task| task.line).collect::<Vec<_>>(), [1, 0]);
+        let tick = |text: &str| TickTask { node_id: None, line: 0, text: text.into(), done: true };
+        call::<()>(&backend, "POST", &format!("/api/pages/{}/tasks", todo.id), tick("later"));
+        assert_eq!(listed().len(), 1);
+        assert_eq!(backend.request("POST", &format!("/api/pages/{}/tasks", todo.id), serde_json::to_vec(&tick("gone")).unwrap()).0, 400);
+        let told = messages(&mut events);
+        assert!(told.iter().any(|m| matches!(m, ServerMsg::Update { page, .. } if *page == todo.id)));
+        assert!(told.iter().any(|m| matches!(m, ServerMsg::TasksChanged { .. })));
+        let _: () = call(&backend, "DELETE", &format!("/api/pages/{}", todo.id), ());
+        assert!(listed().is_empty());
+        let _: () = call(&backend, "POST", &format!("/api/pages/{}/purge", todo.id), ());
+
         let graph: OrgGraph = call(&backend, "GET", &format!("/api/orgs/{org}/graph"), ());
         assert_eq!(graph.edges.len(), 2, "parent and wikilink");
 

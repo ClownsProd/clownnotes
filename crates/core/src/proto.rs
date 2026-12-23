@@ -73,6 +73,8 @@ pub enum ServerMsg {
     RelationsChanged { page: Id },
     /// Comments on a page were written, changed or resolved.
     CommentsChanged { page: Id },
+    /// Tasks on the organization's pages were written, changed or ticked.
+    TasksChanged { org: Id },
     /// There is something new in this person's inbox, or it was read.
     InboxChanged,
     /// Who has a page open, sent to everyone subscribed to it when that changes.

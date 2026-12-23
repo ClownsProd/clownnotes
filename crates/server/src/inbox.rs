@@ -8,6 +8,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use clown_core::inbox::*;
 use clown_core::links::mention_line;
+use clown_core::tasks::last_for;
 use clown_core::{Id, PageMeta, User, Viewer};
 use rusqlite::params;
 
@@ -45,6 +46,7 @@ const SAME_MENTION_MS: i64 = 10 * 60 * 1000;
 fn kind_name(kind: NoticeKind) -> &'static str {
     match kind {
         NoticeKind::Mention => "mention",
+        NoticeKind::Task => "task",
         NoticeKind::Reply => "reply",
         NoticeKind::Comment => "comment",
     }
@@ -81,11 +83,13 @@ impl Store {
         let kind = kind_name(news.kind);
         let (comment, thread) = news.comment.unzip();
         if thread.is_none() {
+            // Another task from the same person, though, is another task.
+            let same_for = if news.kind == NoticeKind::Task { 0 } else { SAME_MENTION_MS };
             let known: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM notifications
                     WHERE user_id = ?1 AND kind = ?2 AND page_id = ?3 AND thread_id IS NULL
                       AND (read_at IS NULL OR (actor_id = ?4 AND created_at > ?5)))",
-                params![user_id, kind, news.page_id, news.actor, now - SAME_MENTION_MS],
+                params![user_id, kind, news.page_id, news.actor, now - same_for],
                 |r| r.get(0),
             )?;
             if known {
@@ -128,6 +132,7 @@ impl Store {
                 continue;
             }
             let kind = match row.get::<_, String>(1)?.as_str() {
+                "task" => NoticeKind::Task,
                 "reply" => NoticeKind::Reply,
                 "comment" => NoticeKind::Comment,
                 _ => NoticeKind::Mention,
@@ -151,13 +156,17 @@ impl Store {
         )?;
         for notice in notices.iter_mut().take(LISTED).filter(|notice| notice.thread_id.is_none()) {
             let found = texts.query_map([&notice.page_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-            notice.text = found.iter().find_map(|text| mention_line(text, &user.id)).unwrap_or_default().to_owned();
+            notice.text = match notice.kind {
+                NoticeKind::Task => found.iter().find_map(|text| last_for(text, &user.id)).map(|task| task.text),
+                _ => found.iter().find_map(|text| mention_line(text, &user.id)).map(str::to_owned),
+            }
+            .unwrap_or_default();
         }
         Ok(notices)
     }
 
     /// Returns whether anything was unread.
-    fn read_notices(&self, user_id: &str, what: &ReadNotices) -> AppResult<bool> {
+    pub fn read_notices(&self, user_id: &str, what: &ReadNotices) -> AppResult<bool> {
         let db = self.db();
         let now = now_ms();
         if what.all {

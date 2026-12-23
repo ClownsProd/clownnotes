@@ -49,6 +49,8 @@ pub fn router() -> Router<AppState> {
         .route("/orgs/{org}/pages", get(list_pages).post(create_page))
         .route("/orgs/{org}/search", get(search))
         .route("/orgs/{org}/graph", get(graph))
+        .route("/orgs/{org}/tasks", get(crate::tasks::list_handler))
+        .route("/pages/{id}/tasks", post(crate::tasks::tick_handler))
         .route("/orgs/{org}/trash", get(trash).delete(empty_trash))
         .route("/orgs/{org}/publish", get(get_publication).post(publish_org).delete(unpublish_org))
         .route("/orgs/{org}/import", post(crate::import_md::import).layer(DefaultBodyLimit::disable()))

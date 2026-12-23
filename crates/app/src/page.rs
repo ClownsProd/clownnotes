@@ -11,6 +11,7 @@ use clown_core::links::{PAGE_SCHEME, USER_SCHEME};
 use clown_core::proto::CursorAt;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::calendar::{Calendar, CalendarEvent, CalendarState};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::NotificationType;
@@ -104,6 +105,8 @@ pub struct PageView {
     last_visible: Bounds<Pixels>,
     /// The dialog choosing a page to link to, while it is open.
     link_picker: Option<(Entity<PagePicker>, Subscription)>,
+    /// The calendar, while a due date is chosen in it.
+    date_picker: Option<Subscription>,
     /// Events of the history dialog, while it may be open.
     history_dialog: Option<Subscription>,
     mode: Mode,
@@ -228,6 +231,7 @@ impl PageView {
             note,
             note_editor,
             link_picker: None,
+            date_picker: None,
             history_dialog: None,
             note_scroll: ScrollHandle::new(),
             last_visible: Bounds::default(),
@@ -507,8 +511,10 @@ impl PageView {
             RichEvent::Redo => self.undo(true, window, cx),
             RichEvent::OpenLink(url) => self.open_link(url, cx),
             RichEvent::PickPage => self.pick_page_link(editor, window, cx),
+            RichEvent::PickDate => self.pick_date(editor, window, cx),
             RichEvent::Blur => {
-                if on_board && !editor.read(cx).is_focused(window) && self.link_picker.is_none() {
+                let picking = self.link_picker.is_some() || self.date_picker.is_some();
+                if on_board && !editor.read(cx).is_focused(window) && !picking {
                     self.stop_note_edit(cx);
                 }
             }
@@ -738,6 +744,67 @@ impl PageView {
         self.link_picker = Some((picker.clone(), subscription));
         window.open_dialog(cx, move |dialog, window, _| {
             dialog.title("Link to page").width(ui::dialog_width(480., window)).child(picker.clone())
+        });
+    }
+
+    /// Asks for the due date of the to-do with the caret.
+    fn pick_date(&mut self, editor: Entity<RichEditor>, window: &mut Window, cx: &mut Context<Self>) {
+        let known = editor.read(cx).due();
+        let calendar = cx.new(|cx| {
+            let mut state = CalendarState::new(window, cx);
+            if let Some(date) = known.as_ref().and_then(|date| date.parse::<jiff::civil::Date>().ok()) {
+                state.set_date(date, window, cx);
+            }
+            state
+        });
+        // What every way to choose a date does with it.
+        let chosen = {
+            let (view, editor) = (cx.entity(), editor.clone());
+            move |date: Option<String>, window: &mut Window, cx: &mut App| {
+                window.close_dialog(cx);
+                editor.update(cx, |editor, cx| editor.set_due(date.as_deref(), window, cx));
+                view.update(cx, |view, _| view.date_picker = None);
+            }
+        };
+        let on_calendar = chosen.clone();
+        self.date_picker = Some(cx.subscribe_in(&calendar, window, move |_, _, event: &CalendarEvent, window, cx| {
+            let CalendarEvent::Selected(date) = event;
+            if let Some(date) = date.start().map(|date| date.to_string()) {
+                let on_calendar = on_calendar.clone();
+                window.defer(cx, move |window, cx| on_calendar(Some(date), window, cx));
+            }
+        }));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let today = net::now_ms() + net::local_offset_ms();
+            let in_days = |days: i64| ui::format_date(today + days * 86_400_000);
+            let quick = |id: &'static str, label: &'static str, date: Option<String>| {
+                let chosen = chosen.clone();
+                Button::new(id).outline().small().label(label).on_click(move |_, window, cx| chosen(date.clone(), window, cx))
+            };
+            let view = view.clone();
+            dialog
+                .title("Due date")
+                .width(ui::dialog_width(360., window))
+                .on_cancel(move |_, _, cx| {
+                    let _ = view.update(cx, |view, _| view.date_picker = None);
+                    true
+                })
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .child(quick("due-today", "Today", Some(in_days(0))))
+                                .child(quick("due-tomorrow", "Tomorrow", Some(in_days(1))))
+                                .child(quick("due-week", "In a week", Some(in_days(7))))
+                                .when(known.is_some(), |this| this.child(quick("due-none", "No date", None))),
+                        )
+                        .child(Calendar::new(&calendar).first_day_of_week(jiff::civil::Weekday::Monday)),
+                )
         });
     }
 

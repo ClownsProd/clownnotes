@@ -13,6 +13,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use clown_core::comments::{Anchor, NewThread, Thread};
+use clown_core::tasks::{TaskFilter, TickTask, days_of};
 use clown_core::tree::{children_map, subtree_ids};
 use clown_core::*;
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::auth::Auth;
 use crate::comments;
+use crate::tasks;
 use crate::error::{AppError, AppResult};
 use crate::ops;
 
@@ -228,6 +230,31 @@ fn tools() -> Vec<Value> {
             &["page_id"],
         ),
         tool(
+            "list_tasks",
+            "The tasks of an organization: every list item with a checkbox (- [ ] ...) on any page or whiteboard card, \
+             by due date. A task names who it is for as [@Name](user:ID) and when it is due as due:YYYY-MM-DD; to add \
+             or change one, edit the page it is on.",
+            json!({
+                "org_id": s("Organization id."),
+                "person": s("Only tasks of this person (an id from list_people)."),
+                "due": s("Only tasks due on this date or before it, as YYYY-MM-DD."),
+                "include_done": { "type": "boolean", "description": "Also list those that are done; default false." },
+            }),
+            &["org_id"],
+        ),
+        tool(
+            "set_task_done",
+            "Tick a task from list_tasks, or untick it, on the page it is written on.",
+            json!({
+                "page_id": s("The page the task is on."),
+                "node_id": s("The whiteboard card it is on, if it is on one."),
+                "line": { "type": "integer", "description": "Its line, as listed." },
+                "text": s("Its text, exactly as listed."),
+                "done": { "type": "boolean", "description": "false unticks it; default true." },
+            }),
+            &["page_id", "line", "text"],
+        ),
+        tool(
             "list_people",
             "The people who can open an organization's pages, with the ids to mention them by: [@Name](user:ID).",
             json!({ "org_id": s("Organization id.") }),
@@ -389,6 +416,29 @@ fn call_tool(state: &AppState, auth: &Auth, name: &str, args: &Value) -> AppResu
         "delete_page" => {
             ops::delete_page(state, user, arg(args, "page_id")?)?;
             Ok("Moved to the trash.".to_owned())
+        }
+        "list_tasks" => {
+            let filter = TaskFilter {
+                done: flag(args, "include_done", false),
+                person: opt(args, "person").map(str::to_owned),
+                due: opt(args, "due").map(str::to_owned),
+            };
+            if filter.due.as_deref().is_some_and(|due| days_of(due).is_none()) {
+                return Err(AppError::bad("due must be a date written YYYY-MM-DD"));
+            }
+            Ok(pretty(&tasks::list(state, user, arg(args, "org_id")?, &filter)?))
+        }
+        "set_task_done" => {
+            let line = args.get("line").and_then(Value::as_u64).ok_or_else(|| AppError::bad("line must be a number"))?;
+            let done = flag(args, "done", true);
+            let task = TickTask {
+                node_id: opt(args, "node_id").map(str::to_owned),
+                line: line.try_into().unwrap_or(u32::MAX),
+                text: arg(args, "text")?.to_owned(),
+                done,
+            };
+            tasks::tick(state, user, arg(args, "page_id")?, &task)?;
+            Ok(if done { "Done." } else { "Open again." }.to_owned())
         }
         "list_people" => {
             let org_id = arg(args, "org_id")?;

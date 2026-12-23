@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clown_core::links::{LinkTarget, ParsedLink, normalize_title};
 use clown_core::search::{Candidate, Query, Search};
+use clown_core::tasks::Task;
 use clown_core::tree::{MIN_GAP, POSITION_STEP, position_between};
 use clown_core::*;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -252,6 +253,16 @@ fn blob_from(row: &Row<'_>) -> rusqlite::Result<BlobInfo> {
 /// Saved versions kept per page; older ones are dropped.
 const MAX_VERSIONS: i64 = 300;
 
+/// What changed in what is derived from a page's document.
+#[derive(Debug)]
+pub struct Derived {
+    /// Links or whiteboard connections.
+    pub relations: bool,
+    /// The page's tasks as they are now, when they changed, each with the
+    /// card it is on.
+    pub tasks: Option<Vec<(Option<Id>, Task)>>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -321,7 +332,7 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> AppResult<Self> {
+    fn init(mut conn: Connection) -> AppResult<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -363,6 +374,7 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
             }
         }
+        crate::tasks::init(&mut conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -1296,15 +1308,15 @@ impl Store {
         Ok(())
     }
 
-    /// Stores what was derived from a page's document. Returns whether the
-    /// page's relations (links or whiteboard connections) changed.
+    /// Stores what was derived from a page's document, and returns what of it
+    /// changed.
     pub fn set_derived(
         &self,
         page_id: &str,
         markdown: &str,
         links: &[ParsedLink],
         board: &Board,
-    ) -> AppResult<bool> {
+    ) -> AppResult<Derived> {
         // The signature captures everything relations are built from, so an
         // edit that leaves it unchanged can skip rewriting the index tables.
         let mut sig = String::new();
@@ -1370,8 +1382,9 @@ impl Store {
                 )?;
             }
         }
+        let tasks = crate::tasks::save(&tx, page_id, markdown, board)?;
         tx.commit()?;
-        Ok(changed)
+        Ok(Derived { relations: changed, tasks })
     }
 
     // ---- Relations ----
@@ -2201,9 +2214,9 @@ mod tests {
         let c = store.create_page(&org.id, None, "Gamma", &user.id).unwrap();
 
         let md = format!("See [[beta]], [[Missing]] and [g](page:{}).", c.id);
-        let changed = store.set_derived(&a.id, &md, &parse_links(&md), &Board::default()).unwrap();
+        let changed = store.set_derived(&a.id, &md, &parse_links(&md), &Board::default()).unwrap().relations;
         assert!(changed);
-        assert!(!store.set_derived(&a.id, &md, &parse_links(&md), &Board::default()).unwrap());
+        assert!(!store.set_derived(&a.id, &md, &parse_links(&md), &Board::default()).unwrap().relations);
 
         let rel = store.relations(&a).unwrap();
         let out: Vec<_> = rel
@@ -2240,7 +2253,7 @@ mod tests {
             ],
             strokes: Vec::new(),
         };
-        assert!(store.set_derived(&c.id, "", &[], &board).unwrap());
+        assert!(store.set_derived(&c.id, "", &[], &board).unwrap().relations);
 
         let rel = store.relations(&a).unwrap();
         let edge = rel.outgoing.iter().find(|r| r.kind == LinkKind::BoardEdge && r.page.is_some()).unwrap();

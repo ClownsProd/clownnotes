@@ -12,12 +12,14 @@ use clown_core::doc::DocError;
 use clown_core::inbox::NoticeKind;
 use clown_core::links::{mentions, parse_links};
 use clown_core::proto::{CursorAt, ServerMsg};
+use clown_core::tasks::page_tasks;
 use clown_core::{Board, Id, PageDoc, PageMeta, Viewer};
 use tokio::sync::broadcast;
 
 use crate::error::AppResult;
 use crate::inbox::News;
 use crate::store::{Store, now_ms};
+use crate::tasks::given;
 
 /// Stored updates are folded into a snapshot once this many have accumulated.
 const COMPACT_AFTER: usize = 200;
@@ -58,6 +60,8 @@ pub struct Live {
     editors: Mutex<Vec<Id>>,
     /// Who the note and the cards name, to notice when an edit names someone.
     named: Mutex<HashSet<Id>>,
+    /// How many tasks each person has on the page, to notice new ones.
+    given: Mutex<HashMap<Id, usize>>,
     /// Where each connection on the page has its cursor; never stored.
     cursors: Mutex<HashMap<u64, (Viewer, CursorAt)>>,
     pub cursor_moves: broadcast::Sender<CursorMove>,
@@ -117,6 +121,8 @@ pub struct Hub {
     pub shut_out: broadcast::Sender<Id>,
     /// Users whose inboxes changed.
     pub inboxes: broadcast::Sender<Id>,
+    /// Organizations whose tasks changed since this was last announced.
+    tasks_changed: Mutex<HashSet<Id>>,
 }
 
 /// The people a page names, in its note or on its whiteboard.
@@ -145,6 +151,7 @@ impl Hub {
             presence: broadcast::channel(256).0,
             shut_out: broadcast::channel(64).0,
             inboxes: broadcast::channel(256).0,
+            tasks_changed: Mutex::new(HashSet::new()),
         }
     }
 
@@ -193,6 +200,15 @@ impl Hub {
         let _ = self.shut_out.send(user_id.to_owned());
     }
 
+    /// Announces the organizations whose tasks changed. Called every few
+    /// seconds, so that writing a task does not announce every letter.
+    pub fn tell_tasks_changed(&self) {
+        let orgs = std::mem::take(&mut *self.tasks_changed.lock().unwrap_or_else(|p| p.into_inner()));
+        for org in orgs {
+            self.notify(&org, ServerMsg::TasksChanged { org: org.clone() });
+        }
+    }
+
     /// Lets a user's open windows know that their inbox changed.
     pub fn inbox_changed(&self, user_id: &str) {
         let _ = self.inboxes.send(user_id.to_owned());
@@ -217,6 +233,7 @@ impl Hub {
             page_id: page.id.clone(),
             org_id: page.org_id.clone(),
             named: Mutex::new(named_in(&doc.text(), &doc.board())),
+            given: Mutex::new(given(&page_tasks(&doc.text(), &doc.board()))),
             doc: Mutex::new(doc),
             updates: broadcast::channel(256).0,
             pending: AtomicUsize::new(updates.len()),
@@ -345,13 +362,24 @@ impl Hub {
         live.doc.lock().unwrap_or_else(|p| p.into_inner()).snapshot()
     }
 
-    /// Tells the people a page has begun to name. `by` is who named them;
-    /// with `None` they are only noted.
-    fn tell_named(&self, live: &Live, now: HashSet<Id>, by: Option<&str>) -> AppResult<()> {
+    /// Tells the people a page has begun to name, or gives new tasks to.
+    /// `by` is who did it; with `None` they are only noted.
+    fn tell_named(
+        &self,
+        live: &Live,
+        now: HashSet<Id>,
+        tasks: Option<HashMap<Id, usize>>,
+        by: Option<&str>,
+    ) -> AppResult<()> {
         let before = std::mem::replace(&mut *live.named.lock().unwrap_or_else(|p| p.into_inner()), now.clone());
+        let tasked: Vec<Id> = tasks.map_or_else(Vec::new, |tasks| {
+            let before = std::mem::replace(&mut *live.given.lock().unwrap_or_else(|p| p.into_inner()), tasks.clone());
+            tasks.into_iter().filter(|(id, count)| before.get(id).is_none_or(|had| had < count)).map(|(id, _)| id).collect()
+        });
         let Some(actor) = by else { return Ok(()) };
-        for id in now.difference(&before) {
-            let news = News { kind: NoticeKind::Mention, page_id: &live.page_id, comment: None, actor };
+        let mentioned = now.difference(&before).filter(|id| !tasked.contains(id)).map(|id| (id, NoticeKind::Mention));
+        for (id, kind) in tasked.iter().map(|id| (id, NoticeKind::Task)).chain(mentioned) {
+            let news = News { kind, page_id: &live.page_id, comment: None, actor };
             if self.store.tell(id, &news)? {
                 self.inbox_changed(id);
             }
@@ -372,11 +400,14 @@ impl Hub {
         live.last_change.store(now_ms(), Ordering::Relaxed);
         let markdown = doc.text();
         let board = doc.board();
-        let relations_changed =
+        let derived =
             self.store.set_derived(&live.page_id, &markdown, &parse_links(&markdown), &board)?;
         let _ = live.updates.send(DocUpdate { origin, data: Arc::new(update) });
-        self.tell_named(live, named_in(&markdown, &board), tell_as)?;
-        if relations_changed {
+        self.tell_named(live, named_in(&markdown, &board), derived.tasks.as_deref().map(given), tell_as)?;
+        if derived.tasks.is_some() {
+            self.tasks_changed.lock().unwrap_or_else(|p| p.into_inner()).insert(live.org_id.clone());
+        }
+        if derived.relations {
             self.notify(&live.org_id, ServerMsg::RelationsChanged { page: live.page_id.clone() });
         }
         if live.pending.fetch_add(1, Ordering::Relaxed) + 1 >= COMPACT_AFTER {

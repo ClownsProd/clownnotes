@@ -583,9 +583,14 @@ fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
 
 /// `runs` with the text in `range` in `color`.
 fn recolor(runs: &mut Vec<TextRun>, range: Range<usize>, color: Hsla) {
+    restyle(runs, range, |run| TextRun { color, ..run });
+}
+
+/// `runs` with `change` made to those of the text in `range`.
+pub fn restyle(runs: &mut Vec<TextRun>, range: Range<usize>, change: impl Fn(TextRun) -> TextRun) {
     let total: usize = runs.iter().map(|run| run.len).sum();
     let mut changed = slice_runs(runs, 0..range.start);
-    changed.extend(slice_runs(runs, range.clone()).into_iter().map(|run| TextRun { color, ..run }));
+    changed.extend(slice_runs(runs, range.clone()).into_iter().map(change));
     changed.extend(slice_runs(runs, range.end..total));
     *runs = changed;
 }

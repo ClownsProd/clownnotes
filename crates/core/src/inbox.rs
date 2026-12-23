@@ -9,6 +9,8 @@ use crate::model::{Id, Viewer};
 pub enum NoticeKind {
     /// Named in a note, on a whiteboard card or in a comment.
     Mention,
+    /// Given a task, in a note or on a whiteboard card.
+    Task,
     /// Someone wrote in a thread this person wrote in.
     Reply,
     /// Someone commented on a page this person made.

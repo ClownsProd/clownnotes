@@ -80,6 +80,7 @@ impl InboxView {
         let what = match (notice.kind, &notice.thread_id) {
             (NoticeKind::Mention, None) => "mentioned you on",
             (NoticeKind::Mention, Some(_)) => "mentioned you in a comment on",
+            (NoticeKind::Task, _) => "gave you a task on",
             (NoticeKind::Reply, _) => "replied on",
             (NoticeKind::Comment, _) => "commented on",
         };
@@ -146,8 +147,8 @@ impl Render for InboxView {
             })
             .when(notices.is_empty(), |this| {
                 this.child(div().py_4().text_sm().text_color(muted).child(
-                    "Nothing yet. You will find it here when someone mentions you with @, answers you or comments on a page \
-                     you made.",
+                    "Nothing yet. You will find it here when someone mentions you with @, gives you a task, answers you or \
+                     comments on a page you made.",
                 ))
             })
             .child(

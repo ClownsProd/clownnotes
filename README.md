@@ -48,8 +48,8 @@ desktop and browser run the same code.
   that hold every word typed, in any order, in the title, the note or on
   the whiteboard's cards. Put words in "double quotes" to find them exactly
   as written. Matches in titles come first, then pages with the words next
-  to each other, then the last changed. A page found by what it says opens at that place, with the
-  words marked until you click or write in the note.
+  to each other, then the last changed. A page found by what it says opens
+  at that place, with the words marked until you click or write in the note.
 - **Whiteboard.** The page's own note lies on its whiteboard as the first
   card; editing it there edits the page. Around it go further notes (markdown
   too), cards for other pages, labelled connectors, and freehand drawing with
@@ -71,6 +71,12 @@ desktop and browser run the same code.
   you wrote in, and comments on pages you made; a click goes to the place. A
   mention is stored as `[@Ann](user:ID)` and shows the name the person has
   now. Text that is imported or rolled back to does not tell anyone.
+- **Tasks.** Every to-do (`- [ ]`), on whatever page or whiteboard card, is
+  in one list under **Tasks**, by date. Name someone with `@` to give them
+  the task, which tells them in their inbox; `/due`, or a click on the date,
+  opens a calendar. Ticking works in the list and on the page alike. In the
+  markdown a date is written `due:2026-12-31`; Obsidian's `📅 2026-12-31` is
+  read too.
 - **Live editing.** Notes and whiteboards are CRDT documents
   ([Loro](https://loro.dev)); edits from several people and agents merge
   without locking, and the page header shows who else has the page open.
@@ -387,6 +393,7 @@ GitHub), even an administrator's. Over the API: `POST /api/tokens` with
 | `get_whiteboard` | A page's whiteboard: cards, connectors, and the relations they express, such as `Spec -[implements]-> Roadmap`. |
 | `get_org_graph` | Every page and every relation (parent, link, whiteboard) of an organization. |
 | `create_page`, `update_page`, `move_page`, `delete_page` | Edit pages and the tree. |
+| `list_tasks`, `set_task_done` | The to-dos on all pages, by person and date, and ticking them. |
 | `list_people` | Who can be mentioned in an organization, as `[@Name](user:ID)`. |
 | `list_comments`, `add_comment`, `resolve_thread` | Read and write comments on a page, a piece of its text or a whiteboard card. They show the token's name. |
 | `list_inbox` | What the token's owner was told: mentions, answers and comments. |

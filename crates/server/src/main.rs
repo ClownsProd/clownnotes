@@ -27,6 +27,7 @@ mod import_md;
 mod mcp;
 mod ops;
 mod store;
+mod tasks;
 mod ws;
 
 use std::net::SocketAddr;
@@ -130,6 +131,17 @@ async fn main() -> anyhow::Result<()> {
                 tick.tick().await;
                 let hub = hub.clone();
                 let _ = tokio::task::spawn_blocking(move || hub.flush()).await;
+            }
+        }
+    });
+
+    tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tick.tick().await;
+                hub.tell_tasks_changed();
             }
         }
     });

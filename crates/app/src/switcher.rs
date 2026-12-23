@@ -39,6 +39,7 @@ pub enum Act {
     NewSubPage,
     ShowBoard,
     ShowNote,
+    Tasks,
     Graph,
     Trash,
     Admin,

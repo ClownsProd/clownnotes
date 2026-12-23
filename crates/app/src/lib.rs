@@ -33,6 +33,7 @@ mod rich;
 mod share;
 mod shared;
 mod switcher;
+mod tasks;
 #[cfg(not(target_family = "wasm"))]
 mod sync;
 mod theme;
@@ -94,7 +95,7 @@ fn launch(cx: &mut App) {
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Ban, Baseline, Bold, Check, ChevronDown, ClipboardPaste, Clock, Code, CopyPlus, Download, Eraser, ExternalLink, FileText, FileUp, Film, Hand, HardDrive,
+        Ban, Baseline, Bold, CalendarDays, Check, ChevronDown, ClipboardPaste, Clock, Code, CopyPlus, Download, Eraser, ExternalLink, FileText, FileUp, Film, Hand, HardDrive,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Image, ImagePlus, Italic, Link, List, ListOrdered,
         ListTodo, LocateFixed, MessageSquare, MessageSquarePlus, Minus, MousePointer2, Music, Paperclip, Pencil, Pilcrow, Play, RotateCcw, Share2, Sigma, SquareCode, StickyNote,
         Strikethrough, SunMoon, TextQuote, Trash, Underline, Unlink, Upload, Waypoints, Workflow

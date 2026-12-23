@@ -428,6 +428,8 @@ pub enum Route {
     Admin,
     /// The graph of the current organization's pages.
     Graph,
+    /// The tasks on the current organization's pages.
+    Tasks,
     /// A public link, opened without an account.
     Share {
         token: String,
@@ -460,6 +462,7 @@ impl Route {
             (Some("page"), Some(id)) => Route::Page { id: id.to_owned(), board: mode(parts.next()) },
             (Some("admin"), _) => Route::Admin,
             (Some("graph"), _) => Route::Graph,
+            (Some("tasks"), _) => Route::Tasks,
             (Some("auth"), Some("github")) => {
                 match query.split('&').find_map(|pair| pair.strip_prefix("ticket=")).filter(|t| !t.is_empty()) {
                     Some(ticket) => Route::GithubTicket { ticket: ticket.to_owned() },
@@ -483,6 +486,7 @@ impl Route {
             Route::Page { id, board } => format!("#/page/{id}{}", mode_suffix(*board)),
             Route::Admin => "#/admin".to_owned(),
             Route::Graph => "#/graph".to_owned(),
+            Route::Tasks => "#/tasks".to_owned(),
             Route::GithubTicket { ticket } => format!("#/auth/github?ticket={ticket}"),
             Route::Share { token, page, board, server } => {
                 let mut out = format!("#/share/{token}");
@@ -606,6 +610,7 @@ mod tests {
             Route::Home,
             Route::Admin,
             Route::Graph,
+            Route::Tasks,
             Route::Page { id: "abc123".into(), board: None },
             Route::Page { id: "abc123".into(), board: Some(true) },
             Route::Page { id: "abc123".into(), board: Some(false) },
@@ -706,7 +711,7 @@ mod platform {
     }
 
     pub fn local_offset_ms() -> i64 {
-        0
+        i64::from(jiff::ZonedDateTime::now().offset().seconds()) * 1000
     }
 
     fn upload_agent() -> ureq::Agent {

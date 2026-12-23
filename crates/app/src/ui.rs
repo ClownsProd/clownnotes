@@ -240,6 +240,22 @@ pub fn format_moment(ms: i64) -> String {
     }
 }
 
+/// Today's date where the person is, as `2026-12-31`.
+pub fn today() -> String {
+    format_date(crate::net::now_ms() + crate::net::local_offset_ms())
+}
+
+/// A date written `2026-12-31` in a few letters: the year only when it is
+/// not the one of `today`.
+pub fn short_date(date: &str, today: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut parts = date.split('-');
+    let year = parts.next().unwrap_or_default();
+    let mut number = || parts.next().and_then(|part| part.parse::<usize>().ok()).unwrap_or(1);
+    let (month, day) = (MONTHS[(number() - 1).min(11)], number());
+    if today.starts_with(year) { format!("{month} {day}") } else { format!("{month} {day}, {year}") }
+}
+
 pub fn format_date(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000) + 719_468;
     let era = days.div_euclid(146_097);
@@ -255,7 +271,13 @@ pub fn format_date(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_date;
+    use super::{format_date, short_date};
+
+    #[test]
+    fn short_dates_leave_out_this_year() {
+        assert_eq!(short_date("2026-01-05", "2026-12-23"), "Jan 5");
+        assert_eq!(short_date("2027-12-31", "2026-12-23"), "Dec 31, 2027");
+    }
 
     #[test]
     fn dates_are_calendar_dates() {

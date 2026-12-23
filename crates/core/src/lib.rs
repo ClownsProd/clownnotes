@@ -13,6 +13,7 @@ pub mod links;
 pub mod model;
 pub mod proto;
 pub mod search;
+pub mod tasks;
 pub mod tree;
 pub mod workspace_doc;
 

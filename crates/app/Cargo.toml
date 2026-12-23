@@ -23,10 +23,14 @@ log.workspace = true
 futures = "0.3.34"
 # Only to read the size of uploaded pictures; GPUI already builds it.
 image = { version = "0.25", default-features = false }
+# Dates for the calendar of GPUI Component, which already builds it, and the
+# time zone of the computer.
+jiff = "1"
 # Draws LaTeX formulas, in pure Rust with its own math font.
 latex-rust = { version = "3.0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+jiff = { version = "1", features = ["js"] }
 wasm-bindgen = "0.2"
 console_error_panic_hook = "0.1"
 console_log = "1.0"

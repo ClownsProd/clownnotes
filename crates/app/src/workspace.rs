@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use clown_core::inbox::Notice;
+use clown_core::inbox::{Notice, NoticeKind};
 use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
 use clown_core::search::Query;
 use clown_core::tree::{self, TreeRow};
@@ -28,6 +28,7 @@ use crate::inbox::{InboxEvent, InboxView};
 use crate::net::{self, Api, NetError, Route, Socket, SocketEvent, SyncState, SyncStatus};
 use crate::page::{Mode, PageEvent, PageView};
 use crate::switcher::{Act, Chosen, Entry, Switcher};
+use crate::tasks::{TasksEvent, TasksView};
 use crate::theme;
 use crate::ui::{self, PagePicker, Picked};
 
@@ -74,6 +75,7 @@ enum Main {
     Page(Entity<PageView>),
     Admin(Entity<AdminView>),
     Graph(Entity<GraphView>),
+    Tasks(Entity<TasksView>),
 }
 
 /// A page being dragged in the sidebar.
@@ -143,6 +145,7 @@ pub struct Workspace {
     _page_events: Option<Subscription>,
     _admin_events: Option<Subscription>,
     _graph_events: Option<Subscription>,
+    _tasks_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _socket_task: Option<Task<()>>,
     _ping_task: Option<Task<()>>,
@@ -237,6 +240,7 @@ impl Workspace {
             _page_events: None,
             _admin_events: None,
             _graph_events: None,
+            _tasks_events: None,
             _subscriptions,
             _socket_task: None,
             _ping_task: None,
@@ -291,6 +295,7 @@ impl Workspace {
             Main::Empty => Route::Home,
             Main::Admin(_) => Route::Admin,
             Main::Graph(_) => Route::Graph,
+            Main::Tasks(_) => Route::Tasks,
             Main::Page(view) => {
                 let view = view.read(cx);
                 // The page's usual mode needs no mention in the address.
@@ -328,7 +333,8 @@ impl Workspace {
             Route::Graph if self.org.is_some() => {
                 self.show_graph(None, window, cx);
             }
-            Route::Graph => self.record(false, cx),
+            Route::Tasks if self.org.is_some() => self.show_tasks(window, cx),
+            Route::Graph | Route::Tasks => self.record(false, cx),
             Route::Page { id, board } => {
                 if self.show_page(&id, board, window, cx) {
                     return;
@@ -513,6 +519,13 @@ impl Workspace {
                         });
                     }
                 }
+                ServerMsg::TasksChanged { org } => {
+                    if let Main::Tasks(view) = &self.main
+                        && view.read(cx).org_id() == org
+                    {
+                        view.update(cx, |view, cx| view.reload(cx));
+                    }
+                }
                 ServerMsg::InboxChanged => self.reload_inbox(cx),
                 ServerMsg::CommentsChanged { page } => {
                     if let Main::Page(view) = &self.main {
@@ -616,6 +629,7 @@ impl Workspace {
         window.close_dialog(cx);
         let spot = match &notice.thread_id {
             Some(thread) => Spot::Thread(thread.clone()),
+            None if notice.kind == NoticeKind::Task => Spot::TaskOf(self.me.id.clone()),
             None => Spot::Mention(self.me.id.clone()),
         };
         self.spot = Some((notice.page_id.clone(), spot));
@@ -701,6 +715,13 @@ impl Workspace {
                 self.show_graph(None, window, cx);
             }
         }
+        if let Main::Tasks(view) = &self.main {
+            if Some(view.read(cx).org_id()) == self.org.as_ref().map(|o| o.id.as_str()) {
+                view.clone().update(cx, |view, cx| view.reload(cx));
+            } else {
+                self.show_tasks(window, cx);
+            }
+        }
         if let Main::Page(view) = &self.main {
             let open_id = view.read(cx).page.id.clone();
             match self.pages.iter().find(|p| p.id == open_id).cloned() {
@@ -724,6 +745,7 @@ impl Workspace {
         self.main = Main::Empty;
         self._admin_events = None;
         self._graph_events = None;
+        self._tasks_events = None;
     }
 
     /// Closes the open page, if any. The administration screen stays open.
@@ -1000,6 +1022,7 @@ impl Workspace {
                 add(Act::ShowBoard, "Open the page's whiteboard".into(), Icon::new(Lucide::Workflow));
             }
         }
+        add(Act::Tasks, "Tasks".into(), Icon::new(Lucide::ListTodo));
         add(Act::Graph, "Graph of pages".into(), Icon::new(Lucide::Waypoints));
         add(Act::Trash, "Trash".into(), Icon::new(Lucide::Trash));
         // Local notes have no administration, but their files.
@@ -1043,6 +1066,7 @@ impl Workspace {
                         view.update(cx, |view, cx| view.set_mode(mode, window, cx));
                     }
                 }
+                Act::Tasks => self.open_tasks(window, cx),
                 Act::Graph => self.open_graph(None, window, cx),
                 Act::Trash => {
                     if let Some(org) = self.org.clone() {
@@ -1312,6 +1336,37 @@ impl Workspace {
         true
     }
 
+    /// Shows the list of tasks because the user asked for it here.
+    fn open_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.main, Main::Tasks(_)) {
+            self.navigation_open = false;
+            cx.notify();
+        } else if self.org.is_some() {
+            self.show_tasks(window, cx);
+            self.record(true, cx);
+        }
+    }
+
+    fn show_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        self.navigation_open = false;
+        self.main_to_empty(cx);
+        let view = cx.new(|cx| TasksView::new(self.api.clone(), org.id, self.me.id.clone(), cx));
+        self._tasks_events = Some(cx.subscribe_in(&view, window, |this, _, event: &TasksEvent, window, cx| match event {
+            TasksEvent::Open(task) => {
+                this.spot = Some((task.page.id.clone(), Spot::Task(task.clone())));
+                this.open_page(&task.page.id, window, cx);
+            }
+            TasksEvent::ShowNavigation => {
+                this.navigation_open = true;
+                cx.notify();
+            }
+            TasksEvent::Failed(error) => this.fail(error.clone(), window, cx),
+        }));
+        self.main = Main::Tasks(view);
+        cx.notify();
+    }
+
     // ---- Rendering ----
 
     fn render_sidebar(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1437,6 +1492,23 @@ impl Workspace {
                 this.child(div().px_2().pb_2().child(
                     Input::new(&self.search).small().cleanable(true).prefix(Icon::new(IconName::Search).small()),
                 ))
+                .child(
+                    div().px_2().pb_2().child(
+                        h_flex()
+                            .id("open-tasks")
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(matches!(self.main, Main::Tasks(_)), |this| this.bg(cx.theme().sidebar_accent))
+                            .hover(|style| style.bg(cx.theme().sidebar_accent))
+                            .child(Icon::new(gpui_kit::assets::IconName::ListTodo).small().text_color(cx.theme().muted_foreground))
+                            .child("Tasks")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_tasks(window, cx))),
+                    ),
+                )
             })
             .child(list)
             .child(self.render_status(cx))
@@ -1900,6 +1972,7 @@ impl Workspace {
             Main::Page(view) => view.clone().into_any_element(),
             Main::Admin(view) => view.clone().into_any_element(),
             Main::Graph(view) => view.clone().into_any_element(),
+            Main::Tasks(view) => view.clone().into_any_element(),
             Main::Empty => v_flex()
                 .size_full()
                 .items_center()
