@@ -471,6 +471,27 @@ impl Store {
         self.user(id)
     }
 
+    /// Deletes an account with its sessions, API tokens and memberships. What
+    /// the person wrote stays, and shows them as a former member.
+    pub fn delete_user(&self, id: &str) -> AppResult<()> {
+        let db = self.db();
+        // Checked and deleted under one lock, so that two administrators
+        // deleting each other at once cannot leave the application with none.
+        let last_admin: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND is_admin = 1 AND disabled = 0)
+                AND NOT EXISTS(SELECT 1 FROM users WHERE id <> ?1 AND is_admin = 1 AND disabled = 0)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if last_admin {
+            return Err(AppError::bad("this would delete the last administrator; add another administrator first"));
+        }
+        if db.execute("DELETE FROM users WHERE id = ?1", [id])? == 0 {
+            return Err(AppError::NotFound("user"));
+        }
+        Ok(())
+    }
+
     /// Number of administrators who can still sign in.
     pub fn active_admin_count(&self) -> AppResult<i64> {
         Ok(self.db().query_row(
@@ -1979,6 +2000,44 @@ mod tests {
         store.update_user(&user.id, None, None, None, Some(true)).unwrap();
         let (session, _) = store.create_token(&user.id, "session", "").unwrap();
         assert!(store.authenticate(&session).is_err(), "disabled users cannot sign in");
+    }
+
+    #[test]
+    fn deleting_a_user_keeps_what_they_wrote() {
+        let (store, admin, org) = setup();
+        let bob = store.create_user("bob", "Bob", "hash", false).unwrap();
+        store.add_member(&org.id, &bob.id, "owner").unwrap();
+        store.link_github(&bob.id, 7, "bob-gh").unwrap();
+        let (session, _) = store.create_token(&bob.id, "session", "").unwrap();
+        let (key, _) = store.create_token(&bob.id, "api", "agent").unwrap();
+        let page = store.create_page(&org.id, None, "Plan", &bob.id).unwrap();
+        let file = store.add_blob(&org.id, "a.png", "image/png", 1, "sha", &bob.id).unwrap();
+        let editors = std::slice::from_ref(&bob.id);
+        store.save_version(&page.id, now_ms(), "Old text", &Board::default(), editors, "edit").unwrap();
+
+        store.delete_user(&bob.id).unwrap();
+        assert!(matches!(store.user(&bob.id), Err(AppError::NotFound(_))));
+        assert!(store.authenticate(&session).is_err() && store.authenticate(&key).is_err());
+        assert!(!store.org_members(&org.id).unwrap().iter().any(|m| m.user.id == bob.id));
+        assert!(store.pages(&org.id).unwrap().iter().any(|p| p.id == page.id));
+        assert_eq!(store.versions(&page.id).unwrap()[0].editors, vec!["Former member"]);
+        let files = store.blobs(&org.id).unwrap();
+        assert_eq!(files.iter().find(|f| f.id == file.id).unwrap().created_by, None);
+        assert!(matches!(store.delete_user(&bob.id), Err(AppError::NotFound(_))));
+
+        // The name and the GitHub account are free again, for someone who
+        // gets none of the old account's access.
+        let again = store.create_user("bob", "", "hash", false).unwrap();
+        store.link_github(&again.id, 7, "bob-gh").unwrap();
+        assert!(!store.can_access_org(&again, &org.id).unwrap());
+
+        // The last administrator who can sign in stays; a disabled one does not count.
+        let second = store.create_user("second", "", "hash", true).unwrap();
+        store.update_user(&second.id, None, None, None, Some(true)).unwrap();
+        assert!(store.delete_user(&admin.id).is_err());
+        store.update_user(&second.id, None, None, None, Some(false)).unwrap();
+        store.delete_user(&admin.id).unwrap();
+        assert!(store.delete_user(&second.id).is_err());
     }
 
     #[test]

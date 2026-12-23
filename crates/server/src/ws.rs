@@ -11,6 +11,7 @@ use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
 use clown_core::{Id, User, Viewer};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -31,14 +32,16 @@ pub async fn handler(
     Query(query): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> AppResult<Response> {
+    // Listening from before the check, so a deletion right after it is heard.
+    let deleted = state.hub.deleted_users.subscribe();
     let session = state.store.authenticate(&query.token)?;
-    Ok(upgrade.on_upgrade(move |socket| serve(socket, state, session.user)))
+    Ok(upgrade.on_upgrade(move |socket| serve(socket, state, session.user, deleted)))
 }
 
 // Connection ids start at 1; 0 marks changes made by the server itself.
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
-async fn serve(socket: WebSocket, state: AppState, user: User) {
+async fn serve(socket: WebSocket, state: AppState, user: User, mut deleted: Receiver<Id>) {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = socket.split();
     let (out, mut outbox) = mpsc::unbounded_channel::<ServerMsg>();
@@ -49,6 +52,12 @@ async fn serve(socket: WebSocket, state: AppState, user: User) {
 
     loop {
         tokio::select! {
+            gone = deleted.recv() => match gone {
+                Ok(id) if id != user.id => {}
+                // Missed notices: look whether the account is still there.
+                Err(RecvError::Lagged(_)) if state.store.user(&user.id).is_ok() => {}
+                _ => break,
+            },
             incoming = stream.next() => {
                 let text = match incoming {
                     Some(Ok(Message::Text(text))) => text,

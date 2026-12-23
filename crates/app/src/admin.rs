@@ -494,6 +494,35 @@ impl AdminView {
         });
     }
 
+    fn confirm_delete_user(&mut self, user: &User, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let (id, name, username) = (user.id.clone(), user.display_name.clone(), user.username.clone());
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, id) = (view.clone(), id.clone());
+            alert
+                .confirm()
+                .title(format!("Delete “{name}” (@{username})?"))
+                .description(
+                    "They are signed out everywhere, their API tokens stop working and they leave every organization. \
+                     The pages and files they made stay. This cannot be undone; to keep someone out only for a while, \
+                     disable the account instead.",
+                )
+                .ok_text("Delete account")
+                .on_ok(move |_, window, cx| {
+                    let id = id.clone();
+                    let _ = view.update(cx, |this, cx| {
+                        this.request(
+                            window,
+                            cx,
+                            move |api| async move { api.delete(&format!("/api/admin/users/{id}")).await },
+                            |this, (), window, cx| this.reload(window, cx),
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
     // ---- Organizations ----
 
     fn create_org(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -667,6 +696,12 @@ impl AdminView {
                                         this.update_user(id.clone(), request, window, cx);
                                     }),
                                 ));
+                            }
+                            if !is_me {
+                                menu = menu.separator().item(PopupMenuItem::new("Delete…").on_click(window.listener_for(
+                                    &view,
+                                    move |this, _, window, cx| this.confirm_delete_user(&user, window, cx),
+                                )));
                             }
                             menu
                         },

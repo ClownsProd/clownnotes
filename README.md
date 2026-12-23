@@ -17,6 +17,11 @@ desktop and browser run the same code.
 - **Organizations.** Only the application administrator creates them and
   decides who is a member. People see the organizations they belong to;
   administrators see all of them.
+- **People.** Administrators add accounts in **Administration**, and disable
+  or delete them there (**⋯** beside a person). A disabled account can be
+  enabled again. A deleted one is gone for good, with its API tokens and
+  memberships; the pages and files the person made stay, and the page
+  history shows them as "Former member".
 - **Pages.** Every page has a place in a tree (drag to move or reorder), a
   note written in markdown, and a whiteboard. The note is shown formatted;
   click a block (a paragraph, a list, a code block) to edit its markdown in

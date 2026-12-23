@@ -117,7 +117,7 @@ check("search finds title and body matches", {h["page"]["title"] for h in hits} 
 call("DELETE", f"/api/pages/{spec['id']}", token=user)
 check("deleting a page removes its sub-pages", len(call("GET", pages_url, token=user)) == 2)
 trash = call("GET", f"/api/orgs/{org['id']}/trash", token=user)
-check("trash lists the deleted root", [t["id"] for t in trash] == [spec["id"]])
+check("trash lists the deleted root", [t["id"] for t in trash["pages"]] == [spec["id"]])
 call("POST", f"/api/pages/{spec['id']}/restore", token=user)
 check("restore brings the subtree back", len(call("GET", pages_url, token=user)) == 4)
 
@@ -234,9 +234,17 @@ check("a markdown file imports as a page", report["pages"] == 1 and "Field notes
 # Clean up what this run created.
 call("DELETE", f"/api/admin/orgs/{org['id']}", token=admin)
 call("DELETE", f"/api/admin/orgs/{other_org['id']}", token=admin)
-for account in (member, outsider):
-    call("PATCH", f"/api/admin/users/{account['id']}", {"disabled": True}, admin)
+call("PATCH", f"/api/admin/users/{member['id']}", {"disabled": True}, admin)
 call("GET", "/api/me", token=user, expect=401)
+call("DELETE", f"/api/admin/users/{member['id']}", token=stranger, expect=403)
+call("DELETE", f"/api/admin/users/{call('GET', '/api/me', token=admin)['user']['id']}", token=admin, expect=400)
+for account in (member, outsider):
+    call("DELETE", f"/api/admin/users/{account['id']}", token=admin)
+call("DELETE", f"/api/admin/users/{member['id']}", token=admin, expect=404)
+call("GET", "/api/me", token=stranger, expect=401)
+call("POST", "/api/auth/login", {"username": outsider["username"], "password": "outsider-pass-1"}, expect=400)
+left = {u["id"] for u in call("GET", "/api/admin/users", token=admin)}
+check("deleted accounts are gone", not left & {member["id"], outsider["id"]})
 
 print(f"\n{len(failures)} failed" if failures else "\nall checks passed")
 sys.exit(1 if failures else 0)

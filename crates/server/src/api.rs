@@ -28,7 +28,7 @@ pub fn router() -> Router<AppState> {
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", patch(update_token).delete(delete_token))
         .route("/admin/users", get(list_users).post(create_user))
-        .route("/admin/users/{id}", patch(update_user))
+        .route("/admin/users/{id}", patch(update_user).delete(delete_user))
         .route("/admin/orgs", post(create_org))
         .route("/admin/orgs/{org}", patch(rename_org).delete(delete_org))
         .route("/admin/orgs/{org}/members", post(add_member))
@@ -220,6 +220,15 @@ async fn update_user(
         user = state.store.unlink_github(&id)?;
     }
     Ok(Json(user))
+}
+
+async fn delete_user(State(state): State<AppState>, Admin(admin): Admin, Path(id): Path<Id>) -> AppResult<()> {
+    if admin.id == id {
+        return Err(AppError::bad("you cannot delete your own account; another administrator can"));
+    }
+    state.store.delete_user(&id)?;
+    state.hub.disconnect(&id);
+    Ok(())
 }
 
 async fn create_org(State(state): State<AppState>, _: Admin, Json(req): Json<CreateOrgRequest>) -> AppResult<Json<Org>> {

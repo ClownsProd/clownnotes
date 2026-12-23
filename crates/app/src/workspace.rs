@@ -397,6 +397,20 @@ impl Workspace {
         }));
     }
 
+    /// After the connection is lost: signs out if the server no longer
+    /// accepts the session (the account was deleted, say). Otherwise this
+    /// would go unnoticed, with edits that are never saved. Any other
+    /// failure is left to the reconnecting.
+    fn check_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error @ NetError::Unauthorized) = api.get::<MeResponse>("/api/me").await {
+                let _ = this.update_in(cx, |this, window, cx| this.fail(error, window, cx));
+            }
+        })
+        .detach();
+    }
+
     fn send(&self, msg: ClientMsg) {
         if let Some(socket) = &self.socket {
             socket.send(&msg);
@@ -420,8 +434,10 @@ impl Workspace {
                 }
             }
             SocketEvent::Closed => {
-                self.connected = false;
                 self.socket = None;
+                if std::mem::replace(&mut self.connected, false) {
+                    self.check_session(window, cx);
+                }
             }
             SocketEvent::Message(msg) => match msg {
                 ServerMsg::Snapshot { page, data } => self.deliver(&page, &data, true, window, cx),
