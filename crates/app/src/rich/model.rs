@@ -1267,6 +1267,13 @@ pub fn visible_to_source(text: &Rich, offset: usize) -> usize {
     inline_markdown(&text.slice(0..offset.min(text.len()))).len()
 }
 
+/// The words of some markdown, without its formatting, on one line.
+pub fn plain(markdown: &str) -> String {
+    let blocks = parse(markdown);
+    let words = blocks.iter().flat_map(|block| block.text.text.split_whitespace());
+    words.collect::<Vec<_>>().join(" ")
+}
+
 /// Where `offset` of a block's text is in `source`, the block's own
 /// markdown. Only near enough where the markdown was not written by us, but
 /// it always grows with `offset`, so [`source_to_visible`] finds the way back.

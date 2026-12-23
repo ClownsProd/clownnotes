@@ -16,6 +16,7 @@
 mod api;
 mod auth;
 mod blobs;
+mod comments;
 mod error;
 mod export;
 mod github;

@@ -55,6 +55,15 @@ desktop and browser run the same code.
   a pen and an eraser. A selected card can be drawn larger or smaller
   (**Scale**, 50% to 300%), text and all. A connector between two pages is a relation between
   those pages, shown in both pages' relation lists and returned to agents.
+- **Comments.** Select text in a note and press the speech bubble in the
+  toolbar (or Ctrl+Alt+M), or select a card on the whiteboard, to comment on
+  it; the comments panel, opened from the page's header, also takes comments
+  on the page as a whole. Anyone in the organization can reply, resolve a
+  thread and open it again. Commented text is tinted and stays marked while
+  the note is edited around it; cards show how many open threads they have.
+  You can change and delete your own comments; the organization's owners and
+  administrators can delete anyone's. Readers of public links do not see
+  comments, and notes kept without a server have none.
 - **Live editing.** Notes and whiteboards are CRDT documents
   ([Loro](https://loro.dev)); edits from several people and agents merge
   without locking, and the page header shows who else has the page open.

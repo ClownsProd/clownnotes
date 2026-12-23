@@ -131,6 +131,11 @@ pub fn person_back(color: Hsla) -> Hsla {
     Hsla { l: 0.42, ..color }
 }
 
+/// The ground of commented text; it lets the text and page show through.
+pub fn commented(strong: bool) -> Hsla {
+    hsla(45. / 360., 0.95, 0.5, if strong { 0.42 } else { 0.2 })
+}
+
 /// Hue and saturation of each colour of [`crate::rich::model::TINTS`].
 const TINT_HUES: [(f32, f32); 8] =
     [(0., 0.72), (25., 0.85), (45., 0.9), (140., 0.55), (175., 0.6), (212., 0.75), (270., 0.55), (220., 0.08)];

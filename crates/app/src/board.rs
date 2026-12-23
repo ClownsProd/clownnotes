@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use clown_core::comments::Anchor;
 use clown_core::doc::{BODY_NODE, Stroke};
 use clown_core::links::PAGE_SCHEME;
 use clown_core::*;
@@ -535,7 +536,7 @@ impl PageView {
     /// The board and its cards in drawing order. The page's own note always
     /// comes first; until it has been moved it is not in the document and
     /// sits at the origin.
-    fn board_cards(&self) -> (Board, Vec<BoardNode>) {
+    pub(crate) fn board_cards(&self) -> (Board, Vec<BoardNode>) {
         let board = self.doc.board();
         let body = board.nodes.iter().find(|node| self.is_body(node)).cloned().unwrap_or_else(|| BoardNode {
             id: BODY_NODE.to_owned(),
@@ -925,6 +926,7 @@ impl PageView {
             editor.focus_end(window, cx);
         });
         self.show_peers(cx);
+        self.show_threads(cx);
         cx.notify();
     }
 
@@ -1099,6 +1101,52 @@ impl PageView {
         let id = self.board.editing.clone()?;
         let is_body = self.board_cards().1.first().is_some_and(|body| body.id == id);
         Some((id, is_body))
+    }
+
+    /// Selects a card and brings it into view.
+    pub(crate) fn show_card(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(node) = self.board_cards().1.into_iter().find(|node| node.id == id) else { return };
+        self.board.select(Some(Selected::Node(id.to_owned())));
+        let (rect, size) = (self.node_rect(&node), self.board.bounds.get().size);
+        let (width, height) = (f(size.width), f(size.height));
+        // Its top left corner is what must be seen; a large card has more.
+        let seen = rect.x >= 0. && rect.y >= 0. && rect.x < width * 0.8 && rect.y < height * 0.6;
+        if !seen && width > 0. {
+            let x = ((width - rect.w) / 2.).max(24.);
+            let y = ((height - rect.h) / 2.).max(48.);
+            self.board.pan = (self.board.pan.0 + x - rect.x, self.board.pan.1 + y - rect.y);
+        }
+        cx.notify();
+    }
+
+    /// How many open threads there are about a card, to open them from.
+    fn render_card_threads(&self, id: &str, rect: Rect, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let threads = self.card_threads.get(id)?;
+        let first = threads.first().clone();
+        Some(
+            h_flex()
+                .id(SharedString::from(format!("card-comments-{id}")))
+                .absolute()
+                .left(px(rect.x + rect.w - 26.))
+                .top(px(rect.y - 10.))
+                .h(px(20.))
+                .px(px(6.))
+                .gap(px(3.))
+                .rounded_full()
+                .bg(cx.theme().primary)
+                .text_color(cx.theme().primary_foreground)
+                .text_size(px(11.))
+                .cursor_pointer()
+                .child(Icon::new(Lucide::MessageSquare).xsmall())
+                .child(threads.count.to_string())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_thread(&first, cx);
+                    }),
+                ),
+        )
     }
 
     /// Where the pointer is on the board and what is selected there. A
@@ -1969,6 +2017,17 @@ impl PageView {
                     )),
                 )
             })
+            .when_some(node.as_ref().filter(|_| self.can_comment(cx)), |this, node| {
+                let anchor = if is_body { Anchor::Page } else { Anchor::Card { node: node.id.clone() } };
+                this.child(
+                    Button::new("board-comment")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::MessageSquarePlus)
+                        .tooltip("Comment")
+                        .on_click(cx.listener(move |this, _, window, cx| this.comment_on(anchor.clone(), window, cx))),
+                )
+            })
             .when(count > 0 && self.board.editing.is_none(), |this| {
                 this.child(
                     Button::new("board-copy")
@@ -2558,6 +2617,11 @@ impl PageView {
         };
 
         let nodes: Vec<AnyElement> = cards.iter().map(|n| self.render_node(n, cx).into_any_element()).collect();
+        // Not inside the cards, whose borders are drawn over what is in them.
+        let threads: Vec<AnyElement> = rects
+            .iter()
+            .filter_map(|(id, rect)| Some(self.render_card_threads(id, *rect, cx)?.into_any_element()))
+            .collect();
         let people = self.render_peers(&rects, &body, cx);
         let tools = self.render_tools(&board, &cards, compact, cx).into_any_element();
         let zoom_bar = self.render_zoom(compact, cx).into_any_element();
@@ -2645,6 +2709,7 @@ impl PageView {
             .children(nodes)
             .children(chips)
             .child(drawings)
+            .children(threads)
             .children(people)
             .children(area)
             .when(!self.loaded, |this| {

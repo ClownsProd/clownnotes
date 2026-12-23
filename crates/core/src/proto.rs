@@ -71,6 +71,8 @@ pub enum ServerMsg {
     TreeChanged { org: Id },
     /// A page's relations changed (links or whiteboard edges were reindexed).
     RelationsChanged { page: Id },
+    /// Comments on a page were written, changed or resolved.
+    CommentsChanged { page: Id },
     /// Who has a page open, sent to everyone subscribed to it when that changes.
     Presence { page: Id, viewers: Vec<Viewer> },
     /// Where someone else is on a page. A person has one for each window

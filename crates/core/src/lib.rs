@@ -4,6 +4,7 @@
 //! wasm), so it holds everything the two must agree on: API types, the sync
 //! protocol, the page document schema and the link syntax.
 
+pub mod comments;
 pub mod derive;
 pub mod doc;
 pub mod export;

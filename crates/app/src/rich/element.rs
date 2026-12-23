@@ -181,6 +181,23 @@ impl TextLayout {
         }
     }
 
+    /// How far the text of each row reaches.
+    fn row_widths(&self) -> Vec<Pixels> {
+        let mut widths = Vec::new();
+        for (_, line) in &self.lines {
+            let layout = &line.unwrapped_layout;
+            let mut start = px(0.);
+            for wrap in &line.wrap_boundaries {
+                let glyph = layout.runs.get(wrap.run_ix).and_then(|run| run.glyphs.get(wrap.glyph_ix));
+                let end = glyph.map_or(layout.width, |glyph| glyph.position.x);
+                widths.push(end - start);
+                start = end;
+            }
+            widths.push(layout.width - start);
+        }
+        widths
+    }
+
     /// Rectangles covering `range`, one per row it touches.
     pub fn selection_rects(&self, range: Range<usize>, origin: Point<Pixels>) -> Vec<Bounds<Pixels>> {
         let mut rects = Vec::new();
@@ -190,6 +207,7 @@ impl TextLayout {
         let start = self.position(range.start);
         let end = self.position(range.end);
         let lh = self.line_height;
+        let row = |y: Pixels| (y / lh).round() as usize;
         if start.y == end.y {
             rects.push(Bounds::from_corners(
                 point(origin.x + start.x, origin.y + start.y),
@@ -197,15 +215,15 @@ impl TextLayout {
             ));
             return rects;
         }
-        let full = self.width().max(px(8.));
-        rects.push(Bounds::from_corners(
-            point(origin.x + start.x, origin.y + start.y),
-            point(origin.x + full.max(start.x + px(6.)), origin.y + start.y + lh),
-        ));
-        let mut y = start.y + lh;
-        while y < end.y {
-            rects.push(Bounds::from_corners(point(origin.x, origin.y + y), point(origin.x + full, origin.y + y + lh)));
-            y += lh;
+        // Every row to where its text ends, and a little more for the break.
+        let (first, last) = (row(start.y), row(end.y));
+        for (ix, width) in self.row_widths().into_iter().enumerate().take(last).skip(first) {
+            let y = origin.y + lh * ix as f32;
+            let from = if ix == first { start.x } else { px(0.) };
+            rects.push(Bounds::from_corners(
+                point(origin.x + from, y),
+                point(origin.x + width.max(from + px(6.)), y + lh),
+            ));
         }
         rects.push(Bounds::from_corners(
             point(origin.x, origin.y + end.y),
@@ -227,6 +245,8 @@ pub struct EditState {
     pub selection_color: Hsla,
     /// The others writing here.
     pub peers: Vec<PeerMark>,
+    /// Parts shown on a coloured ground.
+    pub marks: Vec<(Range<usize>, Hsla)>,
 }
 
 /// What someone else has in a block: a caret, a part selected, or both.
@@ -477,6 +497,11 @@ impl Element for BlockText {
     ) {
         let layout = prepainted.layout.clone();
         if let Some(edit) = &self.edit {
+            for (part, color) in &edit.marks {
+                for rect in layout.selection_rects(part.clone(), bounds.origin) {
+                    window.paint_quad(fill(rect, *color));
+                }
+            }
             for peer in &edit.peers {
                 if let Some(selection) = &peer.selection {
                     for rect in layout.selection_rects(selection.clone(), bounds.origin) {

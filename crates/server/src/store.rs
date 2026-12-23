@@ -327,6 +327,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::comments::SCHEMA)?;
         // Columns added after the first release.
         let has_whiteboard: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('pages') WHERE name = 'whiteboard'")?
@@ -355,7 +356,7 @@ impl Store {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 

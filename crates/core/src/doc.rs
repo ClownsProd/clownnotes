@@ -11,10 +11,11 @@
 //! Each node field is its own map entry, so one client moving a card while
 //! another edits its text merges without either change being lost.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use loro::cursor::{Cursor, Side};
-use loro::{Container, ContainerTrait as _, ExportMode, LoroDoc, LoroMap, LoroValue, UndoManager, UpdateOptions, ValueOrContainer};
+use loro::{Container, ContainerID, ContainerTrait as _, ExportMode, LoroDoc, LoroMap, LoroValue, UndoManager, UpdateOptions, ValueOrContainer};
 pub use loro::VersionVector;
 use serde::{Deserialize, Serialize};
 
@@ -287,17 +288,24 @@ impl PageDoc {
         text.get_cursor(before, Side::Middle).map(|cursor| b64_encode(&cursor.encode()))
     }
 
-    /// Where a place from [`PageDoc::cursor_at`] is in the note now, in
-    /// bytes. `None` when it is not a place in this note, or is in text that
-    /// has not arrived here yet.
-    pub fn offset_of(&self, cursor: &str) -> Option<usize> {
-        let cursor = Cursor::decode(&b64_decode(cursor)?).ok()?;
-        if cursor.container != self.doc.get_text(CONTENT).id() {
-            return None;
-        }
-        let before = self.doc.get_cursor_pos(&cursor).ok()?.current.pos;
+    /// The note as it is now, for finding places from [`PageDoc::cursor_at`]
+    /// and [`PageDoc::anchor_text`] in it.
+    pub fn places(&self) -> Places<'_> {
         let body = self.text();
-        Some(body.char_indices().nth(before).map_or(body.len(), |(at, _)| at))
+        let starts = body.char_indices().map(|(at, _)| at).chain([body.len()]).collect();
+        Places { doc: &self.doc, note: self.doc.get_text(CONTENT).id(), body, starts }
+    }
+
+    pub fn offset_of(&self, cursor: &str) -> Option<usize> {
+        self.places().offset_of(cursor)
+    }
+
+    /// The places of a piece of the note (bytes) for finding it again later:
+    /// of its first and of its last character, so that text written right
+    /// before or after it does not become part of it.
+    pub fn anchor_text(&self, range: Range<usize>) -> Option<(String, String)> {
+        let last = self.text().get(range.clone())?.char_indices().last()?.0;
+        Some((self.cursor_at(range.start)?, self.cursor_at(range.start + last)?))
     }
 
     // ---- Whiteboard ----
@@ -530,9 +538,90 @@ fn value_f64(value: &LoroValue) -> Option<f64> {
     }
 }
 
+/// A note's text at one moment, see [`PageDoc::places`].
+pub struct Places<'a> {
+    doc: &'a LoroDoc,
+    note: ContainerID,
+    body: String,
+    /// Where each character starts, and where the last one ends.
+    starts: Vec<usize>,
+}
+
+impl Places<'_> {
+    /// Where a place is, in bytes, and whether its character was deleted.
+    /// `None` when it is not a place in this note, or is in text that has
+    /// not arrived here yet.
+    fn find(&self, cursor: &str) -> Option<(usize, bool)> {
+        let cursor = Cursor::decode(&b64_decode(cursor)?).ok()?;
+        if cursor.container != self.note {
+            return None;
+        }
+        let found = self.doc.get_cursor_pos(&cursor).ok()?;
+        Some((self.starts.get(found.current.pos).copied().unwrap_or(self.body.len()), found.update.is_some()))
+    }
+
+    pub fn offset_of(&self, cursor: &str) -> Option<usize> {
+        self.find(cursor).map(|(at, _)| at)
+    }
+
+    /// Where a piece of the note from [`PageDoc::anchor_text`] is now, or
+    /// where text equal to its `quote` is when it was moved or the places
+    /// are of another document. `None` when it was removed.
+    pub fn find_text(&self, start: &str, end: &str, quote: &str) -> Option<Range<usize>> {
+        /// A shorter quote is likely to be found where it was never meant.
+        const TELLING: usize = 12;
+        let known = self.offset_of(start).zip(self.find(end));
+        if let Some((from, (last, deleted))) = known {
+            // Where its last character was deleted, `last` is what follows it.
+            let to = if deleted { last } else { last + self.body[last..].chars().next().map_or(0, char::len_utf8) };
+            if from < to {
+                return Some(from..to);
+            }
+        }
+        if quote.is_empty() || (known.is_some() && quote.chars().count() < TELLING) {
+            return None;
+        }
+        self.body.find(quote).map(|at| at..at + quote.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commented_piece_of_text_is_found_again() {
+        let doc = PageDoc::new();
+        doc.set_text("One. We ship in spring, все вместе. Two.").unwrap();
+        let find = |doc: &PageDoc, (start, end): &(String, String), quote: &str| {
+            doc.places().find_text(start, end, quote).map(|range| doc.text()[range].to_owned())
+        };
+        let quote = "We ship in spring, все вместе.";
+        let at = doc.text().find(quote).unwrap();
+        let anchor = doc.anchor_text(at..at + quote.len()).unwrap();
+        assert_eq!(find(&doc, &anchor, quote).as_deref(), Some(quote));
+        // Text right beside it is not part of it; text inside is.
+        doc.set_text("One. So, We ship early in spring, все вместе.(maybe) Two.").unwrap();
+        assert_eq!(find(&doc, &anchor, quote).as_deref(), Some("We ship early in spring, все вместе."));
+        // Its end is cut off, then all of it.
+        doc.set_text("One. So, We ship early(maybe) Two.").unwrap();
+        assert_eq!(find(&doc, &anchor, quote).as_deref(), Some("We ship early"));
+        doc.set_text("One. So, (maybe) Two.").unwrap();
+        assert_eq!(find(&doc, &anchor, quote), None);
+        // Pasted elsewhere, or in a new document, it is found by its words.
+        doc.set_text(&format!("One. So, (maybe) Two. {quote}")).unwrap();
+        assert_eq!(find(&doc, &anchor, quote).as_deref(), Some(quote));
+        let other = PageDoc::new();
+        other.set_text("Two cats").unwrap();
+        assert_eq!(find(&other, &anchor, "cats").as_deref(), Some("cats"));
+        assert_eq!(find(&other, &anchor, "dogs"), None);
+        // A short piece that was deleted is not taken for its like elsewhere.
+        other.set_text("a cat and a cat").unwrap();
+        let first = other.anchor_text(2..5).unwrap();
+        other.set_text("a and a cat").unwrap();
+        assert_eq!(find(&other, &first, "cat"), None);
+        assert_eq!(other.anchor_text(3..3), None);
+    }
 
     #[test]
     fn a_place_in_the_note_keeps_to_its_text() {

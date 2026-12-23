@@ -23,6 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::BoardUi;
+use crate::comments::{CardThreads, CommentsView};
 use crate::net::{self, Api, NetError, PickedFile};
 use crate::peers::Peers;
 use crate::rich::{Caret, RichEditor, RichEvent};
@@ -115,6 +116,11 @@ pub struct PageView {
     viewers: Vec<Viewer>,
     /// Where they are on it.
     pub(crate) peers: Peers,
+    pub(crate) comments: Option<(Entity<CommentsView>, Subscription)>,
+    /// Whether the comments panel is shown; it takes the relations' place.
+    pub(crate) comments_open: bool,
+    /// Per card of the whiteboard, the open threads about it.
+    pub(crate) card_threads: HashMap<Id, CardThreads>,
     /// Whether the relations panel is shown; `None` follows the window width.
     show_relations: Option<bool>,
     /// The heading last chosen in the panel's contents, until the note is
@@ -229,6 +235,9 @@ impl PageView {
             shared,
             viewers: Vec::new(),
             peers: Peers::default(),
+            comments: None,
+            comments_open: false,
+            card_threads: HashMap::new(),
             show_relations: None,
             contents_pick: None,
             _subscriptions,
@@ -237,6 +246,10 @@ impl PageView {
 
     pub(crate) fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub(crate) fn loaded(&self) -> bool {
+        self.loaded
     }
 
     pub(crate) fn has_viewers(&self) -> bool {
@@ -386,6 +399,7 @@ impl PageView {
                 let text = self.doc.text();
                 self.note.update(cx, |note, cx| note.set_markdown(&text, Caret::Keep, cx));
                 self.show_peers(cx);
+                self.show_threads(cx);
                 cx.notify();
             }
             Ok(false) => {}
@@ -428,6 +442,7 @@ impl PageView {
         }
         self.sync_note_editor(&before, window, cx);
         self.show_peers(cx);
+        self.show_threads(cx);
         cx.notify();
     }
 
@@ -516,6 +531,10 @@ impl PageView {
             #[cfg(target_family = "wasm")]
             RichEvent::DropFiles(_) => {}
             RichEvent::PasteImage(image) => self.upload_image(image.clone(), window, cx),
+            RichEvent::Comment => self.comment_on_text(&editor, window, cx),
+            RichEvent::PickMark(id) => self.pick_thread(id, window, cx),
+            // For editors whose text is sent, such as a comment's.
+            RichEvent::Submit => {}
         }
     }
 
@@ -686,10 +705,11 @@ impl PageView {
         }
         self.sync_note_editor(&before, window, cx);
         self.show_peers(cx);
+        self.show_threads(cx);
         cx.notify();
     }
 
-    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         if blob_id_of(url).is_some() {
             crate::media::open(url, cx);
         } else if let Some(id) = url.strip_prefix(PAGE_SCHEME) {
@@ -876,6 +896,19 @@ impl PageView {
                     ),
                 )
             })
+            .when_some(self.comments().filter(|view| view.read(cx).known()), |this, view| {
+                let open = view.read(cx).open_count();
+                this.child(
+                    Button::new("toggle-comments")
+                        .ghost()
+                        .small()
+                        .icon(gpui_kit::assets::IconName::MessageSquare)
+                        .when(open > 0, |this| this.label(open.to_string()))
+                        .tooltip("Comments")
+                        .selected(self.comments_open)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_comments(cx))),
+                )
+            })
             .when(self.mode != Mode::Board, |this| {
                 this.child(
                     Button::new("toggle-relations")
@@ -886,6 +919,7 @@ impl PageView {
                         .selected(relations_shown)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.show_relations = Some(!relations_shown);
+                            this.comments_open = false;
                             cx.notify();
                         })),
                 )
@@ -893,7 +927,7 @@ impl PageView {
     }
 
     fn relations_shown(&self, window: &Window) -> bool {
-        self.show_relations.unwrap_or(f32::from(window.viewport_size().width) >= RELATIONS_BESIDE_FROM)
+        !self.comments_open && self.show_relations.unwrap_or(f32::from(window.viewport_size().width) >= RELATIONS_BESIDE_FROM)
     }
 
     /// The other people on this page, as initials.
@@ -1112,6 +1146,15 @@ impl PageView {
         });
     }
 
+    /// Scrolls to block `ix` unless it can be seen.
+    pub(crate) fn bring_into_view(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let view = self.note_scroll.bounds();
+        let seen = |bounds: Bounds<Pixels>| bounds.top() >= view.top() && bounds.top() < view.bottom() - px(40.);
+        if !self.note.read(cx).block_bounds(ix).is_some_and(seen) {
+            self.reveal_block(ix, cx);
+        }
+    }
+
     fn reveal_block(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(bounds) = self.note.read(cx).block_bounds(ix) else { return };
         let view = self.note_scroll.bounds();
@@ -1235,6 +1278,23 @@ impl Render for PageView {
                 .child(note)
                 .when(relations, |this| this.child(self.render_relations(true, window, cx)))
                 .into_any_element()
+        };
+        let comments = self.render_comments(window, cx);
+        let body = match comments {
+            Some(panel) if ui::is_compact(window) => v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(v_flex().flex_1().min_h_0().child(body))
+                .child(panel)
+                .into_any_element(),
+            Some(panel) => h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .child(v_flex().flex_1().min_w_0().child(body))
+                .child(panel)
+                .into_any_element(),
+            None => body,
         };
         v_flex().size_full().child(header).child(body)
     }

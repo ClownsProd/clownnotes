@@ -452,6 +452,9 @@ impl Workspace {
                     self.send(ClientMsg::Subscribe { page: view.read(cx).page.id.clone() });
                 }
                 if !was_connected {
+                    if let Main::Page(view) = &self.main {
+                        view.update(cx, |view, cx| view.reload_comments(window, cx));
+                    }
                     // Anything announced while disconnected was missed.
                     self.reload_pages(window, cx);
                 }
@@ -482,6 +485,15 @@ impl Workspace {
                         view.update(cx, |view, cx| {
                             if view.page.id == page {
                                 view.set_viewers(others, cx);
+                            }
+                        });
+                    }
+                }
+                ServerMsg::CommentsChanged { page } => {
+                    if let Main::Page(view) = &self.main {
+                        view.update(cx, |view, cx| {
+                            if view.page.id == page {
+                                view.reload_comments(window, cx);
                             }
                         });
                     }
@@ -671,7 +683,12 @@ impl Workspace {
             self.expanded.insert(ancestor.id.clone());
         }
         let (api, pages) = (self.api.clone(), self.pages.clone());
-        let view = cx.new(|cx| PageView::new(api, meta, &pages, mode, window, cx));
+        let me = self.me.id.clone();
+        let view = cx.new(|cx| {
+            let mut view = PageView::new(api, meta, &pages, mode, window, cx);
+            view.follow_comments(me, window, cx);
+            view
+        });
         self._page_events = Some(cx.subscribe_in(&view, window, Self::on_page_event));
         self.send(ClientMsg::Subscribe { page: id.to_owned() });
         self.main = Main::Page(view);

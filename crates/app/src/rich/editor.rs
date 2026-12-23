@@ -64,6 +64,8 @@ actions!(
         PasteText,
         UndoEdit,
         RedoEdit,
+        Submit,
+        AddComment,
     ]
 );
 
@@ -111,6 +113,8 @@ pub fn bind_keys(cx: &mut App) {
     with_ctrl_or_cmd!("c", CopyText);
     with_ctrl_or_cmd!("x", CutText);
     with_ctrl_or_cmd!("z", UndoEdit);
+    with_ctrl_or_cmd!("enter", Submit);
+    with_ctrl_or_cmd!("alt-m", AddComment);
     with_ctrl_or_cmd!("shift-z", RedoEdit);
     if cfg!(target_os = "macos") {
         bindings.extend([
@@ -171,6 +175,30 @@ pub enum RichEvent {
     DropFiles(Vec<std::path::PathBuf>),
     /// A picture was pasted.
     PasteImage(Arc<Image>),
+    /// Ctrl+Enter (Cmd+Enter) in an editor that [`RichEditor::composes`].
+    Submit,
+    /// The selected text is to be commented on.
+    Comment,
+    /// A [`TextMark`] was clicked.
+    PickMark(String),
+}
+
+/// A piece of the note shown on a tinted ground, given by its places in the
+/// markdown.
+pub struct TextMark {
+    pub id: String,
+    pub range: Range<usize>,
+    /// Shown stronger, as the one being looked at.
+    pub strong: bool,
+}
+
+/// A [`TextMark`] placed in the blocks.
+#[derive(Clone, PartialEq)]
+struct Mark {
+    id: String,
+    start: Pos,
+    end: Pos,
+    strong: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -286,6 +314,12 @@ pub struct RichEditor {
     markdown: String,
     starts: Vec<usize>,
     peers: Vec<Peer>,
+    marks: Vec<Mark>,
+    /// Whether text can be commented on.
+    can_comment: bool,
+    /// Whether this is for writing something short that is then sent, such
+    /// as a comment: Ctrl+Enter sends it, and there is no `/` menu.
+    pub composes: bool,
     /// The text shown in an empty note before it is written in.
     pub empty_text: SharedString,
     _subscriptions: Vec<Subscription>,
@@ -805,6 +839,9 @@ impl RichEditor {
             markdown: String::new(),
             starts: Vec::new(),
             peers: Vec::new(),
+            marks: Vec::new(),
+            can_comment: false,
+            composes: false,
             empty_text: "Type '/' for commands".into(),
             _subscriptions,
         };
@@ -922,7 +959,7 @@ impl RichEditor {
     }
 
     /// The block whose markdown holds `offset`.
-    fn block_at_source(&self, offset: usize) -> usize {
+    pub fn block_at_source(&self, offset: usize) -> usize {
         self.starts.iter().rposition(|start| *start <= offset).unwrap_or(0).min(self.blocks.len() - 1)
     }
 
@@ -949,6 +986,29 @@ impl RichEditor {
     /// Where the selection's anchor and the caret are in the markdown.
     pub fn source_selection(&self) -> (usize, usize) {
         (self.pos_to_source(self.anchor), self.pos_to_source(self.head))
+    }
+
+    /// Sets which pieces are shown tinted. To be called again whenever the
+    /// note changes.
+    pub fn set_marks(&mut self, marks: Vec<TextMark>, cx: &mut Context<Self>) {
+        let marks: Vec<Mark> = marks
+            .into_iter()
+            .map(|mark| Mark {
+                start: self.pos_at_source(mark.range.start),
+                end: self.pos_at_source(mark.range.end),
+                id: mark.id,
+                strong: mark.strong,
+            })
+            .collect();
+        if marks != self.marks {
+            self.marks = marks;
+            cx.notify();
+        }
+    }
+
+    pub fn set_can_comment(&mut self, can: bool, cx: &mut Context<Self>) {
+        self.can_comment = can;
+        cx.notify();
     }
 
     /// Sets who else writes here and where. To be called again whenever the
@@ -1315,7 +1375,7 @@ impl RichEditor {
         if block.kind.is_verbatim() {
             return;
         }
-        if typed == "/" {
+        if typed == "/" && !self.composes {
             let before = block.text.text[..pos.offset - 1].chars().next_back();
             if before.is_none_or(char::is_whitespace) {
                 self.menu = Some(Menu { block_id: self.ids[pos.block], slash: pos.offset - 1, selected: 0 });
@@ -2159,6 +2219,11 @@ impl RichEditor {
             }))
             .child(self.toolbar_button("tb-code", Lucide::Code, all_have(CODE), cx, |this, _, cx| this.toggle_mark(CODE, cx)))
             .child(self.toolbar_button("tb-link", Lucide::Link, false, cx, |this, window, cx| this.edit_link(window, cx)))
+            .when(self.can_comment, |this| {
+                this.child(self.toolbar_button("tb-comment", Lucide::MessageSquarePlus, false, cx, |_, _, cx| {
+                    cx.emit(RichEvent::Comment)
+                }))
+            })
             .child(self.toolbar_button("tb-color", Lucide::Baseline, self.tints_open, cx, |this, _, cx| {
                 this.tints_open = !this.tints_open;
                 this.kinds_open = false;
@@ -2474,6 +2539,12 @@ impl Render for RichEditor {
                 .filter(|peer| peer.caret.is_some() || peer.selection.is_some())
                 .collect();
             let peer_color = peers.first().map(|peer| peer.color);
+            let marks: Vec<(Range<usize>, Hsla)> = self
+                .marks
+                .iter()
+                .filter_map(|mark| Some((self.part_between(mark.start, mark.end, ix)?, crate::theme::commented(mark.strong))))
+                .collect();
+            let commented = marks.first().map(|(_, color)| *color);
             let text = if !block.kind.has_text() || (shown_whole(&block.kind) && !raw_editing) {
                 None
             } else {
@@ -2509,6 +2580,7 @@ impl Render for RichEditor {
                     caret_color: theme.caret,
                     selection_color: theme.selection,
                     peers,
+                    marks,
                 });
                 Some(element.into_any_element())
             };
@@ -2521,6 +2593,8 @@ impl Render for RichEditor {
             } else if let Some(color) = peer_color.filter(|_| drawn_whole) {
                 // No text to put someone's caret in: the block is theirs.
                 row = row.bg(color.opacity(0.15)).rounded_md();
+            } else if let Some(color) = commented.filter(|_| drawn_whole) {
+                row = row.bg(color).rounded_md();
             }
             if block.kind.is_atomic() || (shown_whole(&block.kind) && !raw_editing) {
                 let len = block.text.len();
@@ -2674,6 +2748,14 @@ impl Render for RichEditor {
                     this.move_to(Pos { block, offset: this.blocks[block].text.len() }, true, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &Submit, _, cx| {
+                if this.composes { cx.emit(RichEvent::Submit) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &AddComment, _, cx| {
+                if this.can_comment && this.has_selection() {
+                    cx.emit(RichEvent::Comment);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CopyText, _, cx| {
                 if this.has_selection() {
                     cx.write_to_clipboard(ClipboardItem::new_string(this.selected_markdown()));
@@ -2762,6 +2844,10 @@ impl Render for RichEditor {
                         {
                             cx.emit(RichEvent::OpenLink(link.to_string()));
                             return;
+                        }
+                        // Of several over one another, the last one drawn.
+                        if let Some(mark) = this.marks.iter().rev().find(|mark| mark.start <= pos && pos < mark.end) {
+                            cx.emit(RichEvent::PickMark(mark.id.clone()));
                         }
                     }
                     this.selecting = true;

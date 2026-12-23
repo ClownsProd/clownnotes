@@ -205,6 +205,20 @@ me = call("GET", "/api/me", token=user)
 call("DELETE", "/api/me/github", token=user)
 check("accounts show their GitHub link", "github_login" in me["user"] and me["user"]["github_login"] is None)
 
+# Comments: written, answered and resolved by members; nobody else sees them.
+thread = call("POST", f"/api/pages/{project['id']}/threads", {"anchor": {"on": "page"}, "body": "Is this right?"}, user)
+call("POST", f"/api/threads/{thread['id']}/comments", {"body": "Yes."}, admin)
+call("POST", f"/api/threads/{thread['id']}/resolve", {}, user)
+threads = call("GET", f"/api/pages/{project['id']}/threads", token=user)["threads"]
+check(
+    "comments are answered and resolved",
+    [c["body"] for c in threads[0]["comments"]] == ["Is this right?", "Yes."] and threads[0]["resolved_at"] is not None,
+    str(threads),
+)
+call("GET", f"/api/pages/{project['id']}/threads", token=stranger, expect=403)
+call("POST", f"/api/threads/{thread['id']}/comments", {"body": "Hi"}, stranger, expect=403)
+call("DELETE", f"/api/comments/{thread['comments'][0]['id']}", token=stranger, expect=403)
+
 # Export: a zip of markdown files, an exact copy and the files, for members.
 call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, stranger, expect=403)
 ticket = call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, user)
