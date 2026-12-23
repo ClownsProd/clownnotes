@@ -801,7 +801,7 @@ impl LocalBackend {
             ClientMsg::Ping => {
                 let _ = events.unbounded_send(SocketEvent::Message(ServerMsg::Pong));
             }
-            ClientMsg::Unsubscribe { .. } | ClientMsg::WatchOrg { .. } => {}
+            ClientMsg::Unsubscribe { .. } | ClientMsg::WatchOrg { .. } | ClientMsg::Cursor { .. } => {}
         }
     }
 }

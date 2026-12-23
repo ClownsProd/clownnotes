@@ -21,6 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::net;
 use crate::page::{PageEvent, PageView};
 use crate::rich::{self, Caret};
 use crate::theme;
@@ -169,6 +170,8 @@ pub struct BoardUi {
     space: bool,
     /// Where the mouse was last seen over the surface: pastes go there.
     pointer: Option<Point<Pixels>>,
+    /// Whether the mouse is over the surface now, for showing it to others.
+    pointing: bool,
     tool: Tool,
     /// Index into [`PEN_COLORS`].
     color: usize,
@@ -196,6 +199,7 @@ impl BoardUi {
             drag: None,
             space: false,
             pointer: None,
+            pointing: false,
             tool: Tool::Select,
             color: 0,
             thick: false,
@@ -920,6 +924,7 @@ impl PageView {
             editor.set_markdown(&text, Caret::Keep, cx);
             editor.focus_end(window, cx);
         });
+        self.show_peers(cx);
         cx.notify();
     }
 
@@ -1089,8 +1094,107 @@ impl PageView {
         cx.notify();
     }
 
-    fn board_pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    /// The card being written in, and whether it is the page's own note.
+    pub(crate) fn edited_card(&self) -> Option<(Id, bool)> {
+        let id = self.board.editing.clone()?;
+        let is_body = self.board_cards().1.first().is_some_and(|body| body.id == id);
+        Some((id, is_body))
+    }
+
+    /// Where the pointer is on the board and what is selected there. A
+    /// finger does not point at anything between touches.
+    pub(crate) fn board_spot(&self) -> (Option<(f64, f64)>, Vec<Id>) {
+        let pointing = self.board.pointing && !cfg!(target_os = "android");
+        // To a tenth of a unit, which is finer than anyone can see.
+        let round = |v: f64| (v * 10.).round() / 10.;
+        let pointer = self.board.pointer.filter(|_| pointing).map(|at| self.board_point(at));
+        let selected = self.board.selected.iter().map(|item| match item {
+            Selected::Node(id) | Selected::Edge(id) | Selected::Stroke(id) => id.clone(),
+        });
+        (pointer.map(|(x, y)| (round(x), round(y))), selected.collect())
+    }
+
+    /// What the others have selected, each with the colour of who has it.
+    fn peer_selections(&self, body: &str, cx: &App) -> Vec<(Id, Hsla)> {
+        let mut items = Vec::new();
+        for peer in self.peers.shown(net::now_ms()) {
+            let color = theme::person(&peer.viewer.id, cx);
+            items.extend(self.peer_items(&peer.at, body).0.into_iter().map(|id| (id, color)));
+        }
+        items
+    }
+
+    /// The others on the board: outlines round what they have selected, and
+    /// their pointers. It takes no part in what the mouse does.
+    fn render_peers(&self, rects: &[(Id, Rect)], body: &str, cx: &App) -> Vec<AnyElement> {
+        let now = net::now_ms();
+        let zoom = self.board.zoom;
+        let name_tag = |name: &str, color: Hsla| {
+            div()
+                .absolute()
+                .px(px(5.))
+                .rounded(px(4.))
+                .bg(theme::person_back(color))
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .text_color(gpui_kit::white())
+                .whitespace_nowrap()
+                .child(name.to_owned())
+        };
+        let mut drawn = Vec::new();
+        for peer in self.peers.shown(now) {
+            let color = theme::person(&peer.viewer.id, cx);
+            let (items, writing) = self.peer_items(&peer.at, body);
+            for (_, rect) in rects.iter().filter(|(id, _)| items.contains(id)) {
+                drawn.push(
+                    div()
+                        .absolute()
+                        .left(px(rect.x - 3.))
+                        .top(px(rect.y - 3.))
+                        .w(px(rect.w + 6.))
+                        .h(px(rect.h + 6.))
+                        .rounded(px(10. * zoom + 3.))
+                        .border_2()
+                        .border_color(color)
+                        .when(writing, |this| this.child(name_tag(&peer.viewer.name, color).left(px(6.)).top(px(-19.))))
+                        .into_any_element(),
+                );
+            }
+            if let Some((x, y)) = peer.pointer(now) {
+                let (x, y) = (x as f32 * zoom + self.board.pan.0, y as f32 * zoom + self.board.pan.1);
+                let arrow = canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+                        let mut arrow = PathBuilder::fill();
+                        arrow.move_to(at(0., 0.));
+                        arrow.line_to(at(4.5, 15.));
+                        arrow.line_to(at(7.5, 8.));
+                        arrow.line_to(at(14.5, 5.));
+                        arrow.close();
+                        if let Ok(path) = arrow.build() {
+                            window.paint_path(path, color);
+                        }
+                    },
+                );
+                drawn.push(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .child(arrow.size(px(16.)))
+                        .child(name_tag(&peer.viewer.name, color).left(px(11.)).top(px(14.)))
+                        .into_any_element(),
+                );
+            }
+        }
+        drawn
+    }
+
+    fn board_pointer_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.board.pointer = Some(event.position);
+        self.board.pointing = true;
+        self.tell_cursor(window, cx);
         if self.board.drag.is_none() {
             return;
         }
@@ -2209,6 +2313,10 @@ impl PageView {
         let rects: Vec<(Id, Rect)> = cards.iter().map(|n| (n.id.clone(), self.node_rect(n))).collect();
         let rect_of = |id: &str| rects.iter().find(|(node_id, _)| node_id == id).map(|(_, rect)| *rect);
 
+        let body = cards.first().map(|card| card.id.clone()).unwrap_or_default();
+        let others = self.peer_selections(&body, cx);
+        let taken_by = |id: &str| others.iter().find(|(item, _)| item == id).map(|(_, color)| *color);
+
         let mut curves = Vec::new();
         let mut chips = Vec::new();
         for edge in &board.edges {
@@ -2247,7 +2355,11 @@ impl PageView {
                             .text_center()
                             .line_height(px(16. * zoom))
                             .border_1()
-                            .border_color(if selected { cx.theme().primary } else { cx.theme().border })
+                            .border_color(if selected {
+                                cx.theme().primary
+                            } else {
+                                taken_by(&edge.id).unwrap_or(cx.theme().border)
+                            })
                             .bg(theme::canvas(cx))
                             .text_size(px(12. * zoom))
                             .text_color(if !edge.color.is_empty() {
@@ -2384,27 +2496,28 @@ impl PageView {
         // Drawings lie over the cards, like pen on paper.
         let pan = self.board.pan;
         let moving = self.board.moving();
-        // Each line with its width, colour, whether it is selected, and how
-        // far it is being moved on screen.
-        type Line = (Vec<(f64, f64)>, f32, Hsla, bool, (f32, f32));
+        let halo = cx.theme().primary;
+        // Each line with its width, colour, the colour of the glow that
+        // shows it is selected, and how far it is being moved on screen.
+        type Line = (Vec<(f64, f64)>, f32, Hsla, Option<Hsla>, (f32, f32));
         let mut lines: Vec<Line> = board
             .strokes
             .iter()
             .map(|s| {
                 let selected = self.board.stroke_selected(&s.id);
-                (s.points.clone(), s.width as f32, ink(&s.color, cx), selected, if selected { moving } else { (0., 0.) })
+                let glow = if selected { Some(halo) } else { taken_by(&s.id) };
+                (s.points.clone(), s.width as f32, ink(&s.color, cx), glow, if selected { moving } else { (0., 0.) })
             })
             .collect();
         if let Some(Drag::Draw { points }) = &self.board.drag {
             let color = ink(PEN_COLORS[self.board.color.min(PEN_COLORS.len() - 1)], cx);
-            lines.push((points.clone(), if self.board.thick { 6. } else { 2.5 }, color, false, (0., 0.)));
+            lines.push((points.clone(), if self.board.thick { 6. } else { 2.5 }, color, None, (0., 0.)));
         }
-        let halo = cx.theme().primary.opacity(0.35);
         let drawings = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let origin = bounds.origin;
-                for (points, width, color, selected, (dx, dy)) in &lines {
+                for (points, width, color, glow, (dx, dy)) in &lines {
                     let on_screen: Vec<Point<Pixels>> = points
                         .iter()
                         .map(|(x, y)| {
@@ -2415,9 +2528,8 @@ impl PageView {
                         })
                         .collect();
                     let width = (width * zoom).max(1.);
-                    // A selected line shows a glow around it.
-                    if *selected {
-                        paint_line(&on_screen, px(width + 8.), halo, window);
+                    if let Some(glow) = glow {
+                        paint_line(&on_screen, px(width + 8.), glow.opacity(0.35), window);
                     }
                     paint_line(&on_screen, px(width), *color, window);
                 }
@@ -2446,6 +2558,7 @@ impl PageView {
         };
 
         let nodes: Vec<AnyElement> = cards.iter().map(|n| self.render_node(n, cx).into_any_element()).collect();
+        let people = self.render_peers(&rects, &body, cx);
         let tools = self.render_tools(&board, &cards, compact, cx).into_any_element();
         let zoom_bar = self.render_zoom(compact, cx).into_any_element();
 
@@ -2487,7 +2600,13 @@ impl PageView {
                     this.surface_pressed(event.position, add, window, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.board_pointer_moved(event, cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.board_pointer_moved(event, window, cx);
+            }))
+            .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                this.board.pointing = *over;
+                this.tell_cursor(window, cx);
+            }))
             // Captured for the whole window, so a drag also ends when the
             // button is released over a card or outside the surface.
             // The middle button pans from anywhere, over cards too.
@@ -2526,6 +2645,7 @@ impl PageView {
             .children(nodes)
             .children(chips)
             .child(drawings)
+            .children(people)
             .children(area)
             .when(!self.loaded, |this| {
                 this.child(

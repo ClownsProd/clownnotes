@@ -3,11 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
-use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
+use clown_core::proto::{ClientMsg, CursorAt, ServerMsg, b64_decode, b64_encode};
 use clown_core::{Id, User, Viewer};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -18,7 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::AppState;
 use crate::error::AppResult;
-use crate::hub::Live;
+use crate::hub::{CursorMove, Live};
 use crate::ops;
 
 #[derive(Deserialize)]
@@ -41,6 +42,30 @@ pub async fn handler(
 // Connection ids start at 1; 0 marks changes made by the server itself.
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
+/// How many cursor moves a connection may send in a second; the app sends
+/// about twelve. More are dropped.
+const CURSOR_MOVES: u32 = 30;
+
+/// Counts a connection's cursor moves, a second at a time.
+struct Allowance {
+    since: Instant,
+    used: u32,
+}
+
+impl Allowance {
+    fn take(&mut self) -> bool {
+        if self.since.elapsed() >= Duration::from_secs(1) {
+            *self = Self { since: Instant::now(), used: 0 };
+        }
+        self.used += 1;
+        self.used <= CURSOR_MOVES
+    }
+}
+
+fn viewer(user: &User) -> Viewer {
+    Viewer { id: user.id.clone(), name: user.display_name.clone() }
+}
+
 async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Receiver<Id>) {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = socket.split();
@@ -49,6 +74,7 @@ async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Rec
     let mut presence = state.hub.presence.subscribe();
     let mut pages: HashMap<Id, (Arc<Live>, JoinHandle<()>)> = HashMap::new();
     let mut orgs: HashSet<Id> = HashSet::new();
+    let mut allowance = Allowance { since: Instant::now(), used: 0 };
 
     loop {
         tokio::select! {
@@ -68,6 +94,17 @@ async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Rec
                     let _ = out.send(ServerMsg::Error { message: "unreadable message".into() });
                     continue;
                 };
+                if let ClientMsg::Cursor { page, at } = msg {
+                    // Access was checked when the page was subscribed; for
+                    // any other page there is nobody to tell.
+                    if let Some((live, _)) = pages.get(&page)
+                        && allowance.take()
+                        && at.as_ref().is_none_or(CursorAt::is_sensible)
+                    {
+                        live.move_cursor(connection, viewer(&user), at);
+                    }
+                    continue;
+                }
                 if let Err(e) = handle(&state, &user, connection, msg, &out, &mut pages, &mut orgs) {
                     let _ = out.send(ServerMsg::Error { message: e.message() });
                 }
@@ -109,8 +146,9 @@ async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Rec
             }
         }
     }
-    for (page, (_, forwarder)) in pages {
+    for (page, (live, forwarder)) in pages {
         forwarder.abort();
+        live.move_cursor(connection, viewer(&user), None);
         state.hub.leave(&page, connection);
     }
 }
@@ -141,22 +179,45 @@ fn handle(
             // Subscribe before taking the snapshot so no update falls between
             // the two; one that is in both is merged twice, which is harmless.
             let mut updates = live.updates.subscribe();
+            let mut moves = live.cursor_moves.subscribe();
             let _ = out.send(ServerMsg::Snapshot {
                 page: page.clone(),
                 data: b64_encode(&state.hub.snapshot(&live)),
             });
+            // A person's own other windows are not shown to them.
+            let me = user.id.clone();
+            let cursor = |page: &Id, CursorMove { connection, viewer, at }| ServerMsg::Cursor {
+                page: page.clone(),
+                connection,
+                viewer,
+                at,
+            };
+            for other in live.cursors().into_iter().filter(|other| other.viewer.id != me) {
+                let _ = out.send(cursor(&page, other));
+            }
             let forwarder = tokio::spawn({
                 let (out, live, hub, page) = (out.clone(), live.clone(), state.hub.clone(), page.clone());
                 async move {
                     loop {
-                        let msg = match updates.recv().await {
-                            Ok(update) if update.origin == connection => continue,
-                            Ok(update) => ServerMsg::Update { page: page.clone(), data: b64_encode(&update.data) },
-                            // Fell behind: the full document brings the client up to date.
-                            Err(RecvError::Lagged(_)) => {
-                                ServerMsg::Snapshot { page: page.clone(), data: b64_encode(&hub.snapshot(&live)) }
-                            }
-                            Err(RecvError::Closed) => break,
+                        let msg = tokio::select! {
+                            // Edits first: a cursor may be in text just written.
+                            biased;
+                            update = updates.recv() => match update {
+                                Ok(update) if update.origin == connection => continue,
+                                Ok(update) => ServerMsg::Update { page: page.clone(), data: b64_encode(&update.data) },
+                                // Fell behind: the full document brings the client up to date.
+                                Err(RecvError::Lagged(_)) => {
+                                    ServerMsg::Snapshot { page: page.clone(), data: b64_encode(&hub.snapshot(&live)) }
+                                }
+                                Err(RecvError::Closed) => break,
+                            },
+                            moved = moves.recv() => match moved {
+                                Ok(moved) if moved.viewer.id == me => continue,
+                                Ok(moved) => cursor(&page, moved),
+                                // The next move tells where it is.
+                                Err(RecvError::Lagged(_)) => continue,
+                                Err(RecvError::Closed) => break,
+                            },
                         };
                         if out.send(msg).is_err() {
                             break;
@@ -167,14 +228,17 @@ fn handle(
             pages.insert(page.clone(), (live, forwarder));
             // After the insert, so this connection hears its own arrival and
             // with it learns who is already here.
-            state.hub.join(&page, connection, Viewer { id: user.id.clone(), name: user.display_name.clone() });
+            state.hub.join(&page, connection, viewer(user));
         }
         ClientMsg::Unsubscribe { page } => {
-            if let Some((_, forwarder)) = pages.remove(&page) {
+            if let Some((live, forwarder)) = pages.remove(&page) {
                 forwarder.abort();
+                live.move_cursor(connection, viewer(user), None);
                 state.hub.leave(&page, connection);
             }
         }
+        // Taken care of by the caller, which counts them.
+        ClientMsg::Cursor { .. } => {}
         ClientMsg::Update { page, data } => {
             // Access was checked when the page was subscribed.
             let Some((live, _)) = pages.get(&page) else {

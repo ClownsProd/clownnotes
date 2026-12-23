@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use clown_core::doc::{History, VersionVector};
 use clown_core::links::PAGE_SCHEME;
+use clown_core::proto::CursorAt;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -23,7 +24,9 @@ use gpui_kit::*;
 
 use crate::board::BoardUi;
 use crate::net::{self, Api, NetError, PickedFile};
+use crate::peers::Peers;
 use crate::rich::{Caret, RichEditor, RichEvent};
+use crate::theme;
 use crate::ui::{self, PagePicker, Picked};
 
 /// From this window width on, the relations panel is shown beside the note
@@ -52,6 +55,8 @@ pub enum PageEvent {
     Open(Id),
     /// Open the page with this title, creating it if there is none.
     OpenTitle(String),
+    /// This person's cursor moved: tell the others on the page.
+    Cursor(Option<CursorAt>),
     /// Show the page list; on a narrow window it is not beside the page.
     ShowNavigation,
     /// The page was switched between note and whiteboard.
@@ -85,9 +90,9 @@ pub struct PageView {
     /// Undo and redo of this page's edits, note and whiteboard alike.
     history: History,
     /// The whole note, for source mode.
-    editor: Entity<EditorState>,
+    pub(crate) editor: Entity<EditorState>,
     /// The note, formatted, in page mode.
-    note: Entity<RichEditor>,
+    pub(crate) note: Entity<RichEditor>,
     /// The card being written in on the whiteboard.
     pub(crate) note_editor: Entity<RichEditor>,
     /// The scroll position of the note in page mode.
@@ -108,6 +113,8 @@ pub struct PageView {
     shared: Option<String>,
     /// Other people who have the page open right now.
     viewers: Vec<Viewer>,
+    /// Where they are on it.
+    pub(crate) peers: Peers,
     /// Whether the relations panel is shown; `None` follows the window width.
     show_relations: Option<bool>,
     /// The heading last chosen in the panel's contents, until the note is
@@ -221,10 +228,19 @@ impl PageView {
             board: BoardUi::new(ui::is_compact(window), cx.focus_handle()),
             shared,
             viewers: Vec::new(),
+            peers: Peers::default(),
             show_relations: None,
             contents_pick: None,
             _subscriptions,
         }
+    }
+
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub(crate) fn has_viewers(&self) -> bool {
+        !self.viewers.is_empty()
     }
 
     pub fn is_board(&self) -> bool {
@@ -369,6 +385,7 @@ impl PageView {
                 // The formatted note follows edits made in the other views.
                 let text = self.doc.text();
                 self.note.update(cx, |note, cx| note.set_markdown(&text, Caret::Keep, cx));
+                self.show_peers(cx);
                 cx.notify();
             }
             Ok(false) => {}
@@ -410,6 +427,7 @@ impl PageView {
             self.note.update(cx, |note, cx| note.set_markdown(&text, Caret::Keep, cx));
         }
         self.sync_note_editor(&before, window, cx);
+        self.show_peers(cx);
         cx.notify();
     }
 
@@ -667,6 +685,7 @@ impl PageView {
             }
         }
         self.sync_note_editor(&before, window, cx);
+        self.show_peers(cx);
         cx.notify();
     }
 
@@ -810,7 +829,7 @@ impl PageView {
             })
             .child(modes)
             .child(crumbs)
-            .child(self.render_viewers(compact))
+            .child(self.render_viewers(compact, cx))
             .when(!self.read_only(), |this| {
                 let share = Button::new("share").primary().small().icon(IconName::Globe).on_click(cx.listener(
                     |this, _, window, cx| {
@@ -878,7 +897,7 @@ impl PageView {
     }
 
     /// The other people on this page, as initials.
-    fn render_viewers(&self, compact: bool) -> impl IntoElement {
+    fn render_viewers(&self, compact: bool, cx: &App) -> impl IntoElement + use<> {
         let shown = if compact { 1 } else { 3 };
         let mut row = h_flex().gap_1().flex_shrink_0();
         for (ix, viewer) in self.viewers.iter().take(shown).enumerate() {
@@ -887,6 +906,9 @@ impl PageView {
                     .outline()
                     .xsmall()
                     .label(ui::initials(&viewer.name))
+                    // The colour their caret has.
+                    .border_color(theme::person(&viewer.id, cx))
+                    .text_color(theme::person(&viewer.id, cx))
                     .tooltip(format!("{} is on this page", viewer.name)),
             );
         }
@@ -1193,6 +1215,8 @@ impl Render for PageView {
         if visible != std::mem::replace(&mut self.last_visible, visible) && self.note.read(cx).is_focused(window) {
             self.note.update(cx, |note, _| note.request_reveal());
         }
+        // Whatever moved this person's caret or selection also redraws.
+        cx.defer_in(window, |this, window, cx| this.tell_cursor(window, cx));
         let header = self.render_header(window, cx).into_any_element();
         let relations = self.relations_shown(window);
         let body = if self.mode == Mode::Board {

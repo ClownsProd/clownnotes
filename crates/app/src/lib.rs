@@ -22,6 +22,7 @@ mod login;
 mod media;
 mod net;
 mod page;
+mod peers;
 #[cfg(target_os = "android")]
 mod phone;
 mod publish;

@@ -444,6 +444,7 @@ impl Workspace {
         match event {
             SocketEvent::Opened => {
                 let was_connected = std::mem::replace(&mut self.connected, true);
+                self.forget_peers(cx);
                 if let Some(org) = &self.org {
                     self.send(ClientMsg::WatchOrg { org: org.id.clone() });
                 }
@@ -457,6 +458,7 @@ impl Workspace {
             }
             SocketEvent::Closed => {
                 self.socket = None;
+                self.forget_peers(cx);
                 if std::mem::replace(&mut self.connected, false) {
                     self.check_session(window, cx);
                 }
@@ -484,11 +486,27 @@ impl Workspace {
                         });
                     }
                 }
+                ServerMsg::Cursor { page, connection, viewer, at } => {
+                    if let Main::Page(view) = &self.main {
+                        view.update(cx, |view, cx| {
+                            if view.page.id == page {
+                                view.set_peer(connection, viewer, at, cx);
+                            }
+                        });
+                    }
+                }
                 ServerMsg::Error { message } => log::warn!("sync: {message}"),
                 ServerMsg::Pong => {}
             },
         }
         cx.notify();
+    }
+
+    /// Nobody's cursor is known without a connection, and a new one starts over.
+    fn forget_peers(&mut self, cx: &mut Context<Self>) {
+        if let Main::Page(view) = &self.main {
+            view.update(cx, |view, cx| view.forget_peers(cx));
+        }
     }
 
     fn deliver(&mut self, page: &str, data: &str, snapshot: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -668,6 +686,10 @@ impl Workspace {
             PageEvent::Outgoing(update) => {
                 let page = view.read(cx).page.id.clone();
                 self.send(ClientMsg::Update { page, data: b64_encode(update) });
+            }
+            PageEvent::Cursor(at) => {
+                let page = view.read(cx).page.id.clone();
+                self.send(ClientMsg::Cursor { page, at: at.clone() });
             }
             PageEvent::Open(id) => self.open_page(&id.clone(), window, cx),
             PageEvent::OpenTitle(title) => {

@@ -239,7 +239,7 @@ impl SharedView {
             PageEvent::ModeChanged => self.record(true, cx),
             PageEvent::ShowInGraph(_) => {}
             // A reader changes nothing, so there is nothing to send.
-            PageEvent::Outgoing(_) => {}
+            PageEvent::Outgoing(_) | PageEvent::Cursor(_) => {}
         }
     }
 

@@ -58,6 +58,13 @@ desktop and browser run the same code.
 - **Live editing.** Notes and whiteboards are CRDT documents
   ([Loro](https://loro.dev)); edits from several people and agents merge
   without locking, and the page header shows who else has the page open.
+  You see each other's carets and selected text in the note, and pointers,
+  selected cards and drawings, and who writes in which card on the
+  whiteboard, each person in the colour of their initials in the header.
+  Someone who has not moved for 30 seconds is not shown until they do. The
+  markdown source view sends your caret but does not show the others'.
+  Cursors are never stored, and readers of public links neither see nor
+  send them.
 - **Public links.** **Share** gives a page a read-only link that also covers
   its sub-pages, for people without an account. The link stops working when
   sharing is switched off or the page is deleted.

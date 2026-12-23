@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::element::{BlockText, EditState, InlineMath, TextLayout};
+use super::element::{BlockText, EditState, InlineMath, PeerMark, TextLayout};
 use super::math::MathBlock;
 use super::model::{self, BOLD, Block, CODE, ITALIC, Kind, MATH, Rich, STRIKE, Style, TINTS, UNDERLINE};
 use crate::media::{self, Loaded, MediaKind};
@@ -179,6 +179,27 @@ pub struct Pos {
     pub offset: usize,
 }
 
+/// Someone else's caret in the note, with places in its markdown: the caret
+/// is at `head`, and what is between it and `anchor` is selected.
+pub struct PeerCaret {
+    pub name: SharedString,
+    pub color: Hsla,
+    /// Whether the name shows without pointing at the caret.
+    pub named: bool,
+    pub anchor: usize,
+    pub head: usize,
+}
+
+/// A [`PeerCaret`] placed in the blocks.
+#[derive(Clone, PartialEq)]
+struct Peer {
+    name: SharedString,
+    color: Hsla,
+    named: bool,
+    anchor: Pos,
+    head: Pos,
+}
+
 /// What to do with the caret when the whole text is replaced.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Caret {
@@ -264,6 +285,7 @@ pub struct RichEditor {
     read_only: bool,
     markdown: String,
     starts: Vec<usize>,
+    peers: Vec<Peer>,
     /// The text shown in an empty note before it is written in.
     pub empty_text: SharedString,
     _subscriptions: Vec<Subscription>,
@@ -782,6 +804,7 @@ impl RichEditor {
             read_only: false,
             markdown: String::new(),
             starts: Vec::new(),
+            peers: Vec::new(),
             empty_text: "Type '/' for commands".into(),
             _subscriptions,
         };
@@ -901,6 +924,50 @@ impl RichEditor {
     /// The block whose markdown holds `offset`.
     fn block_at_source(&self, offset: usize) -> usize {
         self.starts.iter().rposition(|start| *start <= offset).unwrap_or(0).min(self.blocks.len() - 1)
+    }
+
+    /// The markdown of block `ix` and where it starts in the note's.
+    fn block_source(&self, ix: usize) -> (usize, &str) {
+        let len = self.markdown.len();
+        let start = self.starts.get(ix).copied().unwrap_or(0).min(len);
+        let end = self.starts.get(ix + 1).copied().unwrap_or(len).clamp(start, len);
+        (start, self.markdown.get(start..end).unwrap_or_default().trim_end_matches('\n'))
+    }
+
+    fn pos_to_source(&self, pos: Pos) -> usize {
+        let (start, source) = self.block_source(pos.block);
+        start + self.blocks.get(pos.block).map_or(0, |block| model::visible_in_block(block, source, pos.offset))
+    }
+
+    fn pos_at_source(&self, at: usize) -> Pos {
+        let block = self.block_at_source(at);
+        let (start, source) = self.block_source(block);
+        let offset = model::source_to_visible(&self.blocks[block], source, at.saturating_sub(start));
+        self.clamp(Pos { block, offset })
+    }
+
+    /// Where the selection's anchor and the caret are in the markdown.
+    pub fn source_selection(&self) -> (usize, usize) {
+        (self.pos_to_source(self.anchor), self.pos_to_source(self.head))
+    }
+
+    /// Sets who else writes here and where. To be called again whenever the
+    /// note changes.
+    pub fn set_peers(&mut self, peers: Vec<PeerCaret>, cx: &mut Context<Self>) {
+        let peers: Vec<Peer> = peers
+            .into_iter()
+            .map(|peer| Peer {
+                anchor: self.pos_at_source(peer.anchor),
+                head: self.pos_at_source(peer.head),
+                name: peer.name,
+                color: peer.color,
+                named: peer.named,
+            })
+            .collect();
+        if peers != self.peers {
+            self.peers = peers;
+            cx.notify();
+        }
     }
 
     fn change_pos(&self, old: &str, new: &str) -> Pos {
@@ -1042,7 +1109,12 @@ impl RichEditor {
 
     /// The selected part of a block, or `None` if it has none.
     fn selected_in(&self, ix: usize) -> Option<Range<usize>> {
-        let (start, end) = self.ordered();
+        self.part_between(self.anchor, self.head, ix)
+    }
+
+    /// The part of a block between two places, in either order.
+    fn part_between(&self, a: Pos, b: Pos, ix: usize) -> Option<Range<usize>> {
+        let (start, end) = (a.min(b), a.max(b));
         if start == end || ix < start.block || ix > end.block {
             return None;
         }
@@ -2389,6 +2461,19 @@ impl Render for RichEditor {
             let is_head = ix == self.head.block;
             let selection = self.selected_in(ix);
             let raw_editing = shown_whole(&block.kind) && is_head && editing;
+            let peers: Vec<PeerMark> = self
+                .peers
+                .iter()
+                .map(|peer| PeerMark {
+                    name: peer.name.clone(),
+                    color: peer.color,
+                    named: peer.named,
+                    caret: (peer.head.block == ix).then_some(peer.head.offset),
+                    selection: self.part_between(peer.anchor, peer.head, ix),
+                })
+                .filter(|peer| peer.caret.is_some() || peer.selection.is_some())
+                .collect();
+            let peer_color = peers.first().map(|peer| peer.color);
             let text = if !block.kind.has_text() || (shown_whole(&block.kind) && !raw_editing) {
                 None
             } else {
@@ -2423,14 +2508,19 @@ impl Render for RichEditor {
                     takes_input: is_head && editing,
                     caret_color: theme.caret,
                     selection_color: theme.selection,
+                    peers,
                 });
                 Some(element.into_any_element())
             };
+            let drawn_whole = text.is_none();
             let mut row = block_row(block, numbers[ix], text, ("raw", id as usize).into(), cx).id(("block", id as usize));
             // A whole block in the selection is shaded as a whole.
             let whole = selection.as_ref().is_some_and(|r| !block.kind.has_text() || (r.start == 0 && r.end == block.text.len() && shown_whole(&block.kind)));
             if whole || (block.kind.is_atomic() && is_head && editing) {
                 row = row.bg(theme.selection.opacity(0.5)).rounded_md();
+            } else if let Some(color) = peer_color.filter(|_| drawn_whole) {
+                // No text to put someone's caret in: the block is theirs.
+                row = row.bg(color.opacity(0.15)).rounded_md();
             }
             if block.kind.is_atomic() || (shown_whole(&block.kind) && !raw_editing) {
                 let len = block.text.len();

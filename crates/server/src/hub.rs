@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use clown_core::doc::DocError;
 use clown_core::links::parse_links;
-use clown_core::proto::ServerMsg;
+use clown_core::proto::{CursorAt, ServerMsg};
 use clown_core::{Id, PageDoc, PageMeta, Viewer};
 use tokio::sync::broadcast;
 
@@ -54,6 +54,45 @@ pub struct Live {
     last_change: AtomicI64,
     /// Who changed the page since its last saved version.
     editors: Mutex<Vec<Id>>,
+    /// Where each connection on the page has its cursor; never stored.
+    cursors: Mutex<HashMap<u64, (Viewer, CursorAt)>>,
+    pub cursor_moves: broadcast::Sender<CursorMove>,
+}
+
+/// A connection's cursor moved on a page, or (with `None`) went away.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CursorMove {
+    pub connection: u64,
+    pub viewer: Viewer,
+    pub at: Option<CursorAt>,
+}
+
+impl Live {
+    /// Sets where a connection's cursor is and tells everyone on the page.
+    pub fn move_cursor(&self, connection: u64, viewer: Viewer, at: Option<CursorAt>) {
+        let mut cursors = self.cursors.lock().unwrap_or_else(|p| p.into_inner());
+        let before = match &at {
+            Some(at) => cursors.insert(connection, (viewer.clone(), at.clone())),
+            None => cursors.remove(&connection),
+        };
+        // Told with the lock held, so moves are told in the order they are kept.
+        if before.map(|(_, at)| at) != at {
+            let _ = self.cursor_moves.send(CursorMove { connection, viewer, at });
+        }
+    }
+
+    /// Where everyone's cursors are now, for someone who just arrived.
+    pub fn cursors(&self) -> Vec<CursorMove> {
+        let cursors = self.cursors.lock().unwrap_or_else(|p| p.into_inner());
+        cursors
+            .iter()
+            .map(|(connection, (viewer, at))| CursorMove {
+                connection: *connection,
+                viewer: viewer.clone(),
+                at: Some(at.clone()),
+            })
+            .collect()
+    }
 }
 
 /// Who has a page open, announced whenever that changes.
@@ -165,6 +204,8 @@ impl Hub {
             last_version: AtomicI64::new(self.store.last_version_at(&page.id)?.unwrap_or(0)),
             last_change: AtomicI64::new(page.updated_at),
             editors: Mutex::new(Vec::new()),
+            cursors: Mutex::new(HashMap::new()),
+            cursor_moves: broadcast::channel(256).0,
         });
         docs.insert(page.id.clone(), live.clone());
         Ok(live)
@@ -321,6 +362,32 @@ impl Hub {
 mod tests {
     use super::*;
     use clown_core::{BoardEdge, BoardNode, LinkKind, NodeKind};
+
+    #[test]
+    fn cursors_are_told_kept_for_newcomers_and_cleared() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let user = store.create_user("ann", "", "hash", true).unwrap();
+        let org = store.create_org("Acme").unwrap();
+        let page = store.create_page(&org.id, None, "Alpha", &user.id).unwrap();
+        let live = Hub::new(store).open(&page).unwrap();
+        let ann = Viewer { id: user.id.clone(), name: "Ann".into() };
+        let at = CursorAt::Board { pointer: Some((1., 2.)), selected: vec!["n1".into()] };
+
+        let mut moves = live.cursor_moves.subscribe();
+        live.move_cursor(1, ann.clone(), Some(at.clone()));
+        // The same place again is not news.
+        live.move_cursor(1, ann.clone(), Some(at.clone()));
+        let told = moves.try_recv().unwrap();
+        assert_eq!(told, CursorMove { connection: 1, viewer: ann.clone(), at: Some(at) });
+        assert!(moves.try_recv().is_err());
+        assert_eq!(live.cursors(), [told]);
+
+        live.move_cursor(1, ann.clone(), None);
+        live.move_cursor(1, ann, None);
+        assert_eq!(moves.try_recv().unwrap().at, None);
+        assert!(moves.try_recv().is_err());
+        assert!(live.cursors().is_empty());
+    }
 
     #[test]
     fn edits_persist_reindex_and_survive_a_restart() {

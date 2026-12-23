@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use super::editor::RichEditor;
 use super::math::{self, Formula};
+use crate::theme;
 
 /// A formula drawn in place of its LaTeX: the text shows a stretch of
 /// invisible dots as wide as the picture, painted over them.
@@ -224,6 +225,52 @@ pub struct EditState {
     pub takes_input: bool,
     pub caret_color: Hsla,
     pub selection_color: Hsla,
+    /// The others writing here.
+    pub peers: Vec<PeerMark>,
+}
+
+/// What someone else has in a block: a caret, a part selected, or both.
+pub struct PeerMark {
+    pub name: SharedString,
+    pub color: Hsla,
+    /// Whether their name shows without pointing at their caret.
+    pub named: bool,
+    pub caret: Option<usize>,
+    pub selection: Option<Range<usize>>,
+}
+
+impl PeerMark {
+    /// Draws their caret in the row whose top left it is at, and their name.
+    fn paint_caret(&self, at: Point<Pixels>, row: Pixels, window: &mut Window, cx: &mut App) {
+        let caret = Bounds::new(point(at.x - px(1.), at.y + row * 0.08), size(px(2.), row * 0.84));
+        window.paint_quad(fill(caret, self.color));
+        let near = Bounds::new(point(at.x - px(6.), at.y), size(px(12.), row));
+        let pointed = near.contains(&window.mouse_position());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            if phase == DispatchPhase::Bubble && near.contains(&event.position) != pointed {
+                window.refresh();
+            }
+        });
+        if !self.named && !pointed {
+            return;
+        }
+        const HEIGHT: Pixels = px(16.);
+        let run = TextRun {
+            len: self.name.len(),
+            font: window.text_style().font(),
+            color: gpui_kit::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let name = window.text_system().shape_line(self.name.clone(), px(11.), &[run], None);
+        let width = name.width() + px(8.);
+        // Kept inside what can be seen at the right.
+        let x = (at.x - px(1.)).min(window.content_mask().bounds.right() - width);
+        let label = Bounds::new(point(x, caret.top() - HEIGHT), size(width, HEIGHT));
+        window.paint_quad(fill(label, theme::person_back(self.color)).corner_radii(px(3.)));
+        let _ = name.paint(point(x + px(4.), label.top()), HEIGHT, TextAlign::Left, None, window, cx);
+    }
 }
 
 pub struct BlockText {
@@ -430,6 +477,13 @@ impl Element for BlockText {
     ) {
         let layout = prepainted.layout.clone();
         if let Some(edit) = &self.edit {
+            for peer in &edit.peers {
+                if let Some(selection) = &peer.selection {
+                    for rect in layout.selection_rects(selection.clone(), bounds.origin) {
+                        window.paint_quad(fill(rect, peer.color.opacity(0.22)));
+                    }
+                }
+            }
             if let Some(selection) = &edit.selection {
                 for rect in layout.selection_rects(selection.clone(), bounds.origin) {
                     window.paint_quad(fill(rect, edit.selection_color));
@@ -445,6 +499,11 @@ impl Element for BlockText {
             None => layout.paint(bounds.origin, window, cx),
         }
         if let Some(edit) = &self.edit {
+            for peer in &edit.peers {
+                if let Some(caret) = peer.caret {
+                    peer.paint_caret(bounds.origin + layout.position(caret), layout.line_height, window, cx);
+                }
+            }
             if let Some(caret) = edit.caret {
                 let at = layout.position(caret);
                 let caret_bounds = Bounds::new(

@@ -1267,9 +1267,67 @@ pub fn visible_to_source(text: &Rich, offset: usize) -> usize {
     inline_markdown(&text.slice(0..offset.min(text.len()))).len()
 }
 
+/// Where `offset` of a block's text is in `source`, the block's own
+/// markdown. Only near enough where the markdown was not written by us, but
+/// it always grows with `offset`, so [`source_to_visible`] finds the way back.
+pub fn visible_in_block(block: &Block, source: &str, offset: usize) -> usize {
+    let text = &block.text;
+    let offset = offset.min(text.len());
+    let first_line = source.split('\n').next().unwrap_or_default().len();
+    let at = match &block.kind {
+        // The text begins under the opening fence.
+        Kind::Code(_) | Kind::Math => first_line + 1 + offset,
+        Kind::Raw => offset,
+        kind => {
+            let first_end = text.text.find('\n').unwrap_or(text.len());
+            let marker = first_line.saturating_sub(visible_to_source(text, first_end));
+            // What the block's further lines begin with.
+            let margin = match kind {
+                Kind::Quote => 2,
+                Kind::Todo(_) => marker.saturating_sub(4),
+                _ if kind.is_list() => marker,
+                _ => 0,
+            };
+            marker + visible_to_source(text, offset) + margin * text.text[..offset].matches('\n').count()
+        }
+    };
+    at.min(source.len())
+}
+
+/// Which offset of a block's text is at `at` in `source`, its markdown.
+pub fn source_to_visible(block: &Block, source: &str, at: usize) -> usize {
+    let text = &block.text.text;
+    let offsets: Vec<usize> = text.char_indices().map(|(offset, _)| offset).chain([text.len()]).collect();
+    let ix = offsets.partition_point(|offset| visible_in_block(block, source, *offset) < at);
+    offsets.get(ix).copied().unwrap_or(text.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_in_the_text_are_found_in_the_markdown_and_back() {
+        let text = "# A title\n\nSome *text*, **bold** and [a link](https://x.y/z) here.\nSecond line.\n\n- one\n- Привет\n  - nested\n1. first\n- [ ] task\n\n> quote\n> more\n\n```rust\nlet x = 1;\n\nx\n```\n\n$$\na + b\n$$\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+        let blocks = parse(text);
+        let (written, starts) = serialize_with_starts(&blocks);
+        assert_eq!(written, text);
+        for (ix, block) in blocks.iter().enumerate().filter(|(_, block)| block.kind.has_text()) {
+            let end = starts.get(ix + 1).copied().unwrap_or(text.len());
+            let source = text[starts[ix]..end].trim_end_matches('\n');
+            let shown = &block.text.text;
+            for (offset, c) in shown.char_indices() {
+                let at = visible_in_block(block, source, offset);
+                assert_eq!(source_to_visible(block, source, at), offset, "{:?} at {offset}", block.kind);
+                // Outside of styled text it is the very same character.
+                if block.text.styles[offset] == Style::default() && c != '\n' && !shown[..offset].contains("text") {
+                    assert_eq!(source[at..].chars().next(), Some(c), "{:?} at {offset}", block.kind);
+                }
+            }
+            let last = visible_in_block(block, source, shown.len());
+            assert_eq!(source_to_visible(block, source, last), shown.len());
+        }
+    }
 
     fn kinds(text: &str) -> Vec<Kind> {
         parse(text).into_iter().map(|block| block.kind).collect()

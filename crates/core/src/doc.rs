@@ -13,11 +13,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use loro::{Container, ExportMode, LoroDoc, LoroMap, LoroValue, UndoManager, UpdateOptions, ValueOrContainer};
+use loro::cursor::{Cursor, Side};
+use loro::{Container, ContainerTrait as _, ExportMode, LoroDoc, LoroMap, LoroValue, UndoManager, UpdateOptions, ValueOrContainer};
 pub use loro::VersionVector;
 use serde::{Deserialize, Serialize};
 
 use crate::model::Id;
+use crate::proto::{b64_decode, b64_encode};
 
 const CONTENT: &str = "content";
 const NODES: &str = "nodes";
@@ -275,6 +277,29 @@ impl PageDoc {
         Ok(true)
     }
 
+    /// A place in the note, given in bytes, that keeps to its text while the
+    /// note is edited. Other replicas find it with [`PageDoc::offset_of`].
+    pub fn cursor_at(&self, offset: usize) -> Option<String> {
+        let text = self.doc.get_text(CONTENT);
+        let body = text.to_string();
+        // Loro counts characters.
+        let before = body.char_indices().take_while(|(at, _)| *at < offset).count();
+        text.get_cursor(before, Side::Middle).map(|cursor| b64_encode(&cursor.encode()))
+    }
+
+    /// Where a place from [`PageDoc::cursor_at`] is in the note now, in
+    /// bytes. `None` when it is not a place in this note, or is in text that
+    /// has not arrived here yet.
+    pub fn offset_of(&self, cursor: &str) -> Option<usize> {
+        let cursor = Cursor::decode(&b64_decode(cursor)?).ok()?;
+        if cursor.container != self.doc.get_text(CONTENT).id() {
+            return None;
+        }
+        let before = self.doc.get_cursor_pos(&cursor).ok()?.current.pos;
+        let body = self.text();
+        Some(body.char_indices().nth(before).map_or(body.len(), |(at, _)| at))
+    }
+
     // ---- Whiteboard ----
 
     pub fn board(&self) -> Board {
@@ -508,6 +533,39 @@ fn value_f64(value: &LoroValue) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_in_the_note_keeps_to_its_text() {
+        let ann = PageDoc::new();
+        ann.set_text("Привет, blue world").unwrap();
+        let bob = PageDoc::from_bytes(&ann.snapshot()).unwrap();
+        let here = |doc: &PageDoc, word: &str| doc.text().find(word).unwrap();
+        let blue = ann.cursor_at(here(&ann, "blue")).unwrap();
+        let end = ann.cursor_at(ann.text().len()).unwrap();
+        assert_eq!(bob.offset_of(&blue), Some(here(&bob, "blue")));
+
+        // Others write before it, also in characters of several bytes.
+        bob.set_text("Ну что ж. Привет, dark blue world").unwrap();
+        assert_eq!(bob.offset_of(&blue), Some(here(&bob, "blue")));
+        assert_eq!(bob.offset_of(&end), Some(bob.text().len()));
+        // Its word goes away: it stays where the word was.
+        bob.set_text("Ну что ж. Привет, world").unwrap();
+        assert_eq!(bob.offset_of(&blue), Some(here(&bob, "world")));
+
+        // Text that has not arrived yet, another container, and nonsense.
+        ann.set_text("Привет, blue world and more").unwrap();
+        let more = ann.cursor_at(here(&ann, "more")).unwrap();
+        assert_eq!(bob.offset_of(&more), None);
+        let other = ann.doc.get_text("other");
+        other.insert(0, "abc").unwrap();
+        ann.doc.commit();
+        assert_eq!(ann.offset_of(&b64_encode(&other.get_cursor(1, Side::Middle).unwrap().encode())), None);
+        assert_eq!(ann.offset_of("bm90IGEgY3Vyc29y"), None);
+        assert_eq!(ann.offset_of("?"), None);
+        // An empty note has one place.
+        let empty = PageDoc::new();
+        assert_eq!(empty.offset_of(&empty.cursor_at(0).unwrap()), Some(0));
+    }
 
     fn node(id: &str, x: f64) -> BoardNode {
         BoardNode {

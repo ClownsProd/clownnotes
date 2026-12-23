@@ -116,6 +116,21 @@ pub fn apply(window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Hues told apart from each other and from the page in either theme.
+const PEOPLE: [f32; 8] = [0., 24., 140., 178., 205., 240., 275., 325.];
+
+/// The colour a person has everywhere, for their caret and their name.
+pub fn person(id: &str, cx: &App) -> Hsla {
+    let hash = id.bytes().fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    let hue = PEOPLE[hash as usize % PEOPLE.len()];
+    hsla(hue / 360., 0.75, if cx.theme().mode.is_dark() { 0.62 } else { 0.46 }, 1.)
+}
+
+/// A person's colour, dark enough for white text on it.
+pub fn person_back(color: Hsla) -> Hsla {
+    Hsla { l: 0.42, ..color }
+}
+
 /// Hue and saturation of each colour of [`crate::rich::model::TINTS`].
 const TINT_HUES: [(f32, f32); 8] =
     [(0., 0.72), (25., 0.85), (45., 0.9), (140., 0.55), (175., 0.6), (212., 0.75), (270., 0.55), (220., 0.08)];

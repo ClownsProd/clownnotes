@@ -9,6 +9,41 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Id, Viewer};
 
+/// Where a person is on a page, for showing it to the others there. Never
+/// stored.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "in", rename_all = "snake_case")]
+pub enum CursorAt {
+    /// In the page's note: the caret is at `head`, and the text from
+    /// `anchor` to it is selected. See `PageDoc::cursor_at`.
+    Note { anchor: String, head: String },
+    /// On the whiteboard, in its own coordinates, with the ids of the cards,
+    /// connectors and drawings selected.
+    Board { pointer: Option<(f64, f64)>, selected: Vec<Id> },
+    /// Writing in a card, at these bytes of its text.
+    Card { node: Id, anchor: usize, head: usize },
+}
+
+impl CursorAt {
+    /// Whether it is of a size a person's cursor can have.
+    pub fn is_sensible(&self) -> bool {
+        const ID: usize = 100;
+        const PLACE: usize = 400;
+        match self {
+            CursorAt::Note { anchor, head } => anchor.len() <= PLACE && head.len() <= PLACE,
+            CursorAt::Board { pointer, selected } => {
+                pointer.is_none_or(|(x, y)| x.is_finite() && y.is_finite())
+                    && selected.len() <= MAX_SELECTED
+                    && selected.iter().all(|id| id.len() <= ID)
+            }
+            CursorAt::Card { node, .. } => node.len() <= ID,
+        }
+    }
+}
+
+/// How many selected things a cursor may name.
+pub const MAX_SELECTED: usize = 200;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -17,6 +52,9 @@ pub enum ClientMsg {
     Unsubscribe { page: Id },
     /// A CRDT update produced locally, base64-encoded.
     Update { page: Id, data: String },
+    /// Where this person is on a page they are subscribed to; `None` when
+    /// nowhere in particular.
+    Cursor { page: Id, at: Option<CursorAt> },
     /// Start receiving tree-change notices for an organization.
     WatchOrg { org: Id },
     Ping,
@@ -35,6 +73,9 @@ pub enum ServerMsg {
     RelationsChanged { page: Id },
     /// Who has a page open, sent to everyone subscribed to it when that changes.
     Presence { page: Id, viewers: Vec<Viewer> },
+    /// Where someone else is on a page. A person has one for each window
+    /// they have it open in, told apart by `connection`.
+    Cursor { page: Id, connection: u64, viewer: Viewer, at: Option<CursorAt> },
     Error { message: String },
     Pong,
 }
