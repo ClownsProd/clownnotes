@@ -113,8 +113,9 @@ desktop and browser run the same code.
   rest top to bottom; connector labels appear in italics. `assets/` holds
   every file uploaded to the organization, including files no page uses any
   more. `.clownnotes/` keeps an exact copy of each page (note, whiteboard
-  with positions, sizes, colours, connectors and drawings, and settings) for
-  importing back. Pages in the trash are left out. Over the API:
+  with positions, sizes, colours, connectors and drawings, comments, and
+  settings) for importing back. Imported comments keep their authors' names
+  but belong to no account, and are marked "via import". Pages in the trash are left out. Over the API:
   `GET /api/orgs/<id>/export` with the usual token.
 - **Import.** **Import…** in the same menu, or **Import here…** on a page's
   menu (to bring the pages in under it), takes any of: a ClownNotes export,
@@ -385,6 +386,9 @@ GitHub), even an administrator's. Over the API: `POST /api/tokens` with
 | `get_whiteboard` | A page's whiteboard: cards, connectors, and the relations they express, such as `Spec -[implements]-> Roadmap`. |
 | `get_org_graph` | Every page and every relation (parent, link, whiteboard) of an organization. |
 | `create_page`, `update_page`, `move_page`, `delete_page` | Edit pages and the tree. |
+| `list_people` | Who can be mentioned in an organization, as `[@Name](user:ID)`. |
+| `list_comments`, `add_comment`, `resolve_thread` | Read and write comments on a page, a piece of its text or a whiteboard card. They show the token's name. |
+| `list_inbox` | What the token's owner was told: mentions, answers and comments. |
 | `whiteboard_add_card`, `whiteboard_connect`, `whiteboard_remove` | Edit a whiteboard. A card can be given a `scale` (1 is the usual size). |
 
 ## Layout of the code

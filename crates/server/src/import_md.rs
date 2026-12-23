@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use crate::AppState;
 use crate::auth::Auth;
+use crate::comments::CopiedThread;
 use crate::error::{AppError, AppResult};
 use crate::ops;
 use crate::store::new_id;
@@ -203,6 +204,8 @@ struct CopiedPage {
     markdown: String,
     #[serde(default)]
     board: Board,
+    #[serde(default)]
+    comments: Vec<CopiedThread>,
 }
 
 /// A file of the export, from the manifest.
@@ -326,7 +329,7 @@ impl ExactCopy {
                 None => blobs.get(blob_id_of(dest)?).cloned(),
             })
         };
-        for copied in &self.pages {
+        for copied in &mut self.pages {
             let page = &pages[&copied.meta.id];
             let text = rewrite(&copied.markdown);
             let mut board = copied.board.clone();
@@ -348,13 +351,13 @@ impl ExactCopy {
                     },
                 }
             }
-            if text.trim().is_empty() && board.nodes.is_empty() && board.strokes.is_empty() {
-                continue;
+            if !text.trim().is_empty() || !board.nodes.is_empty() || !board.strokes.is_empty() {
+                state.hub.fill(page, &user.id, |doc| {
+                    doc.set_text(&text)?;
+                    doc.set_board(&board)
+                })?;
             }
-            state.hub.fill(page, &user.id, |doc| {
-                doc.set_text(&text)?;
-                doc.set_board(&board)
-            })?;
+            crate::comments::copy_in(state, user, page, std::mem::take(&mut copied.comments), rewrite)?;
         }
         Ok(report)
     }
@@ -874,6 +877,7 @@ mod tests {
     use std::io::Write as _;
     use std::sync::Arc;
 
+    use clown_core::comments::{Anchor, NewThread};
     use clown_core::doc::{BoardEdge, Stroke};
     use zip::write::SimpleFileOptions;
 
@@ -972,6 +976,19 @@ mod tests {
             })
             .unwrap();
         store.trash_page(&gone.id).unwrap();
+        // Comments: on the second "quarter" of two, on a card, and on the page, answered and resolved.
+        state.hub.edit(&q2, "ann", |doc| doc.set_text("Second quarter, a good quarter")).unwrap();
+        store.add_member(&org.id, &user.id, "member").unwrap();
+        let (start, end) = state.hub.read(&q2, |doc| doc.anchor_text(23..30)).unwrap().unwrap();
+        let about = |page: &PageMeta, anchor, body: &str| {
+            let new = NewThread { anchor, body: body.into() };
+            crate::comments::start(state, &user, None, &page.id, new).unwrap()
+        };
+        about(&q2, Anchor::Text { start, end, quote: "quarter".into() }, "Really?");
+        about(&roadmap, Anchor::Card { node: "a".into() }, &format!("See [Q1](page:{})", q1.id));
+        let done = about(&roadmap, Anchor::Page, "Done?");
+        crate::comments::reply(state, &user, None, &done.id, "Yes").unwrap();
+        crate::comments::resolve(state, &user, &done.id, true).unwrap();
         let out = dir.join("export.zip");
         crate::export::write_zip(state, &org, &out).unwrap();
         (out, org, png)
@@ -1006,6 +1023,22 @@ mod tests {
         assert_eq!(q1_text, format!("See [the spec](page:{}) and [[Q2]].\n\n![shot]({})\n", spec.id, new_blob.path()));
         let stored = state.store.blob(&new_blob.id).unwrap().1;
         assert_eq!(std::fs::read(state.blobs.file(&stored)).unwrap(), png);
+
+        // The comments, by name only, on the same words and the same card.
+        let (q2, q2_text, _) = page_named(&state, &org.id, "Q2");
+        let on_q2 = state.store.threads(&q2.id, None).unwrap();
+        let Anchor::Text { start, end, quote } = &on_q2[0].anchor else { panic!("{on_q2:?}") };
+        assert_eq!((quote.as_str(), q2_text.as_str()), ("quarter", "Second quarter, a good quarter"));
+        assert_eq!(state.hub.read(&q2, |doc| doc.places().find_text(start, end, quote)).unwrap(), Some(23..30));
+        let by = &on_q2[0].comments[0];
+        assert_eq!((by.author.id.as_str(), by.author.name.as_str(), by.via_token.as_deref()), ("", "ann", Some("import")));
+        let on_roadmap = state.store.threads(&roadmap.id, None).unwrap();
+        let card = on_roadmap.iter().find(|t| t.anchor == Anchor::Card { node: "a".into() }).unwrap();
+        assert_eq!(card.comments[0].body, format!("See [Q1](page:{})", q1.id));
+        let done = on_roadmap.iter().find(|t| t.anchor == Anchor::Page).unwrap();
+        assert_eq!(done.comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>(), ["Done?", "Yes"]);
+        assert_eq!(done.resolved_by.as_ref().unwrap().name, "ann");
+        assert!(crate::inbox::list(&state, &admin).unwrap().notices.is_empty());
 
         // The whiteboard, node for node.
         let (_, _, old_board) = page_named(&state, &old_org.id, "Roadmap");

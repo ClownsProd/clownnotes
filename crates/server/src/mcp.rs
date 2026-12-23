@@ -12,12 +12,14 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use clown_core::comments::{Anchor, NewThread, Thread};
 use clown_core::tree::{children_map, subtree_ids};
 use clown_core::*;
 use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::auth::Auth;
+use crate::comments;
 use crate::error::{AppError, AppResult};
 use crate::ops;
 
@@ -28,15 +30,17 @@ organization (every page may have sub-pages). A page has a markdown note body an
 Pages relate to each other in four ways: parent/child in the tree, [[Title]] links written in \
 note bodies, cards placed on another page's whiteboard, and labelled connectors drawn between \
 cards on a whiteboard. Start with list_orgs and get_page_tree; use get_page_relations, \
-get_whiteboard or get_org_graph to follow relations.";
+get_whiteboard or get_org_graph to follow relations. People discuss pages in comment threads \
+(list_comments, add_comment). To name a person so that they are told, write [@Name](user:ID) in a \
+page or a comment, with an id from list_people; list_inbox shows what the token's owner was told.";
 
 pub async fn handler(State(state): State<AppState>, auth: Auth, Json(body): Json<Value>) -> Response {
     match body {
         Value::Array(calls) => {
-            let replies: Vec<Value> = calls.iter().filter_map(|call| dispatch(&state, &auth.user, call)).collect();
+            let replies: Vec<Value> = calls.iter().filter_map(|call| dispatch(&state, &auth, call)).collect();
             if replies.is_empty() { StatusCode::ACCEPTED.into_response() } else { Json(replies).into_response() }
         }
-        call => match dispatch(&state, &auth.user, &call) {
+        call => match dispatch(&state, &auth, &call) {
             Some(reply) => Json(reply).into_response(),
             None => StatusCode::ACCEPTED.into_response(),
         },
@@ -44,7 +48,7 @@ pub async fn handler(State(state): State<AppState>, auth: Auth, Json(body): Json
 }
 
 /// Handles one JSON-RPC message. Notifications produce no reply.
-fn dispatch(state: &AppState, user: &User, call: &Value) -> Option<Value> {
+fn dispatch(state: &AppState, auth: &Auth, call: &Value) -> Option<Value> {
     let id = call.get("id").filter(|id| !id.is_null()).cloned();
     let method = call.get("method").and_then(Value::as_str).unwrap_or("");
     let params = call.get("params").cloned().unwrap_or(Value::Null);
@@ -68,7 +72,7 @@ fn dispatch(state: &AppState, user: &User, call: &Value) -> Option<Value> {
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if tools().iter().any(|tool| tool["name"] == name) {
                 // A failing tool is reported inside the result so the model can react to it.
-                Ok(match call_tool(state, user, name, &args) {
+                Ok(match call_tool(state, auth, name, &args) {
                     Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
                     Err(e) => json!({ "content": [{ "type": "text", "text": e.message() }], "isError": true }),
                 })
@@ -223,7 +227,56 @@ fn tools() -> Vec<Value> {
             }),
             &["page_id"],
         ),
+        tool(
+            "list_people",
+            "The people who can open an organization's pages, with the ids to mention them by: [@Name](user:ID).",
+            json!({ "org_id": s("Organization id.") }),
+            &["org_id"],
+        ),
+        tool(
+            "list_comments",
+            "The comment threads of a page: what each is about (the page, a piece of its text or a whiteboard card) \
+             and the comments in it, oldest first.",
+            json!({
+                "page_id": s("Page id."),
+                "include_resolved": { "type": "boolean", "description": "Also list resolved threads; default false." },
+            }),
+            &["page_id"],
+        ),
+        tool(
+            "add_comment",
+            "Comment on a page, or reply in a thread. Give thread_id to reply (this opens a resolved thread again); \
+             otherwise page_id, with quote or node_id when it is about a piece of text or a whiteboard card.",
+            json!({
+                "body": s("The comment, in markdown."),
+                "thread_id": s("Thread to reply in."),
+                "page_id": s("Page to start a thread on."),
+                "quote": s("The piece of the page's markdown it is about, exactly as get_page returns it."),
+                "node_id": s("The whiteboard card it is about."),
+            }),
+            &["body"],
+        ),
+        tool(
+            "resolve_thread",
+            "Mark a comment thread as resolved, or open it again.",
+            json!({
+                "thread_id": s("Thread id."),
+                "resolved": { "type": "boolean", "description": "false opens the thread again; default true." },
+            }),
+            &["thread_id"],
+        ),
+        tool(
+            "list_inbox",
+            "What the token's owner was told: mentions of them, answers in their threads and comments on their pages, \
+             newest first. Reading it here does not mark it as read.",
+            json!({ "include_read": { "type": "boolean", "description": "Also list what was read; default false." } }),
+            &[],
+        ),
     ]
+}
+
+fn flag(args: &Value, name: &str, default: bool) -> bool {
+    args.get(name).and_then(Value::as_bool).unwrap_or(default)
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> AppResult<&'a str> {
@@ -238,7 +291,8 @@ fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResult<String> {
+fn call_tool(state: &AppState, auth: &Auth, name: &str, args: &Value) -> AppResult<String> {
+    let user = &auth.user;
     match name {
         "list_orgs" => Ok(pretty(&state.store.orgs_for(user)?)),
         "get_page_tree" => {
@@ -335,6 +389,45 @@ fn call_tool(state: &AppState, user: &User, name: &str, args: &Value) -> AppResu
         "delete_page" => {
             ops::delete_page(state, user, arg(args, "page_id")?)?;
             Ok("Moved to the trash.".to_owned())
+        }
+        "list_people" => {
+            let org_id = arg(args, "org_id")?;
+            ops::require_org(state, user, org_id)?;
+            Ok(pretty(&state.store.people(org_id)?))
+        }
+        "list_comments" => {
+            let page = ops::require_page(state, user, arg(args, "page_id")?)?;
+            let mut threads = comments::list(state, user, &page.id)?.threads;
+            if !flag(args, "include_resolved", false) {
+                threads.retain(|thread| thread.resolved_at.is_none());
+            }
+            state.hub.read(&page, |doc| pretty(&threads.iter().map(|thread| thread_json(doc, thread)).collect::<Vec<_>>()))
+        }
+        "add_comment" => {
+            let (via, body) = (comments::via(state, auth)?, arg(args, "body")?);
+            let thread = match opt(args, "thread_id") {
+                Some(id) => comments::reply(state, user, via.as_deref(), id, body)?,
+                None => {
+                    let page = ops::require_page(state, user, arg(args, "page_id")?)?;
+                    let anchor = state.hub.read(&page, |doc| thread_anchor(doc, args))??;
+                    let new = NewThread { anchor, body: body.to_owned() };
+                    comments::start(state, user, via.as_deref(), &page.id, new)?
+                }
+            };
+            let page = state.store.page(&thread.page_id)?;
+            state.hub.read(&page, |doc| pretty(&thread_json(doc, &thread)))
+        }
+        "resolve_thread" => {
+            let resolved = flag(args, "resolved", true);
+            comments::resolve(state, user, arg(args, "thread_id")?, resolved)?;
+            Ok(if resolved { "Resolved." } else { "Open again." }.to_owned())
+        }
+        "list_inbox" => {
+            let mut inbox = crate::inbox::list(state, user)?;
+            if !flag(args, "include_read", false) {
+                inbox.notices.retain(|notice| !notice.read);
+            }
+            Ok(pretty(&inbox))
         }
         "whiteboard_add_card" => {
             let board_page = ops::require_page(state, user, arg(args, "page_id")?)?;
@@ -467,6 +560,40 @@ fn outline(pages: &[PageMeta], root: Option<&str>, max_depth: Option<usize>) -> 
         out.push('\n');
     }
     out
+}
+
+/// What a new thread is about, as the arguments of `add_comment` say.
+fn thread_anchor(doc: &PageDoc, args: &Value) -> AppResult<Anchor> {
+    if let Some(quote) = opt(args, "quote") {
+        let text = doc.text();
+        let at = text.find(quote).ok_or_else(|| AppError::bad("the page does not contain this quote; copy it exactly from get_page"))?;
+        let (start, end) = doc
+            .anchor_text(at..at + quote.len())
+            .ok_or_else(|| AppError::bad("this is not a piece of the page's text"))?;
+        return Ok(Anchor::Text { start, end, quote: quote.to_owned() });
+    }
+    match opt(args, "node_id") {
+        Some(id) if doc.board().nodes.iter().any(|node| node.id == id) => Ok(Anchor::Card { node: id.to_owned() }),
+        Some(_) => Err(AppError::bad("the page's whiteboard has no such card")),
+        None => Ok(Anchor::Page),
+    }
+}
+
+fn thread_json(doc: &PageDoc, thread: &Thread) -> Value {
+    let about = match &thread.anchor {
+        Anchor::Page => json!({ "kind": "page" }),
+        Anchor::Text { start, end, quote } => match doc.places().find_text(start, end, quote) {
+            Some(range) => json!({ "kind": "text", "text": &doc.text()[range] }),
+            None => json!({ "kind": "text", "text": quote, "removed_since": true }),
+        },
+        Anchor::Card { node } => json!({ "kind": "card", "node_id": node }),
+    };
+    json!({
+        "thread_id": thread.id,
+        "about": about,
+        "resolved_by": thread.resolved_by,
+        "comments": thread.comments,
+    })
 }
 
 fn relation_json(relation: &Relation) -> Value {

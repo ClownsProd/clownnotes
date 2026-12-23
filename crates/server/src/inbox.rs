@@ -185,7 +185,7 @@ impl Store {
 
     /// Who can open an organization's pages, and so can be named there: its
     /// members and the administrators.
-    fn people(&self, org_id: &str) -> AppResult<Vec<Viewer>> {
+    pub fn people(&self, org_id: &str) -> AppResult<Vec<Viewer>> {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT id, display_name FROM users u WHERE disabled = 0 AND (is_admin = 1 OR EXISTS(

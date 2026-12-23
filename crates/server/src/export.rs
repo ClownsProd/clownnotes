@@ -7,7 +7,7 @@
 //!   paths, and a page's whiteboard notes written into its file in the order
 //!   the connectors give ([`clown_core::export::flatten_page`]).
 //! - **An exact copy** under `.clownnotes/`: every page's own note, its
-//!   whiteboard as stored and its settings, for importing back.
+//!   whiteboard as stored, its comments and its settings, for importing back.
 //!
 //! Both use the `assets/` folder, which holds every file uploaded to the
 //! organization, used by a page or not.
@@ -169,7 +169,8 @@ pub fn write_zip(state: &AppState, org: &Org, out: &FsPath) -> AppResult<()> {
         zip.start_file(format!("{root}/{path}"), text_options(meta.updated_at)).map_err(zip_error)?;
         zip.write_all(markdown.as_bytes()).map_err(io_error)?;
 
-        let copy = json!({ "meta": meta, "markdown": text, "board": board, "path": path });
+        let comments = crate::comments::copy_out(state, meta)?;
+        let copy = json!({ "meta": meta, "markdown": text, "board": board, "comments": comments, "path": path });
         zip.start_file(format!("{root}/.clownnotes/pages/{}.json", meta.id), text_options(meta.updated_at))
             .map_err(zip_error)?;
         zip.write_all(&serde_json::to_vec_pretty(&copy).unwrap_or_default()).map_err(io_error)?;

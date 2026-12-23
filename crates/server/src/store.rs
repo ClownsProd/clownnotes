@@ -354,6 +354,15 @@ impl Store {
         if !has_token_orgs {
             conn.execute_batch("ALTER TABLE tokens ADD COLUMN orgs TEXT NOT NULL DEFAULT ''")?;
         }
+        // Names of people an import brought in, who have no account here.
+        for (table, column) in [("comments", "author_name"), ("comment_threads", "resolved_name")] {
+            let known: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+                .exists([table, column])?;
+            if !known {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+            }
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 

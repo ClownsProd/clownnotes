@@ -239,6 +239,21 @@ check("an answer is in the inbox", top["kind"] == "reply" and top["text"] == "Ye
 call("DELETE", f"/api/pages/{named['id']}", token=admin)
 check("a deleted page leaves the inbox", call("GET", "/api/inbox", token=user)["unread"] == 0)
 
+# Agents comment too, marked with their token's name.
+people = json.loads(tool(api, "list_people", org_id=org["id"])[1])
+error, text = tool(api, "add_comment", page_id=project["id"], quote="no such words", body="Hm")
+check("MCP refuses to comment on words that are not there", error, text)
+error, text = tool(api, "add_comment", page_id=project["id"], node_id=note_id, body=f"[@Someone](user:{people[0]['id']}) see this")
+started = json.loads(text)
+check("MCP comments on a card", started["about"] == {"kind": "card", "node_id": note_id} and started["comments"][0]["via_token"], text)
+error, text = tool(api, "add_comment", thread_id=started["thread_id"], body="And this")
+check("MCP replies in a thread", len(json.loads(text)["comments"]) == 2, text)
+tool(api, "resolve_thread", thread_id=started["thread_id"])
+open_threads, every_thread = (json.loads(tool(api, "list_comments", page_id=project["id"], include_resolved=r)[1]) for r in (False, True))
+ids = [t["thread_id"] for t in every_thread]
+check("MCP resolves threads", started["thread_id"] in ids and started["thread_id"] not in [t["thread_id"] for t in open_threads], str(every_thread))
+check("MCP reads the inbox", "unread" in json.loads(tool(api, "list_inbox", include_read=True)[1]))
+
 # Export: a zip of markdown files, an exact copy and the files, for members.
 call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, stranger, expect=403)
 ticket = call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, user)

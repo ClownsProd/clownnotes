@@ -10,6 +10,7 @@ use clown_core::links::mentions;
 use clown_core::proto::ServerMsg;
 use clown_core::{Id, PageMeta, User, Viewer};
 use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::auth::Auth;
@@ -22,7 +23,9 @@ pub const SCHEMA: &str = "
 -- What a comment thread is about is in `kind`: the `page`, a `text` of its
 -- note (`start` and `end` are places in the document, `quote` its words) or a
 -- `card` of its whiteboard (`node_id`). People are kept by id without a
--- foreign key: comments outlive their author's account.
+-- foreign key: comments outlive their author's account. What an import
+-- brought in was written by nobody here: the id is empty and the name in
+-- `author_name` or `resolved_name`, columns added in `Store::init`.
 CREATE TABLE IF NOT EXISTS comment_threads (
     id TEXT PRIMARY KEY,
     page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
@@ -67,10 +70,11 @@ impl Store {
     }
 
     /// A page's threads, or just `only`, oldest first.
-    fn threads(&self, page_id: &str, only: Option<&str>) -> AppResult<Vec<Thread>> {
+    pub(crate) fn threads(&self, page_id: &str, only: Option<&str>) -> AppResult<Vec<Thread>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT t.id, t.kind, t.start, t.end, t.quote, t.node_id, t.resolved_by, u.display_name, t.resolved_at
+            "SELECT t.id, t.kind, t.start, t.end, t.quote, t.node_id, t.resolved_by,
+                    COALESCE(u.display_name, t.resolved_name), t.resolved_at
              FROM comment_threads t LEFT JOIN users u ON u.id = t.resolved_by
              WHERE t.page_id = ?1 AND (?2 IS NULL OR t.id = ?2) ORDER BY t.created_at, t.rowid",
         )?;
@@ -96,7 +100,7 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, rusqlite::Error>>()?;
         let mut stmt = db.prepare(
-            "SELECT c.id, c.author_id, u.display_name, c.via_token, c.body, c.created_at, c.edited_at
+            "SELECT c.id, c.author_id, COALESCE(u.display_name, c.author_name), c.via_token, c.body, c.created_at, c.edited_at
              FROM comments c LEFT JOIN users u ON u.id = c.author_id
              WHERE c.thread_id = ?1 ORDER BY c.created_at, c.rowid",
         )?;
@@ -155,6 +159,50 @@ impl Store {
         Ok(())
     }
 
+    /// Adds a thread from an export, its people by name only: whoever made
+    /// the file could have put anything there.
+    fn add_copied(&self, page_id: &str, copied: &CopiedThread, by: &str) -> AppResult<()> {
+        let thread = &copied.thread;
+        let empty = String::new();
+        let (kind, start, end, quote, node) = match &thread.anchor {
+            Anchor::Page => ("page", &empty, &empty, &empty, &empty),
+            Anchor::Text { start, end, quote } => ("text", start, end, quote, &empty),
+            Anchor::Card { node } => ("card", &empty, &empty, &empty, node),
+        };
+        let id = new_id();
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let resolved = thread.resolved_at.map(|at| (at, thread.resolved_by.as_ref().map_or("Someone", |who| who.name.as_str())));
+        tx.execute(
+            "INSERT INTO comment_threads (id, page_id, kind, start, end, quote, node_id, created_by, created_at,
+                                          resolved_by, resolved_at, resolved_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                page_id,
+                kind,
+                start,
+                end,
+                quote,
+                node,
+                by,
+                thread.comments[0].created_at,
+                resolved.map(|_| ""),
+                resolved.map(|(at, _)| at),
+                resolved.map(|(_, name)| name),
+            ],
+        )?;
+        for comment in &thread.comments {
+            tx.execute(
+                "INSERT INTO comments (id, thread_id, author_id, author_name, via_token, body, created_at, edited_at)
+                 VALUES (?1, ?2, '', ?3, 'import', ?4, ?5, ?6)",
+                params![new_id(), id, comment.author.name, comment.body, comment.created_at, comment.edited_at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn page_of_thread(&self, thread_id: &str) -> AppResult<Id> {
         self.db()
             .query_row("SELECT page_id FROM comment_threads WHERE id = ?1", [thread_id], |r| r.get(0))
@@ -197,11 +245,86 @@ impl Store {
 
     fn set_resolved(&self, thread_id: &str, by: Option<&str>) -> AppResult<()> {
         self.db().execute(
-            "UPDATE comment_threads SET resolved_by = ?2, resolved_at = ?3 WHERE id = ?1",
+            "UPDATE comment_threads SET resolved_by = ?2, resolved_at = ?3, resolved_name = NULL WHERE id = ?1",
             params![thread_id, by, by.map(|_| now_ms())],
         )?;
         Ok(())
     }
+}
+
+// ---- Export and import ----
+
+/// A thread as an export keeps it. A place in the document means nothing in
+/// another one, so for a piece of text its words are kept as they are now,
+/// and which of the places with those words it is.
+#[derive(Serialize, Deserialize)]
+pub struct CopiedThread {
+    #[serde(flatten)]
+    pub thread: Thread,
+    #[serde(default)]
+    pub nth: Option<usize>,
+}
+
+/// A page's comments, for its exact copy in an export.
+pub fn copy_out(state: &AppState, page: &PageMeta) -> AppResult<Vec<CopiedThread>> {
+    let threads = state.store.threads(&page.id, None)?;
+    if threads.is_empty() {
+        return Ok(Vec::new());
+    }
+    state.hub.read(page, |doc| {
+        let (text, places) = (doc.text(), doc.places());
+        let copy = |mut thread: Thread| {
+            let mut nth = None;
+            if let Anchor::Text { start, end, quote } = &mut thread.anchor {
+                if let Some(range) = places.find_text(start, end, quote) {
+                    *quote = cut(&text[range.clone()], MAX_QUOTE).to_owned();
+                    nth = Some(text.match_indices(quote.as_str()).take_while(|(at, _)| *at < range.start).count());
+                }
+                (*start, *end) = Default::default();
+            }
+            CopiedThread { thread, nth }
+        };
+        threads.into_iter().map(copy).collect()
+    })
+}
+
+/// Puts an export's comments on the page made from it; `rewrite` points
+/// links at what they lead to here.
+pub fn copy_in(
+    state: &AppState,
+    user: &User,
+    page: &PageMeta,
+    copied: Vec<CopiedThread>,
+    rewrite: impl Fn(&str) -> String,
+) -> AppResult<()> {
+    for mut copy in copied {
+        let thread = &mut copy.thread;
+        for comment in &mut thread.comments {
+            comment.body = rewrite(&comment.body);
+            comment.author.name = cut(comment.author.name.trim(), 100).to_owned();
+        }
+        thread.comments.retain(|comment| clean(&comment.body).is_ok());
+        if thread.comments.is_empty() {
+            continue;
+        }
+        if let Anchor::Text { start, end, quote } = &mut thread.anchor {
+            *quote = cut(&rewrite(quote), MAX_QUOTE).to_owned();
+            let found = state.hub.read(page, |doc| {
+                let text = doc.text();
+                let at = text.match_indices(quote.as_str()).nth(copy.nth?)?.0;
+                doc.anchor_text(at..at + quote.len())
+            })?;
+            // Without a place it is looked for by its words.
+            (*start, *end) = found.unwrap_or_default();
+        }
+        state.store.add_copied(&page.id, &copy, &user.id)?;
+    }
+    Ok(())
+}
+
+/// The first `chars` characters of `text`.
+fn cut(text: &str, chars: usize) -> &str {
+    text.char_indices().nth(chars).map_or(text, |(end, _)| &text[..end])
 }
 
 // ---- What people may do ----
@@ -244,9 +367,7 @@ pub fn start(state: &AppState, user: &User, via: Option<&str>, page_id: &str, mu
             if start.len() > 400 || end.len() > 400 || quote.trim().is_empty() {
                 return Err(AppError::bad("this is not a piece of the page's text"));
             }
-            if let Some((cut, _)) = quote.char_indices().nth(MAX_QUOTE) {
-                quote.truncate(cut);
-            }
+            quote.truncate(cut(quote, MAX_QUOTE).len());
         }
         Anchor::Card { node } => {
             if node.is_empty() || node.len() > 100 {
@@ -332,7 +453,7 @@ fn delete(state: &AppState, user: &User, comment_id: &str) -> AppResult<()> {
 // ---- REST ----
 
 /// The token's name when the request came with an API token.
-fn via(state: &AppState, auth: &Auth) -> AppResult<Option<String>> {
+pub fn via(state: &AppState, auth: &Auth) -> AppResult<Option<String>> {
     if auth.is_key { state.store.token_name(&auth.token_id) } else { Ok(None) }
 }
 
