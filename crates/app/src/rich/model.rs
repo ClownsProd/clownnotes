@@ -11,6 +11,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use clown_core::links::PAGE_SCHEME;
+
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
 pub const STRIKE: u8 = 4;
@@ -177,6 +179,9 @@ pub enum Kind {
     /// A picture, video or other uploaded file shown on a line of its own:
     /// `![alt](url)`.
     Media { url: String, alt: String },
+    /// Another page shown in place, or one section of it: `![[Page#Section]]`,
+    /// here the link `wiki:Page#Section`, or `![Name](page:ID)`.
+    Embed { url: String, alt: String },
     /// Markdown the editor does not model (tables, HTML, images…). The text
     /// is its source, edited as it is and shown formatted.
     Raw,
@@ -201,7 +206,7 @@ impl Kind {
     /// Whether the block is one piece, selected and deleted whole, with no
     /// text to place a caret in.
     pub fn is_atomic(&self) -> bool {
-        matches!(self, Kind::Divider | Kind::Media { .. })
+        matches!(self, Kind::Divider | Kind::Media { .. } | Kind::Embed { .. })
     }
 }
 
@@ -367,6 +372,19 @@ pub fn image_of(line: &str) -> Option<(String, String)> {
     Some((alt, url))
 }
 
+/// The page that a line shows when it is exactly one embed: its link and the
+/// text after a `|`, if any.
+pub fn embed_of(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if let Some(inner) = line.strip_prefix("![[").and_then(|rest| rest.strip_suffix("]]")) {
+        let (target, alt) = inner.split_once('|').unwrap_or((inner, ""));
+        let title = target.split('#').next().unwrap_or("").trim();
+        let whole = !inner.contains('[') && !inner.contains("]]") && !title.is_empty();
+        return whole.then(|| (format!("wiki:{}", target.trim()), alt.trim().to_owned()));
+    }
+    image_of(line).filter(|(_, url)| url.starts_with(PAGE_SCHEME)).map(|(alt, url)| (url, alt))
+}
+
 fn is_image_line(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.starts_with("![") && trimmed.ends_with(')')
@@ -383,6 +401,7 @@ fn starts_block(line: &str, next: Option<&str>) -> bool {
         || is_table_start(line, next)
         || is_html_start(line)
         || image_of(line).is_some()
+        || embed_of(line).is_some()
 }
 
 /// Reads a whole note.
@@ -473,6 +492,9 @@ pub fn parse(text: &str) -> Vec<Block> {
                 i += 1;
             }
             Block::new(Kind::Quote, parse_inline(&text.join("\n")))
+        } else if let Some((url, alt)) = embed_of(line) {
+            i += 1;
+            Block::new(Kind::Embed { url, alt }, Rich::default())
         } else if let Some((alt, url)) = image_of(line) {
             i += 1;
             Block::new(Kind::Media { url, alt }, Rich::default())
@@ -941,7 +963,11 @@ fn block_markdown(block: &Block, markers: &mut Vec<usize>) -> String {
             format!("{fence}{language}\n{}\n{fence}", block.text.text)
         }
         Kind::Divider => "---".to_owned(),
-        Kind::Media { url, alt } => {
+        Kind::Embed { url, alt } if url.starts_with("wiki:") => {
+            let bar = if alt.is_empty() { "" } else { "|" };
+            format!("![[{}{bar}{alt}]]", &url["wiki:".len()..])
+        }
+        Kind::Media { url, alt } | Kind::Embed { url, alt } => {
             format!("![{}]({})", alt.replace('[', "\\[").replace(']', "\\]"), url.replace(' ', "%20"))
         }
         Kind::Raw => block.text.text.clone(),
@@ -1360,6 +1386,27 @@ mod tests {
         assert_eq!(serialize(&fresh), "Before\n\n![My clip](/api/blobs/abc/clip.mp4)\n\n![a \\[b\\]](/api/blobs/x/a.png)");
         // Text around an image keeps it inline.
         assert_eq!(parse("see ![x](y.png) here")[0].kind, Kind::Paragraph);
+    }
+
+    #[test]
+    fn embedded_pages_are_blocks() {
+        let text = "Before\n![[Plan#Goals]]\nAfter ![[Plan]] here\n\n![[ Plan | shown ]]\n\n![My plan](page:abc)";
+        let blocks = parse(text);
+        let embed = |url: &str, alt: &str| Kind::Embed { url: url.into(), alt: alt.into() };
+        assert_eq!(blocks[1].kind, embed("wiki:Plan#Goals", ""));
+        assert_eq!(blocks[2].kind, Kind::Paragraph);
+        assert_eq!(blocks[3].kind, embed("wiki:Plan", "shown"));
+        assert_eq!(blocks[4].kind, embed("page:abc", "My plan"));
+        // Written back as it was, and in the usual form when made anew.
+        assert_eq!(serialize(&parse("![[ Plan | shown ]]")), "![[ Plan | shown ]]");
+        let fresh: Vec<Block> = blocks.into_iter().map(|b| Block { source: None, ..b }).collect();
+        assert_eq!(
+            serialize(&fresh),
+            "Before\n\n![[Plan#Goals]]\n\nAfter ![[Plan]] here\n\n![[Plan|shown]]\n\n![My plan](page:abc)"
+        );
+        for other in ["![[]]", "![[#Part]]", "![[A]] ![[B]]", "x ![[A]]"] {
+            assert!(!matches!(parse(other)[0].kind, Kind::Embed { .. }), "{other}");
+        }
     }
 
     #[test]

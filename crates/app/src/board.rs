@@ -921,7 +921,9 @@ impl PageView {
         self.board.editing = Some(node.id.clone());
         self.board.select(Some(Selected::Node(node.id.clone())));
         let _ = end;
+        let page = self.is_body(node).then(|| self.page.id.clone());
         self.note_editor.update(cx, |editor, cx| {
+            editor.page = page;
             editor.set_markdown(&text, Caret::Keep, cx);
             editor.focus_end(window, cx);
         });
@@ -2173,7 +2175,7 @@ impl PageView {
                         .child(if read_only { "" } else { "Double-click to write." })
                         .into_any_element()
                 } else {
-                    rich::render_static(&text, cx)
+                    rich::render_static(&text, &rich::Around { page: Some(self.page.id.clone()), ..Default::default() }, cx)
                 })
         } else if node.kind == NodeKind::Text {
             v_flex().p(rems(CARD_PAD)).child(if editing {
@@ -2181,7 +2183,7 @@ impl PageView {
             } else if node.text.trim().is_empty() {
                 div().text_color(muted).child("Empty note").into_any_element()
             } else {
-                rich::render_static(&node.text, cx)
+                rich::render_static(&node.text, &rich::Around::default(), cx)
             })
         } else {
             let (title, missing) = match node.page_id.as_ref().and_then(|id| self.titles.get(id)) {

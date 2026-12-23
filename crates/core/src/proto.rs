@@ -71,6 +71,9 @@ pub enum ServerMsg {
     TreeChanged { org: Id },
     /// A page's relations changed (links or whiteboard edges were reindexed).
     RelationsChanged { page: Id },
+    /// A page's note or whiteboard changed; for those who show it without
+    /// having it open. Sent at most every few seconds.
+    PageChanged { page: Id },
     /// Comments on a page were written, changed or resolved.
     CommentsChanged { page: Id },
     /// Tasks on the organization's pages were written, changed or ticked.

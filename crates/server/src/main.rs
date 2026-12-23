@@ -141,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tick.tick().await;
-                hub.tell_tasks_changed();
+                hub.tell_changed();
             }
         }
     });

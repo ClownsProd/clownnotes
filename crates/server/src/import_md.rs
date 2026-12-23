@@ -1115,7 +1115,7 @@ mod tests {
             &path,
             &[
                 ("Vault/.obsidian/app.json", b"{}"),
-                ("Vault/Home.md", b"---\ntags: [a]\nicon: \"\xf0\x9f\x8f\xa0\"\n---\nGo to [[Plan]], [[Plan#Goals|the goals]] and [[Ideas/Later]].\n\n![[diagram.png]]\n\n[spec](Projects/Spec.md) and [missing](Nowhere.md)\n"),
+                ("Vault/Home.md", b"---\ntags: [a]\nicon: \"\xf0\x9f\x8f\xa0\"\n---\nGo to [[Plan]], [[Plan#Goals|the goals]] and [[Ideas/Later]].\n\n![[diagram.png]]\n\n![[Plan#Goals]]\n\n[spec](Projects/Spec.md) and [missing](Nowhere.md)\n"),
                 ("Vault/Projects/Plan.md", b"# Plan\n\n## Goals\n\nShip. Back [home](../Home.md).\n"),
                 ("Vault/Projects/Spec.md", b"Spec body with [file](../attachments/report.pdf)"),
                 ("Vault/Ideas/Later.md", b"Someday"),
@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Go to [[Plan]], [[Plan#Goals|the goals]] and [[Later|Ideas/Later]].\n\n![diagram.png]({picture})\n\n\
+                "Go to [[Plan]], [[Plan#Goals|the goals]] and [[Later|Ideas/Later]].\n\n![diagram.png]({picture})\n\n![[Plan#Goals]]\n\n\
                  [spec](page:{}) and [missing](Nowhere.md)\n",
                 spec.id
             )

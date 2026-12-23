@@ -481,6 +481,7 @@ impl LocalBackend {
                     let org = space.id();
                     // Open pages merge it like an edit from the server.
                     Self::broadcast(state, ServerMsg::Update { page: page.clone(), data: b64_encode(&update) });
+                    Self::broadcast(state, ServerMsg::PageChanged { page: page.clone() });
                     if changed.relations {
                         Self::broadcast(state, ServerMsg::RelationsChanged { page: page.clone() });
                     }
@@ -636,6 +637,7 @@ impl LocalBackend {
                 state.changed_here();
                 let org = state.spaces[at].id();
                 Self::broadcast(state, ServerMsg::Update { page: (*id).to_owned(), data });
+                Self::broadcast(state, ServerMsg::PageChanged { page: (*id).to_owned() });
                 Self::broadcast(state, ServerMsg::TasksChanged { org });
                 (200, Vec::new())
             }
@@ -807,7 +809,8 @@ impl LocalBackend {
             }
         }
         for (page, data) in updates {
-            Self::broadcast(state, ServerMsg::Update { page, data });
+            Self::broadcast(state, ServerMsg::Update { page: page.clone(), data });
+            Self::broadcast(state, ServerMsg::PageChanged { page });
         }
     }
 
@@ -835,6 +838,7 @@ impl LocalBackend {
                     space.tree_dirty = true;
                 }
                 state.changed_here();
+                Self::broadcast(state, ServerMsg::PageChanged { page: page.clone() });
                 if changed.relations {
                     Self::broadcast(state, ServerMsg::RelationsChanged { page });
                 }
@@ -995,7 +999,9 @@ mod tests {
         doc.set_text("Now links to [[Gamma]].").unwrap();
         let update = ClientMsg::Update { page: b.id.clone(), data: b64_encode(&doc.updates_since(&before)) };
         assert!(send(serde_json::to_string(&update).unwrap()));
-        assert!(messages(&mut events).iter().any(|m| matches!(m, ServerMsg::RelationsChanged { .. })));
+        let told = messages(&mut events);
+        assert!(told.iter().any(|m| matches!(m, ServerMsg::RelationsChanged { .. })));
+        assert!(told.iter().any(|m| matches!(m, ServerMsg::PageChanged { page } if *page == b.id)));
 
         // Moving, the trash, files and what only a server has.
         let _: PageMeta =

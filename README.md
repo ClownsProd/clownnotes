@@ -37,6 +37,11 @@ desktop and browser run the same code.
   `[text](page:ID)` link pages. Renaming a page updates the links to it. The
   panel beside a page lists its headings (**On this page**: click one to go
   to it), its sub-pages, the pages it links to and the pages linking to it.
+- **Pages inside pages.** `![[Page title]]` on a line of its own, or
+  `/embed`, shows that page's note there and follows its changes;
+  `![[Page title#Heading]]` shows one section. It is read-only in place, a
+  click on its name opens it, and long ones fold. On a public link, pages
+  outside the link show only their names.
 - **Quick switcher.** Ctrl+K (Cmd+K on a Mac; in the desktop app also
   Ctrl+P) opens a box for going anywhere without the mouse. Empty, it lists
   the pages opened last on this device; typing finds pages by title and

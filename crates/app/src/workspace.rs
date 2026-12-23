@@ -181,6 +181,7 @@ impl Workspace {
         }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search pages"));
         crate::media::set_source(api.clone(), None, cx);
+        crate::embeds::set_source(api.clone(), None, cx);
         // In the browser, files dropped or pasted anywhere go into the open
         // page: into its note, or on its whiteboard where they were dropped.
         let mut dropped = net::dropped_files();
@@ -484,6 +485,7 @@ impl Workspace {
                         view.update(cx, |view, cx| view.reload_comments(window, cx));
                     }
                     // Anything announced while disconnected was missed.
+                    crate::embeds::all_changed(cx);
                     self.reload_pages(window, cx);
                     self.reload_people(cx);
                     self.reload_inbox(cx);
@@ -526,6 +528,7 @@ impl Workspace {
                         view.update(cx, |view, cx| view.reload(cx));
                     }
                 }
+                ServerMsg::PageChanged { page } => crate::embeds::changed(&page, cx),
                 ServerMsg::InboxChanged => self.reload_inbox(cx),
                 ServerMsg::CommentsChanged { page } => {
                     if let Main::Page(view) = &self.main {
@@ -706,6 +709,7 @@ impl Workspace {
 
     fn set_pages(&mut self, pages: Vec<PageMeta>, window: &mut Window, cx: &mut Context<Self>) {
         self.pages = pages;
+        crate::embeds::set_pages(self.pages.clone(), cx);
         if let Main::Graph(view) = &self.main {
             let view = view.clone();
             if Some(view.read(cx).org_id()) == self.org.as_ref().map(|o| o.id.as_str()) {

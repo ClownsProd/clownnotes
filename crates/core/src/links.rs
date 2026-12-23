@@ -320,5 +320,8 @@ mod tests {
             "[[New Name]] [[New Name|alias]] [[New Name#Part]] [[Older]] `[[Old]]`"
         );
         assert!(rename_wikilinks("[[Other]]", "Old", "New").is_none());
+        // An embed is a link too, and stays an embed.
+        assert_eq!(titles("![[Old#Part]]"), ["t:Old"]);
+        assert_eq!(rename_wikilinks("![[Old#Part]]", "Old", "New").unwrap(), "![[New#Part]]");
     }
 }

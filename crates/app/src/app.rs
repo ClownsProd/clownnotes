@@ -320,6 +320,7 @@ impl ClownApp {
         self._subscription = None;
         self._saving.clear();
         crate::media::clear_source(cx);
+        crate::embeds::clear_source(cx);
         cx.notify();
     }
 

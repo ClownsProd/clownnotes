@@ -30,7 +30,7 @@ const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", 
 const INSTRUCTIONS: &str = "ClownNotes is a team knowledge base. Pages form a tree inside an \
 organization (every page may have sub-pages). A page has a markdown note body and a whiteboard. \
 Pages relate to each other in four ways: parent/child in the tree, [[Title]] links written in \
-note bodies, cards placed on another page's whiteboard, and labelled connectors drawn between \
+note bodies (![[Title]] on a line of its own shows that page there, ![[Title#Heading]] one section), cards placed on another page's whiteboard, and labelled connectors drawn between \
 cards on a whiteboard. Start with list_orgs and get_page_tree; use get_page_relations, \
 get_whiteboard or get_org_graph to follow relations. People discuss pages in comment threads \
 (list_comments, add_comment). To name a person so that they are told, write [@Name](user:ID) in a \

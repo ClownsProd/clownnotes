@@ -173,27 +173,37 @@ impl PagePicker {
     pub fn new(mut pages: Vec<(Id, String)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         pages.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter pages"));
-        let _subscription = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
+        let _subscription = cx.subscribe(&filter, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => cx.notify(),
+            // Enter takes the first page shown.
+            InputEvent::PressEnter { .. } => {
+                let first = this.matching(cx).first().map(|(id, _)| id.clone());
+                if let Some(id) = first {
+                    cx.emit(Picked(id));
+                }
             }
+            _ => {}
         });
         filter.update(cx, |state, cx| state.focus(window, cx));
         Self { filter, pages, _subscription }
+    }
+
+    /// The pages whose titles have what was typed.
+    fn matching(&self, cx: &App) -> Vec<&(Id, String)> {
+        let needle = self.filter.read(cx).value().trim().to_lowercase();
+        self.pages.iter().filter(|(_, title)| needle.is_empty() || title.to_lowercase().contains(&needle)).collect()
     }
 }
 
 impl Render for PagePicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         const SHOWN: usize = 60;
-        let needle = self.filter.read(cx).value().trim().to_lowercase();
-        let matching: Vec<&(Id, String)> =
-            self.pages.iter().filter(|(_, title)| needle.is_empty() || title.to_lowercase().contains(&needle)).collect();
+        let matching = self.matching(cx);
         let mut list = v_flex().id("picker-list").max_h(px(320.)).overflow_y_scrollbar();
         if matching.is_empty() {
             list = list.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No pages match."));
         }
-        for (id, title) in matching.iter().take(SHOWN) {
+        for (ix, (id, title)) in matching.iter().take(SHOWN).enumerate() {
             let id = id.clone();
             list = list.child(
                 div()
@@ -204,6 +214,8 @@ impl Render for PagePicker {
                     .text_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(cx.theme().accent))
+                    // The one that Enter takes.
+                    .when(ix == 0, |this| this.bg(cx.theme().accent.opacity(0.6)))
                     .child(title.clone())
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Picked(id.clone())))),
             );

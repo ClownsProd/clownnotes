@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use clown_core::doc::{History, VersionVector};
-use clown_core::links::{PAGE_SCHEME, USER_SCHEME};
+use clown_core::links::{PAGE_SCHEME, USER_SCHEME, normalize_title};
 use clown_core::proto::CursorAt;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -192,6 +192,7 @@ impl PageView {
         for editor in [&note, &note_editor] {
             editor.update(cx, |editor, cx| editor.set_read_only(read_only, cx));
         }
+        note.update(cx, |note, _| note.page = Some(page.id.clone()));
         note_editor.update(cx, |editor, _| editor.empty_text = "Write here…".into());
         let _subscriptions = vec![
             cx.subscribe_in(&title, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -510,7 +511,7 @@ impl PageView {
             RichEvent::Undo => self.undo(false, window, cx),
             RichEvent::Redo => self.undo(true, window, cx),
             RichEvent::OpenLink(url) => self.open_link(url, cx),
-            RichEvent::PickPage => self.pick_page_link(editor, window, cx),
+            RichEvent::PickPage { embed } => self.pick_page_link(editor, *embed, window, cx),
             RichEvent::PickDate => self.pick_date(editor, window, cx),
             RichEvent::Blur => {
                 let picking = self.link_picker.is_some() || self.date_picker.is_some();
@@ -730,8 +731,8 @@ impl PageView {
         }
     }
 
-    /// Asks which page to link to, then puts the link in at the caret.
-    fn pick_page_link(&mut self, editor: Entity<RichEditor>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks which page to link to, or to show, then puts it in at the caret.
+    fn pick_page_link(&mut self, editor: Entity<RichEditor>, embed: bool, window: &mut Window, cx: &mut Context<Self>) {
         let pages: Vec<(Id, String)> = self.titles.iter().map(|(id, title)| (id.clone(), title.clone())).collect();
         let picker = cx.new(|cx| PagePicker::new(pages, window, cx));
         let subscription = cx.subscribe_in(&picker, window, move |this, _, Picked(id): &Picked, window, cx| {
@@ -739,11 +740,21 @@ impl PageView {
             this.link_picker = None;
             window.close_dialog(cx);
             let target = format!("{PAGE_SCHEME}{id}");
+            if embed {
+                // By its title, as other programs write it, where that is clear.
+                let same = |other: &&String| normalize_title(other) == normalize_title(&title);
+                let clear = !title.trim().is_empty()
+                    && !title.contains(['[', ']', '|', '#'])
+                    && this.titles.values().filter(same).count() == 1;
+                let target = if clear { format!("{WIKI_SCHEME}{}", title.trim()) } else { target };
+                editor.update(cx, |editor, cx| editor.insert_embed(&title, &target, window, cx));
+                return;
+            }
             editor.update(cx, |editor, cx| editor.insert_page_link(&title, &target, window, cx));
         });
         self.link_picker = Some((picker.clone(), subscription));
         window.open_dialog(cx, move |dialog, window, _| {
-            dialog.title("Link to page").width(ui::dialog_width(480., window)).child(picker.clone())
+            dialog.title(if embed { "Embed a page" } else { "Link to page" }).width(ui::dialog_width(480., window)).child(picker.clone())
         });
     }
 

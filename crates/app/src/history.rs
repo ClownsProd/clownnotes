@@ -165,7 +165,11 @@ impl HistoryView {
         let note = if detail.markdown.trim().is_empty() {
             div().text_sm().text_color(muted).child("The note was empty.").into_any_element()
         } else {
-            crate::rich::render_static(&detail.markdown, cx)
+            crate::rich::render_static(
+                &detail.markdown,
+                &crate::rich::Around { page: Some(self.page_id.clone()), ..Default::default() },
+                cx,
+            )
         };
         let restore = if self.confirming {
             h_flex()

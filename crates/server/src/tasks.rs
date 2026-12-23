@@ -207,8 +207,11 @@ mod tests {
 
         // Told once, however many edits there were, and not when nothing about tasks changed.
         let told = |events: &mut tokio::sync::broadcast::Receiver<crate::hub::OrgEvent>| {
-            state.hub.tell_tasks_changed();
-            std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e.msg, ServerMsg::TasksChanged { .. })).count()
+            state.hub.tell_changed();
+            let msgs: Vec<ServerMsg> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| e.msg).collect();
+            // The page itself is announced once too.
+            assert_eq!(msgs.iter().filter(|m| matches!(m, ServerMsg::PageChanged { page: p } if *p == page)).count(), 1);
+            msgs.iter().filter(|m| matches!(m, ServerMsg::TasksChanged { .. })).count()
         };
         assert_eq!(told(&mut events), 1);
         state.hub.edit(&meta, &ann.id, |doc| doc.set_text(&format!("{text}More."))).unwrap();

@@ -346,6 +346,15 @@ mod tests {
         let tree = shared_tree(&state, &page_token).unwrap();
         assert!(!tree.whole_org && tree.title.is_none());
         assert_eq!(shown(&tree), ["Child"]);
+        // A page embedded from outside the link gives away no more than what
+        // the page itself says: its text is not sent, nor can it be asked for.
+        state.hub.edit(&first, &owner.id, |doc| doc.set_text("Secret plans")).unwrap();
+        state.hub.edit(&child, &owner.id, |doc| doc.set_text("![[Intro]]")).unwrap();
+        let page = shared_page(&state, &page_token, &child.id).unwrap();
+        let sent = PageDoc::from_bytes(&proto::b64_decode(&page.snapshot).unwrap()).unwrap();
+        assert_eq!(sent.text(), "![[Intro]]");
+        assert!(page.relations.outgoing.is_empty());
+        assert!(shared_page(&state, &page_token, &first.id).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

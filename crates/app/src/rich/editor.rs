@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use clown_core::Viewer;
 use clown_core::links::USER_SCHEME;
+use clown_core::{Id, Viewer};
 use clown_core::search::Query;
 use clown_core::tasks::{DUE, due_in};
 use gpui_kit::component::text::TextView;
@@ -17,6 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::embed::{Around, EmbedView, OpenLink};
 use super::element::{BlockText, EditState, InlineMath, PeerMark, TextLayout, restyle};
 use super::math::MathBlock;
 use super::model::{self, BOLD, Block, CODE, ITALIC, Kind, MATH, Rich, STRIKE, Style, TINTS, UNDERLINE};
@@ -168,8 +169,8 @@ pub enum RichEvent {
     Undo,
     Redo,
     OpenLink(String),
-    /// "Link to page" was chosen in the `/` menu.
-    PickPage,
+    /// "Link to page" was chosen in the `/` menu, or "Embed a page".
+    PickPage { embed: bool },
     Blur,
     /// Up was pressed on the first line.
     ExitUp,
@@ -256,6 +257,7 @@ pub enum Caret {
 enum MenuAction {
     Kind(Kind),
     LinkPage,
+    EmbedPage,
     DueDate,
     /// Upload pictures and videos (`true`) or any file.
     Upload(bool),
@@ -289,6 +291,7 @@ fn menu_items() -> Vec<MenuItem> {
         item("Formula", "Mathematics in LaTeX", Lucide::Sigma, MenuAction::Kind(Kind::Math)),
         item("Divider", "A line across the page", Lucide::Minus, MenuAction::Kind(Kind::Divider)),
         item("Link to page", "Link to another page", Lucide::FileText, MenuAction::LinkPage),
+        item("Embed a page", "Show another page here", Lucide::FileInput, MenuAction::EmbedPage),
         item("Image or video", "Upload a picture or a video", Lucide::ImagePlus, MenuAction::Upload(true)),
         item("File", "Upload a file to download", Lucide::Paperclip, MenuAction::Upload(false)),
     ]
@@ -345,6 +348,8 @@ pub struct RichEditor {
     pub composes: bool,
     /// The text shown in an empty note before it is written in.
     pub empty_text: SharedString,
+    /// The page whose note this is, which is not shown in itself.
+    pub page: Option<Id>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -685,7 +690,7 @@ fn media_view(url: &str, alt: &str, key: ElementId, cx: &App) -> AnyElement {
 /// little over two lines of body text per item.
 const ITEM_PAD: f32 = 0.25;
 
-fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_id: ElementId, cx: &App) -> Div {
+fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_id: ElementId, around: &Around, cx: &App) -> Div {
     let theme = cx.theme();
     let indent = rems(1.5 * block.indent as f32);
     let (_, line) = text_metrics(&block.kind);
@@ -746,6 +751,7 @@ fn block_row(block: &Block, number: Option<u32>, text: Option<AnyElement>, raw_i
         Kind::Divider => row.py(rems(0.75)).child(div().w_full().h(px(1.)).bg(theme.border)),
         // The block's own id names the card's button.
         Kind::Media { url, alt } => row.py(rems(0.375)).child(media_view(url, alt, raw_id, cx)),
+        Kind::Embed { url, alt } => row.py(rems(0.375)).child(EmbedView::new(raw_id, url, alt, around)),
         Kind::Raw => row.py(rems(0.25)).child(match text {
             Some(text) => div().w_full().px(rems(0.5)).rounded(rems(0.25)).bg(theme.muted).child(text).into_any_element(),
             None => TextView::markdown(raw_id, block.text.text.clone()).selectable(false).w_full().into_any_element(),
@@ -864,14 +870,17 @@ pub fn headings_of(blocks: &[Block]) -> Vec<Heading> {
         .collect()
 }
 
-pub fn render_static(markdown: &str, cx: &mut App) -> AnyElement {
-    let blocks = model::parse(markdown);
-    load_media(&blocks, cx);
-    let numbers = numbers(&blocks);
+pub fn render_static(markdown: &str, around: &Around, cx: &mut App) -> AnyElement {
+    static_blocks(&model::parse(markdown), around, cx)
+}
+
+pub(super) fn static_blocks(blocks: &[Block], around: &Around, cx: &mut App) -> AnyElement {
+    load_media(blocks, cx);
+    let numbers = numbers(blocks);
     let mut column = v_flex().w_full();
     for (ix, block) in blocks.iter().enumerate() {
         let text = block.kind.has_text().then(|| static_text(block, cx)).filter(|_| !shown_whole(&block.kind));
-        column = column.child(block_row(block, numbers[ix], text, ("raw", ix).into(), cx));
+        column = column.child(block_row(block, numbers[ix], text, ("raw", ix).into(), around, cx));
     }
     column.into_any_element()
 }
@@ -914,6 +923,7 @@ impl RichEditor {
             can_comment: false,
             composes: false,
             empty_text: "Type '/' for commands".into(),
+            page: None,
             _subscriptions,
         };
         this.replace_blocks(Vec::new());
@@ -1496,6 +1506,15 @@ impl RichEditor {
             self.set_caret(Pos { block: pos.block, offset: 0 }, false);
             return;
         }
+        if typed == "]"
+            && block.kind == Kind::Paragraph
+            && let Some((url, alt)) = model::embed_of(&block.text.text)
+        {
+            self.blocks[pos.block].text = Rich::default();
+            self.set_caret(Pos { block: pos.block, offset: 0 }, false);
+            self.insert_whole(Kind::Embed { url, alt }, cx);
+            return;
+        }
         if matches!(typed, "*" | "_" | "~" | "`" | "$" | "]" | ")")
             && let Some(shortcut) = model::inline_shortcut(&block.text, pos.offset)
         {
@@ -2026,14 +2045,27 @@ impl RichEditor {
         });
     }
 
-    /// Inserts a link to a page at the caret, named after it.
     /// Puts an uploaded picture or video in at the caret, as a block of its own.
     pub fn insert_media(&mut self, url: &str, alt: &str, cx: &mut Context<Self>) {
         if self.read_only {
             return;
         }
-        let block = Block::new(Kind::Media { url: url.to_owned(), alt: alt.to_owned() }, Rich::default());
-        self.insert_blocks(vec![block]);
+        self.insert_whole(Kind::Media { url: url.to_owned(), alt: alt.to_owned() }, cx);
+    }
+
+    /// Shows another page at the caret, given by its link.
+    pub fn insert_embed(&mut self, title: &str, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        // A `wiki:` link names the page already.
+        let alt = if url.starts_with("wiki:") { "" } else { title };
+        self.insert_whole(Kind::Embed { url: url.to_owned(), alt: alt.to_owned() }, cx);
+        window.focus(&self.focus, cx);
+    }
+
+    fn insert_whole(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.insert_blocks(vec![Block::new(kind, Rich::default())]);
         // Writing goes on below it.
         let at = self.head.block + 1;
         if !self.text_block(at) {
@@ -2098,6 +2130,7 @@ impl RichEditor {
         })
     }
 
+    /// Inserts a link to a page at the caret, named after it.
     pub fn insert_page_link(&mut self, title: &str, target: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut rich = Rich::default();
         rich.push(title, &Style { link: Some(target.into()), ..Style::default() });
@@ -2187,7 +2220,11 @@ impl RichEditor {
             MenuAction::Kind(kind) => self.set_kind(kind, cx),
             MenuAction::LinkPage => {
                 self.commit(cx);
-                cx.emit(RichEvent::PickPage);
+                cx.emit(RichEvent::PickPage { embed: false });
+            }
+            MenuAction::EmbedPage => {
+                self.commit(cx);
+                cx.emit(RichEvent::PickPage { embed: true });
             }
             MenuAction::DueDate => {
                 if matches!(self.blocks[ix].kind, Kind::Paragraph | Kind::Bullet | Kind::Numbered(_)) {
@@ -2711,6 +2748,13 @@ impl Render for RichEditor {
         let ids: std::collections::HashSet<u64> = self.ids.iter().copied().collect();
         self.layouts.retain(|id, _| ids.contains(id));
         load_media(&self.blocks, cx);
+        let open: OpenLink = {
+            let editor = entity.downgrade();
+            Rc::new(move |url, cx| {
+                let _ = editor.update(cx, |_, cx| cx.emit(RichEvent::OpenLink(url.to_owned())));
+            })
+        };
+        let around = Around { page: self.page.clone(), open: Some(open), ..Default::default() };
 
         let mut column = v_flex().w_full();
         for (ix, block) in self.blocks.iter().enumerate() {
@@ -2786,7 +2830,7 @@ impl Render for RichEditor {
                 Some(element.into_any_element())
             };
             let drawn_whole = text.is_none();
-            let mut row = block_row(block, numbers[ix], text, ("raw", id as usize).into(), cx).id(("block", id as usize));
+            let mut row = block_row(block, numbers[ix], text, ("raw", id as usize).into(), &around, cx).id(("block", id as usize));
             // A whole block in the selection is shaded as a whole.
             let whole = selection.as_ref().is_some_and(|r| !block.kind.has_text() || (r.start == 0 && r.end == block.text.len() && shown_whole(&block.kind)));
             if whole || (block.kind.is_atomic() && is_head && editing) {

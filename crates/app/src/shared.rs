@@ -51,6 +51,7 @@ impl SharedView {
             _ => (String::new(), None, None, None),
         };
         crate::media::set_source(api.clone(), Some(token.clone()), cx);
+        crate::embeds::set_source(api.clone(), Some(token.clone()), cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter pages"));
         let _filter_events = cx.subscribe_in(&filter, window, |_, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -152,6 +153,8 @@ impl SharedView {
                         let index = tree.whole_org && target.is_none();
                         let (target, board) = target.unwrap_or((tree.root_id.clone(), None));
                         this.expanded.insert(tree.root_id.clone());
+                        // Embeds of pages outside the link show no more than their names.
+                        crate::embeds::set_pages(tree.pages.clone(), cx);
                         this.tree = Some(tree);
                         this.error = None;
                         this.page = None;

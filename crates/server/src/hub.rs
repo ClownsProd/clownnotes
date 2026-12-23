@@ -123,6 +123,8 @@ pub struct Hub {
     pub inboxes: broadcast::Sender<Id>,
     /// Organizations whose tasks changed since this was last announced.
     tasks_changed: Mutex<HashSet<Id>>,
+    /// Pages that changed since then, with their organizations.
+    pages_changed: Mutex<HashMap<Id, Id>>,
 }
 
 /// The people a page names, in its note or on its whiteboard.
@@ -152,6 +154,7 @@ impl Hub {
             shut_out: broadcast::channel(64).0,
             inboxes: broadcast::channel(256).0,
             tasks_changed: Mutex::new(HashSet::new()),
+            pages_changed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -200,9 +203,13 @@ impl Hub {
         let _ = self.shut_out.send(user_id.to_owned());
     }
 
-    /// Announces the organizations whose tasks changed. Called every few
-    /// seconds, so that writing a task does not announce every letter.
-    pub fn tell_tasks_changed(&self) {
+    /// Announces the pages, and the organizations whose tasks, changed.
+    /// Called every few seconds, so that writing does not announce every letter.
+    pub fn tell_changed(&self) {
+        let pages = std::mem::take(&mut *self.pages_changed.lock().unwrap_or_else(|p| p.into_inner()));
+        for (page, org) in pages {
+            self.notify(&org, ServerMsg::PageChanged { page });
+        }
         let orgs = std::mem::take(&mut *self.tasks_changed.lock().unwrap_or_else(|p| p.into_inner()));
         for org in orgs {
             self.notify(&org, ServerMsg::TasksChanged { org: org.clone() });
@@ -404,6 +411,10 @@ impl Hub {
             self.store.set_derived(&live.page_id, &markdown, &parse_links(&markdown), &board)?;
         let _ = live.updates.send(DocUpdate { origin, data: Arc::new(update) });
         self.tell_named(live, named_in(&markdown, &board), derived.tasks.as_deref().map(given), tell_as)?;
+        self.pages_changed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(live.page_id.clone(), live.org_id.clone());
         if derived.tasks.is_some() {
             self.tasks_changed.lock().unwrap_or_else(|p| p.into_inner()).insert(live.org_id.clone());
         }
