@@ -5,13 +5,16 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use clown_core::comments::*;
+use clown_core::inbox::NoticeKind;
+use clown_core::links::mentions;
 use clown_core::proto::ServerMsg;
-use clown_core::{Id, User, Viewer};
+use clown_core::{Id, PageMeta, User, Viewer};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::AppState;
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
+use crate::inbox::{seen_thread, tell_of_comment};
 use crate::ops::require_page;
 use crate::store::{Store, new_id, now_ms};
 
@@ -46,7 +49,7 @@ CREATE TABLE IF NOT EXISTS comments (
 CREATE INDEX IF NOT EXISTS comments_thread ON comments(thread_id, created_at);
 ";
 
-fn person(id: Id, name: Option<String>) -> Viewer {
+pub(crate) fn person(id: Id, name: Option<String>) -> Viewer {
     Viewer { id, name: name.unwrap_or_else(|| "Former member".to_owned()) }
 }
 
@@ -253,19 +256,46 @@ pub fn start(state: &AppState, user: &User, via: Option<&str>, page_id: &str, mu
     }
     let id = state.store.add_thread(page_id, &new, &user.id, via)?;
     changed(state, &page.org_id, page_id);
-    thread(state, page_id, &id)
+    let thread = thread(state, page_id, &id)?;
+    let creator = state.store.page_creator(page_id)?;
+    tell(state, user, &page, &thread, creator.as_slice(), NoticeKind::Comment)?;
+    Ok(thread)
+}
+
+/// Tells people about the last comment of a thread: those it names, and
+/// `others` for `reason`.
+fn tell(
+    state: &AppState,
+    user: &User,
+    page: &PageMeta,
+    thread: &Thread,
+    others: &[Id],
+    reason: NoticeKind,
+) -> AppResult<()> {
+    let Some(comment) = thread.comments.last() else { return Ok(()) };
+    let place = (comment.id.as_str(), thread.id.as_str());
+    tell_of_comment(state, page, place, user, &named(&comment.body), others, reason)
+}
+
+fn named(body: &str) -> Vec<Id> {
+    mentions(body).into_iter().map(|(id, _)| id).collect()
 }
 
 pub fn reply(state: &AppState, user: &User, via: Option<&str>, thread_id: &str, body: &str) -> AppResult<Thread> {
     let page = require_page(state, user, &state.store.page_of_thread(thread_id)?)?;
     state.store.add_reply(thread_id, &user.id, via, &clean(body)?)?;
     changed(state, &page.org_id, &page.id);
-    thread(state, &page.id, thread_id)
+    seen_thread(state, user, thread_id)?;
+    let thread = thread(state, &page.id, thread_id)?;
+    let authors: Vec<Id> = thread.comments.iter().map(|comment| comment.author.id.clone()).collect();
+    tell(state, user, &page, &thread, &authors, NoticeKind::Reply)?;
+    Ok(thread)
 }
 
 pub fn resolve(state: &AppState, user: &User, thread_id: &str, resolved: bool) -> AppResult<Thread> {
     let page = require_page(state, user, &state.store.page_of_thread(thread_id)?)?;
     state.store.set_resolved(thread_id, resolved.then_some(user.id.as_str()))?;
+    seen_thread(state, user, thread_id)?;
     changed(state, &page.org_id, &page.id);
     thread(state, &page.id, thread_id)
 }
@@ -276,8 +306,15 @@ fn edit(state: &AppState, user: &User, comment_id: &str, body: &str) -> AppResul
     if place.author_id != user.id {
         return Err(AppError::Forbidden);
     }
-    state.store.set_comment(comment_id, &clean(body)?)?;
+    let before = thread(state, &page.id, &place.thread_id)?;
+    let old = before.comments.iter().find(|comment| comment.id == comment_id).map_or("", |c| c.body.as_str());
+    let body = clean(body)?;
+    state.store.set_comment(comment_id, &body)?;
     changed(state, &page.org_id, &page.id);
+    // Only those the new text names and the old did not.
+    let known = named(old);
+    let new: Vec<Id> = named(&body).into_iter().filter(|id| !known.contains(id)).collect();
+    tell_of_comment(state, &page, (comment_id, &place.thread_id), user, &new, &[], NoticeKind::Mention)?;
     thread(state, &page.id, &place.thread_id)
 }
 
@@ -345,21 +382,22 @@ pub async fn delete_handler(State(state): State<AppState>, auth: Auth, Path(id):
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::hub::Hub;
 
-    struct Setup {
-        state: AppState,
+    pub(crate) struct Setup {
+        pub state: AppState,
         /// Owner, member, member, someone from elsewhere.
-        people: [User; 4],
-        page: Id,
-        org: Id,
+        pub people: [User; 4],
+        /// Made by the second of them.
+        pub page: Id,
+        pub org: Id,
     }
 
-    fn setup() -> Setup {
+    pub(crate) fn setup() -> Setup {
         let store = Arc::new(Store::in_memory().unwrap());
         // The first account must be an administrator nobody here is.
         store.create_user("root", "", "hash", true).unwrap();
@@ -379,7 +417,7 @@ mod tests {
         Setup { state, people, page, org }
     }
 
-    fn about_page(body: &str) -> NewThread {
+    pub(crate) fn about_page(body: &str) -> NewThread {
         NewThread { anchor: Anchor::Page, body: body.into() }
     }
 

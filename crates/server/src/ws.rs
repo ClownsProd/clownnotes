@@ -72,6 +72,7 @@ async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Rec
     let (out, mut outbox) = mpsc::unbounded_channel::<ServerMsg>();
     let mut events = state.hub.events.subscribe();
     let mut presence = state.hub.presence.subscribe();
+    let mut inboxes = state.hub.inboxes.subscribe();
     let mut pages: HashMap<Id, (Arc<Live>, JoinHandle<()>)> = HashMap::new();
     let mut orgs: HashSet<Id> = HashSet::new();
     let mut allowance = Allowance { since: Instant::now(), used: 0 };
@@ -126,6 +127,14 @@ async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Rec
                     for org in &orgs {
                         let _ = out.send(ServerMsg::TreeChanged { org: org.clone() });
                     }
+                }
+                Err(RecvError::Closed) => break,
+            },
+            whose = inboxes.recv() => match whose {
+                Ok(id) if id != user.id => {}
+                // Theirs, or missed notices: it may have been theirs.
+                Ok(_) | Err(RecvError::Lagged(_)) => {
+                    let _ = out.send(ServerMsg::InboxChanged);
                 }
                 Err(RecvError::Closed) => break,
             },

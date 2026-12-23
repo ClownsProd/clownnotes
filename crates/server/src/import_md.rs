@@ -351,7 +351,7 @@ impl ExactCopy {
             if text.trim().is_empty() && board.nodes.is_empty() && board.strokes.is_empty() {
                 continue;
             }
-            state.hub.edit(page, &user.id, |doc| {
+            state.hub.fill(page, &user.id, |doc| {
                 doc.set_text(&text)?;
                 doc.set_board(&board)
             })?;
@@ -546,7 +546,7 @@ impl Markdown {
             let page = &pages[key];
             let text = links.rewrite(key, &page.title, body, &mut report.warnings);
             if !text.trim().is_empty() {
-                state.hub.edit(page, &user.id, |doc| doc.set_text(&text).map(|_| ()))?;
+                state.hub.fill(page, &user.id, |doc| doc.set_text(&text).map(|_| ()))?;
             }
         }
         report.files = links.files;

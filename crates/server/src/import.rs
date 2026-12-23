@@ -169,7 +169,7 @@ pub fn run(
         report.files += ctx.files;
         report.warnings.extend(ctx.warnings);
         if !markdown.trim().is_empty() || board.is_some() {
-            state.hub.edit(page, &user.id, |doc| {
+            state.hub.fill(page, &user.id, |doc| {
                 doc.set_text(&markdown)?;
                 if let Some(board) = &board {
                     doc.set_board(board)?;

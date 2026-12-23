@@ -1,12 +1,15 @@
 //! A block editor that shows the note formatted while it is written: headings,
 //! lists, to-dos, quotes, code and inline styles are edited in place, with
-//! markdown shortcuts, a `/` menu and a toolbar over selected text.
+//! markdown shortcuts, a `/` menu, `@` for naming people and a toolbar over
+//! selected text.
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use clown_core::Viewer;
+use clown_core::links::USER_SCHEME;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -243,17 +246,19 @@ enum MenuAction {
     LinkPage,
     /// Upload pictures and videos (`true`) or any file.
     Upload(bool),
+    Mention(Viewer),
 }
 
 struct MenuItem {
-    label: &'static str,
+    label: SharedString,
     hint: &'static str,
-    icon: Lucide,
+    /// None for a person, who is shown by their initials.
+    icon: Option<Lucide>,
     action: MenuAction,
 }
 
 fn menu_items() -> Vec<MenuItem> {
-    let item = |label, hint, icon, action| MenuItem { label, hint, icon, action };
+    let item = |label: &'static str, hint, icon, action| MenuItem { label: label.into(), hint, icon: Some(icon), action };
     vec![
         item("Text", "Plain text", Lucide::Pilcrow, MenuAction::Kind(Kind::Paragraph)),
         item("Heading 1", "Largest heading", Lucide::Heading1, MenuAction::Kind(Kind::Heading(1))),
@@ -276,11 +281,12 @@ fn menu_items() -> Vec<MenuItem> {
 }
 
 /// The `/` menu while it is open: on which block, where its `/` is, and
-/// which of the matching items is chosen.
+/// which of the matching items is chosen. Or the list of people an `@` opens.
 struct Menu {
     block_id: u64,
     slash: usize,
     selected: usize,
+    people: Option<Vec<Viewer>>,
 }
 
 pub struct RichEditor {
@@ -460,6 +466,7 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
             (true, false) => FontWeight::SEMIBOLD,
             (false, _) => base_weight,
         };
+        let mention = style.link.as_deref().is_some_and(names_someone);
         let color = if style.link.is_some() { theme.link } else { base_color };
         let tinted = (style.color != 0).then(|| crate::theme::tint_text(style.color, cx));
         let color = tinted.unwrap_or(color);
@@ -475,9 +482,9 @@ fn text_runs(block: &Block, editing_raw: bool, cx: &App) -> Vec<TextRun> {
             background_color: if style.highlight != 0 {
                 Some(crate::theme::tint_back(style.highlight, cx))
             } else {
-                (code || math).then(|| theme.muted)
+                (code || math).then_some(theme.muted).or(mention.then(|| theme.link.opacity(0.12)))
             },
-            underline: (style.has(UNDERLINE) || style.link.is_some()).then(|| UnderlineStyle {
+            underline: (style.has(UNDERLINE) || (style.link.is_some() && !mention)).then(|| UnderlineStyle {
                 thickness: px(1.),
                 color: Some(color.opacity(if style.link.is_some() { 0.6 } else { 1. })),
                 wavy: false,
@@ -758,6 +765,25 @@ fn inline_math(block: &Block, caret: Option<usize>, cx: &App) -> InlineMath {
     InlineMath { formulas, color: base, error_color: theme.red, source_background: theme.muted }
 }
 
+/// Where a block's text names people by names they do not go by any more,
+/// and the ones they do.
+fn new_names(block: &Block, cx: &App) -> Vec<(Range<usize>, SharedString)> {
+    if block.kind.is_verbatim() {
+        return Vec::new();
+    }
+    let name = |(range, style): (Range<usize>, &Style)| {
+        let name = format!("@{}", crate::people::name(style.link.as_ref()?.strip_prefix(USER_SCHEME)?, cx)?);
+        // A name formatted in parts stays as it was written.
+        let whole = block.text.link_at(range.start).is_some_and(|(link, _)| link == range);
+        (whole && block.text.text[range.clone()] != name).then(|| (range, name.into()))
+    };
+    block.text.runs().into_iter().filter_map(name).collect()
+}
+
+fn names_someone(link: &str) -> bool {
+    link.starts_with(USER_SCHEME)
+}
+
 /// Whether a block is shown formatted whole, its source only while edited.
 fn shown_whole(kind: &Kind) -> bool {
     matches!(kind, Kind::Raw | Kind::Math)
@@ -767,6 +793,7 @@ fn static_text(block: &Block, cx: &App) -> AnyElement {
     let (size, line) = text_metrics(&block.kind);
     BlockText::new(block.text.text.clone().into(), text_runs(block, false, cx), rems(size), rems(line))
         .math(inline_math(block, None, cx))
+        .names(new_names(block, cx))
         .into_any_element()
 }
 
@@ -1375,10 +1402,11 @@ impl RichEditor {
         if block.kind.is_verbatim() {
             return;
         }
-        if typed == "/" && !self.composes {
+        let people = (typed == "@").then(|| crate::people::all(cx).to_vec()).filter(|people| !people.is_empty());
+        if (typed == "/" && !self.composes) || people.is_some() {
             let before = block.text.text[..pos.offset - 1].chars().next_back();
-            if before.is_none_or(char::is_whitespace) {
-                self.menu = Some(Menu { block_id: self.ids[pos.block], slash: pos.offset - 1, selected: 0 });
+            if before.is_none_or(|c| c.is_whitespace() || (people.is_some() && c == '(')) {
+                self.menu = Some(Menu { block_id: self.ids[pos.block], slash: pos.offset - 1, selected: 0, people });
                 self.menu_scroll.set_offset(Point::default());
                 cx.notify();
             }
@@ -1607,7 +1635,14 @@ impl RichEditor {
         let pos = self.head;
         if pos.offset > 0 {
             let text = &self.blocks[pos.block].text.text;
-            let from = if word { word_start(text, pos.offset) } else { prev_boundary(text, pos.offset) };
+            let mut from = if word { word_start(text, pos.offset) } else { prev_boundary(text, pos.offset) };
+            // Someone's name goes as a whole.
+            if let Some((range, link)) = self.blocks[pos.block].text.link_at(pos.offset - 1)
+                && names_someone(&link)
+                && range.end == pos.offset
+            {
+                from = range.start;
+            }
             self.blocks[pos.block].text.replace(from..pos.offset, Rich::default());
             self.touch(pos.block);
             let pending = self.pending.take();
@@ -1966,7 +2001,8 @@ impl RichEditor {
         let menu = self.menu.as_ref()?;
         let ix = self.ids.iter().position(|id| *id == menu.block_id)?;
         let text = &self.blocks[ix].text.text;
-        if self.head.block != ix || self.head.offset <= menu.slash || text.get(menu.slash..menu.slash + 1) != Some("/") {
+        let sign = if menu.people.is_some() { "@" } else { "/" };
+        if self.head.block != ix || self.head.offset <= menu.slash || text.get(menu.slash..menu.slash + 1) != Some(sign) {
             return None;
         }
         Some(text[menu.slash + 1..self.head.offset].to_lowercase())
@@ -1974,6 +2010,17 @@ impl RichEditor {
 
     fn menu_matches(&self) -> Vec<MenuItem> {
         let query = self.menu_query().unwrap_or_default();
+        if let Some(people) = self.menu.as_ref().and_then(|menu| menu.people.as_ref()) {
+            return crate::people::matching(people, &query)
+                .into_iter()
+                .map(|person| MenuItem {
+                    label: person.name.clone().into(),
+                    hint: "",
+                    icon: None,
+                    action: MenuAction::Mention(person),
+                })
+                .collect();
+        }
         let words: Vec<&str> = query.split_whitespace().collect();
         menu_items()
             .into_iter()
@@ -1997,8 +2044,11 @@ impl RichEditor {
         if close {
             self.menu = None;
         } else if let Some(menu) = &mut self.menu {
-            let count = menu_items().len();
-            menu.selected = menu.selected.min(count.saturating_sub(1));
+            // What was typed changed what is listed: its first is the best guess.
+            if menu.people.is_some() {
+                menu.selected = 0;
+            }
+            menu.selected = menu.selected.min(menu_items().len() - 1);
         }
     }
 
@@ -2013,6 +2063,15 @@ impl RichEditor {
         self.touch(ix);
         self.set_caret(Pos { block: ix, offset: menu.slash }, false);
         match item.action.clone() {
+            MenuAction::Mention(person) => {
+                let mut rich = Rich::default();
+                let link = format!("{USER_SCHEME}{}", person.id);
+                rich.push(&format!("@{}", person.name), &Style { link: Some(link.into()), ..Style::default() });
+                rich.push(" ", &Style::default());
+                self.insert_rich(rich);
+                self.pending = Some(Style::default());
+                self.commit(cx);
+            }
             MenuAction::Kind(kind) => self.set_kind(kind, cx),
             MenuAction::LinkPage => {
                 self.commit(cx);
@@ -2062,7 +2121,8 @@ impl RichEditor {
         let mut list =
             v_flex().id("slash-menu-list").max_h(list_height).track_scroll(&self.menu_scroll).overflow_y_scroll().p_1();
         if matches.is_empty() {
-            list = list.child(div().p_2().text_sm().text_color(theme.muted_foreground).child("No matching blocks"));
+            let nothing = if menu.people.is_some() { "Nobody by that name" } else { "No matching blocks" };
+            list = list.child(div().p_2().text_sm().text_color(theme.muted_foreground).child(nothing));
         }
         for (i, item) in matches.iter().enumerate() {
             let selected = i == menu.selected.min(matches.len().saturating_sub(1));
@@ -2076,7 +2136,7 @@ impl RichEditor {
                     .cursor_pointer()
                     .when(selected, |this| this.bg(theme.accent))
                     .hover(|style| style.bg(theme.accent))
-                    .child(
+                    .children(item.icon.clone().map(|icon| {
                         div()
                             .size(px(32.))
                             .flex_shrink_0()
@@ -2086,12 +2146,22 @@ impl RichEditor {
                             .rounded_md()
                             .border_1()
                             .border_color(theme.border)
-                            .child(Icon::new(item.icon.clone()).small()),
+                            .child(Icon::new(icon).small())
+                    }))
+                    .when_some(
+                        match &item.action {
+                            MenuAction::Mention(person) => Some(person),
+                            _ => None,
+                        },
+                        |this, person| this.child(ui::avatar(person, px(24.), cx)),
                     )
                     .child(
                         v_flex()
-                            .child(div().text_sm().text_color(theme.foreground).child(item.label))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(item.hint)),
+                            .min_w_0()
+                            .child(div().text_sm().truncate().text_color(theme.foreground).child(item.label.clone()))
+                            .when(!item.hint.is_empty(), |this| {
+                                this.child(div().text_xs().text_color(theme.muted_foreground).child(item.hint))
+                            }),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2255,7 +2325,7 @@ impl RichEditor {
                         .cursor_pointer()
                         .text_sm()
                         .hover(|style| style.bg(theme.accent))
-                        .child(Icon::new(item.icon.clone()).small())
+                        .children(item.icon.clone().map(|icon| Icon::new(icon).small()))
                         .child(item.label)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -2286,6 +2356,9 @@ impl RichEditor {
         }
         let pos = self.head;
         let (range, link) = self.blocks.get(pos.block)?.text.link_at(pos.offset)?;
+        if names_someone(&link) {
+            return None;
+        }
         if range.end == pos.offset && range.start != pos.offset {
             // Just after a link: the caret has left it.
             if self.blocks[pos.block].text.styles.get(pos.offset).is_none_or(|s| s.link.as_ref() != Some(&link)) {
@@ -2552,7 +2625,8 @@ impl Render for RichEditor {
                 let runs = text_runs(block, raw_editing, cx);
                 let caret_here = (is_head && editing).then_some(self.head.offset);
                 let mut element = BlockText::new(block.text.text.clone().into(), runs, rems(size), rems(line))
-                    .math(inline_math(block, caret_here, cx));
+                    .math(inline_math(block, caret_here, cx))
+                    .names(new_names(block, cx));
                 let wants_placeholder = (is_head && editing) || (only_empty && !self.read_only);
                 if wants_placeholder && block.text.is_empty() {
                     let text = if only_empty && !is_head || (only_empty && !focused) {

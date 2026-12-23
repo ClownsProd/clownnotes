@@ -34,7 +34,8 @@ pub fn tint_named(name: &str) -> u8 {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub marks: u8,
-    /// Where a link goes: a URL, `page:<id>` or `wiki:<title>`.
+    /// Where a link goes: a URL, `page:<id>`, `wiki:<title>` or, naming
+    /// someone, `user:<id>`.
     pub link: Option<Arc<str>>,
     /// The text's colour, as a place in [`TINTS`]; 0 for the usual one.
     pub color: u8,
@@ -984,15 +985,16 @@ fn escape_line_starts(text: &str) -> String {
         .join("\n")
 }
 
-/// Escapes characters of plain text that markdown would read as syntax.
-fn escape_text(text: &str, out: &mut String) {
+/// Escapes characters of plain text that markdown would read as syntax; in
+/// the text of a link a bracket could also end it.
+fn escape_text(text: &str, in_link: bool, out: &mut String) {
     let chars: Vec<char> = text.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
         let before = if i > 0 { Some(chars[i - 1]) } else { None };
         let after = chars.get(i + 1).copied();
         let escape = match c {
             '\\' | '*' | '`' | '[' => true,
-            ']' => false,
+            ']' => in_link,
             // Inside a word, `_` is a letter.
             '_' => !(before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)),
             '~' => after == Some('~') || before == Some('~'),
@@ -1155,7 +1157,7 @@ pub fn inline_markdown(text: &Rich) -> String {
             let pad = if segment.starts_with('`') || segment.ends_with('`') { " " } else { "" };
             out.push_str(&format!("{ticks}{pad}{segment}{pad}{ticks}"));
         } else {
-            escape_text(segment, &mut out);
+            escape_text(segment, style.link.is_some(), &mut out);
         }
         r += 1;
     }
@@ -1510,6 +1512,22 @@ mod tests {
         // A paragraph that starts with `$$` stays one.
         let literal = vec![Block::new(Kind::Paragraph, Rich::plain("$$ costs"))];
         assert_eq!(parse(&serialize(&literal))[0].kind, Kind::Paragraph);
+    }
+
+    #[test]
+    fn a_mention_keeps_its_name_whatever_is_in_it() {
+        for name in ["@Ann", "@Ann [ops] *lead*", "@a_b_c \\ d"] {
+            let mut block = Block::paragraph();
+            block.text.push(name, &Style { link: Some("user:a1".into()), ..Style::default() });
+            block.text.push(" look", &Style::default());
+            let markdown = serialize(&[block]);
+            let named = clown_core::links::mentions(&markdown);
+            assert_eq!(named.len(), 1, "{markdown}");
+            assert_eq!((named[0].0.as_str(), named[0].1.start), ("a1", 0));
+            let again = &parse(&markdown)[0].text;
+            assert_eq!(again.text, format!("{name} look"));
+            assert_eq!(again.link_at(0).unwrap(), (0..name.len(), "user:a1".into()));
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use clown_core::doc::{History, VersionVector};
-use clown_core::links::PAGE_SCHEME;
+use clown_core::links::{PAGE_SCHEME, USER_SCHEME};
 use clown_core::proto::CursorAt;
 use clown_core::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::BoardUi;
-use crate::comments::{CardThreads, CommentsView};
+use crate::comments::{CardThreads, CommentsView, Spot};
 use crate::net::{self, Api, NetError, PickedFile};
 use crate::peers::Peers;
 use crate::rich::{Caret, RichEditor, RichEvent};
@@ -119,6 +119,8 @@ pub struct PageView {
     pub(crate) comments: Option<(Entity<CommentsView>, Subscription)>,
     /// Whether the comments panel is shown; it takes the relations' place.
     pub(crate) comments_open: bool,
+    /// What to bring into view once it is here.
+    pub(crate) awaited: Option<Spot>,
     /// Per card of the whiteboard, the open threads about it.
     pub(crate) card_threads: HashMap<Id, CardThreads>,
     /// Whether the relations panel is shown; `None` follows the window width.
@@ -237,6 +239,7 @@ impl PageView {
             peers: Peers::default(),
             comments: None,
             comments_open: false,
+            awaited: None,
             card_threads: HashMap::new(),
             show_relations: None,
             contents_pick: None,
@@ -716,7 +719,7 @@ impl PageView {
             cx.emit(PageEvent::Open(id.to_owned()));
         } else if let Some(title) = url.strip_prefix(WIKI_SCHEME) {
             cx.emit(PageEvent::OpenTitle(title.to_owned()));
-        } else {
+        } else if !url.starts_with(USER_SCHEME) {
             cx.open_url(url);
         }
     }

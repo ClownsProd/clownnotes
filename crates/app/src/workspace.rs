@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use clown_core::inbox::Notice;
 use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
 use clown_core::search::Query;
 use clown_core::tree::{self, TreeRow};
@@ -21,7 +22,9 @@ use gpui_kit::*;
 
 use crate::accounts::{self, Account};
 use crate::admin::AdminView;
+use crate::comments::Spot;
 use crate::graph::{GraphEvent, GraphView};
+use crate::inbox::{InboxEvent, InboxView};
 use crate::net::{self, Api, NetError, Route, Socket, SocketEvent, SyncState, SyncStatus};
 use crate::page::{Mode, PageEvent, PageView};
 use crate::switcher::{Act, Chosen, Entry, Switcher};
@@ -117,6 +120,10 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The dialog for choosing a page's new parent, while it is open.
     picker: Option<(Entity<PagePicker>, Subscription)>,
+    /// What the user was told about; local notes have nobody to tell it.
+    inbox: Option<(Entity<InboxView>, Subscription)>,
+    /// Where on which page to go once that page is open.
+    spot: Option<(Id, Spot)>,
     /// The quick switcher, while it is open.
     switcher: Option<(Entity<Switcher>, Subscription)>,
     socket: Option<Socket>,
@@ -215,6 +222,8 @@ impl Workspace {
             navigation_open: false,
             focus: cx.focus_handle(),
             picker: None,
+            inbox: None,
+            spot: None,
             switcher: None,
             socket: None,
             connected: false,
@@ -237,6 +246,19 @@ impl Workspace {
         };
         this.connect(window, cx);
         this.reload_pages(window, cx);
+        // Not the last account's.
+        crate::people::set(Vec::new(), cx);
+        this.reload_people(cx);
+        if !this.api.is_local() {
+            let api = this.api.clone();
+            let view = cx.new(|cx| InboxView::new(api, cx));
+            cx.observe(&view, |_, _, cx| cx.notify()).detach();
+            let events = cx.subscribe_in(&view, window, |this, _, event: &InboxEvent, window, cx| match event {
+                InboxEvent::Open(notice) => this.open_notice(notice, window, cx),
+                InboxEvent::Failed(error) => this.fail(error.clone(), window, cx),
+            });
+            this.inbox = Some((view, events));
+        }
         if this.api.is_local() {
             this.watch_sync(window, cx);
         } else {
@@ -457,6 +479,8 @@ impl Workspace {
                     }
                     // Anything announced while disconnected was missed.
                     self.reload_pages(window, cx);
+                    self.reload_people(cx);
+                    self.reload_inbox(cx);
                 }
             }
             SocketEvent::Closed => {
@@ -489,6 +513,7 @@ impl Workspace {
                         });
                     }
                 }
+                ServerMsg::InboxChanged => self.reload_inbox(cx),
                 ServerMsg::CommentsChanged { page } => {
                     if let Main::Page(view) = &self.main {
                         view.update(cx, |view, cx| {
@@ -527,6 +552,7 @@ impl Workspace {
         view.update(cx, |view, cx| {
             if view.page.id == page {
                 view.apply_remote(&bytes, snapshot, window, cx);
+                view.find_awaited(window, cx);
             }
         });
     }
@@ -549,6 +575,66 @@ impl Workspace {
         self.shared.clear();
         self.expanded.clear();
         self.reload_pages(window, cx);
+        self.reload_people(cx);
+    }
+
+    /// Fetches who can be named in the organization.
+    fn reload_people(&mut self, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone().filter(|_| !self.api.is_local()) else { return };
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            // An older server does not say: then nobody can be.
+            let people = api.get::<Vec<Viewer>>(&format!("/api/orgs/{}/people", org.id)).await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.org.as_ref().map(|o| &o.id) == Some(&org.id) {
+                    crate::people::set(people, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- The inbox ----
+
+    fn reload_inbox(&mut self, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.inbox {
+            view.update(cx, |view, cx| view.reload(cx));
+        }
+    }
+
+    fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((view, _)) = &self.inbox else { return };
+        let view = view.clone();
+        view.update(cx, |view, cx| view.reload(cx));
+        window.open_dialog(cx, move |dialog, window, _| {
+            dialog.title("Inbox").width(ui::dialog_width(520., window)).child(view.clone())
+        });
+    }
+
+    /// Goes to what a notice is about, also in another organization.
+    fn open_notice(&mut self, notice: &Notice, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_dialog(cx);
+        let spot = match &notice.thread_id {
+            Some(thread) => Spot::Thread(thread.clone()),
+            None => Spot::Mention(self.me.id.clone()),
+        };
+        self.spot = Some((notice.page_id.clone(), spot));
+        if self.pages.iter().any(|page| page.id == notice.page_id) {
+            self.open_page(&notice.page_id, window, cx);
+        } else {
+            self.wanted = Some(Route::Page { id: notice.page_id.clone(), board: None });
+            self.follow_wanted(window, cx);
+        }
+    }
+
+    /// Hands the page now open the place to go to on it.
+    fn go_to_spot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Main::Page(view) = &self.main else { return };
+        let view = view.clone();
+        if let Some((_, spot)) = self.spot.take_if(|(page, _)| *page == view.read(cx).page.id) {
+            view.update(cx, |view, cx| view.go_to_spot(spot, window, cx));
+            self.record(true, cx);
+        }
     }
 
     /// Fetches the organizations again, e.g. after the administrator changed them.
@@ -672,6 +758,7 @@ impl Workspace {
             if view.read(cx).is_board() != (mode == Mode::Board) {
                 view.update(cx, |view, cx| view.set_mode(mode, window, cx));
             }
+            self.go_to_spot(window, cx);
             cx.notify();
             return true;
         }
@@ -693,6 +780,7 @@ impl Workspace {
         self.send(ClientMsg::Subscribe { page: id.to_owned() });
         self.main = Main::Page(view);
         accounts::opened(&self.account, id);
+        self.go_to_spot(window, cx);
         self.hits = None;
         cx.notify();
         true
@@ -1456,6 +1544,7 @@ impl Workspace {
             .gap_1()
             .items_center()
             .child(div().flex_1().min_w_0().child(button))
+            .children(self.render_bell(cx))
             .child(
                 Button::new("theme")
                     .ghost()
@@ -1464,6 +1553,41 @@ impl Workspace {
                     .tooltip(format!("{} (click for {})", theme.label(), theme.next().name()))
                     .on_click(move |_, window, cx| theme::choose(theme.next(), window, cx)),
             )
+    }
+
+    /// The bell beside the account, with how many notices are unread.
+    fn render_bell(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let unread = self.inbox.as_ref()?.0.read(cx).unread()?;
+        let count = crate::inbox::count_label(unread);
+        Some(
+            div()
+                .relative()
+                .child(
+                    Button::new("inbox")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Bell)
+                        .tooltip("Inbox")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_inbox(window, cx))),
+                )
+                .children(count.map(|count| {
+                    div()
+                        .absolute()
+                        .top(px(-5.))
+                        .right(px(-5.))
+                        .h(px(15.))
+                        .min_w(px(15.))
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(cx.theme().primary)
+                        .text_color(cx.theme().primary_foreground)
+                        .text_size(px(10.))
+                        .child(count)
+                })),
+        )
     }
 
     /// The line at the bottom of the sidebar: how the notes are kept in step.

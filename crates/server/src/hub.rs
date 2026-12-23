@@ -4,17 +4,19 @@
 //! merges updates into it, persists them, re-derives the search text and the
 //! relation indexes, and fans updates out to the other subscribers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clown_core::doc::DocError;
-use clown_core::links::parse_links;
+use clown_core::inbox::NoticeKind;
+use clown_core::links::{mentions, parse_links};
 use clown_core::proto::{CursorAt, ServerMsg};
-use clown_core::{Id, PageDoc, PageMeta, Viewer};
+use clown_core::{Board, Id, PageDoc, PageMeta, Viewer};
 use tokio::sync::broadcast;
 
 use crate::error::AppResult;
+use crate::inbox::News;
 use crate::store::{Store, now_ms};
 
 /// Stored updates are folded into a snapshot once this many have accumulated.
@@ -54,6 +56,8 @@ pub struct Live {
     last_change: AtomicI64,
     /// Who changed the page since its last saved version.
     editors: Mutex<Vec<Id>>,
+    /// Who the note and the cards name, to notice when an edit names someone.
+    named: Mutex<HashSet<Id>>,
     /// Where each connection on the page has its cursor; never stored.
     cursors: Mutex<HashMap<u64, (Viewer, CursorAt)>>,
     pub cursor_moves: broadcast::Sender<CursorMove>,
@@ -111,6 +115,14 @@ pub struct Hub {
     pub presence: broadcast::Sender<PresenceEvent>,
     /// Users whose accounts were deleted or disabled; their connections end.
     pub shut_out: broadcast::Sender<Id>,
+    /// Users whose inboxes changed.
+    pub inboxes: broadcast::Sender<Id>,
+}
+
+/// The people a page names, in its note or on its whiteboard.
+fn named_in(markdown: &str, board: &Board) -> HashSet<Id> {
+    let texts = board.nodes.iter().map(|node| node.text.as_str());
+    texts.chain([markdown]).flat_map(mentions).map(|(id, _)| id).collect()
 }
 
 fn distinct(list: &[(u64, Viewer)]) -> Vec<Viewer> {
@@ -132,6 +144,7 @@ impl Hub {
             viewers: Mutex::new(HashMap::new()),
             presence: broadcast::channel(256).0,
             shut_out: broadcast::channel(64).0,
+            inboxes: broadcast::channel(256).0,
         }
     }
 
@@ -180,6 +193,11 @@ impl Hub {
         let _ = self.shut_out.send(user_id.to_owned());
     }
 
+    /// Lets a user's open windows know that their inbox changed.
+    pub fn inbox_changed(&self, user_id: &str) {
+        let _ = self.inboxes.send(user_id.to_owned());
+    }
+
     /// The live document of a page, loaded from storage on first use.
     pub fn open(&self, page: &PageMeta) -> AppResult<Arc<Live>> {
         let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
@@ -198,6 +216,7 @@ impl Hub {
         let live = Arc::new(Live {
             page_id: page.id.clone(),
             org_id: page.org_id.clone(),
+            named: Mutex::new(named_in(&doc.text(), &doc.board())),
             doc: Mutex::new(doc),
             updates: broadcast::channel(256).0,
             pending: AtomicUsize::new(updates.len()),
@@ -216,7 +235,7 @@ impl Hub {
         let doc = live.doc.lock().unwrap_or_else(|p| p.into_inner());
         self.keep_version(live, &doc, editor)?;
         doc.import(&data)?;
-        self.after_change(live, &doc, data, origin)
+        self.after_change(live, &doc, data, origin, Some(editor))
     }
 
     /// Changes a page's document on the server, on behalf of `editor`, and
@@ -227,16 +246,37 @@ impl Hub {
         editor: &str,
         change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
     ) -> AppResult<T> {
-        self.edit_as(page, editor, None, change)
+        self.change(page, editor, None, true, change)
     }
 
-    /// [`Hub::edit`], first saving the page's current state as a version
-    /// whenever `save_reason` is given.
-    pub fn edit_as<T>(
+    /// [`Hub::edit`] for text brought in from elsewhere: the people named in
+    /// it are not told, as nobody has just named them.
+    pub fn fill<T>(
+        &self,
+        page: &PageMeta,
+        editor: &str,
+        change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
+    ) -> AppResult<T> {
+        self.change(page, editor, None, false, change)
+    }
+
+    /// [`Hub::fill`], first saving the page's current state as a version.
+    pub fn replace<T>(
+        &self,
+        page: &PageMeta,
+        editor: &str,
+        save_reason: &str,
+        change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
+    ) -> AppResult<T> {
+        self.change(page, editor, Some(save_reason), false, change)
+    }
+
+    fn change<T>(
         &self,
         page: &PageMeta,
         editor: &str,
         save_reason: Option<&str>,
+        tell: bool,
         change: impl FnOnce(&PageDoc) -> Result<T, DocError>,
     ) -> AppResult<T> {
         let live = self.open(page)?;
@@ -250,7 +290,7 @@ impl Hub {
             // The version is of the state before the change, which `change`
             // has already altered; it is saved from the copies taken above.
             self.keep_version_of(&live, &text_before, &board_before, editor, save_reason)?;
-            self.after_change(&live, &doc, update, SERVER_ORIGIN)?;
+            self.after_change(&live, &doc, update, SERVER_ORIGIN, tell.then_some(editor))?;
         }
         Ok(out)
     }
@@ -305,14 +345,37 @@ impl Hub {
         live.doc.lock().unwrap_or_else(|p| p.into_inner()).snapshot()
     }
 
+    /// Tells the people a page has begun to name. `by` is who named them;
+    /// with `None` they are only noted.
+    fn tell_named(&self, live: &Live, now: HashSet<Id>, by: Option<&str>) -> AppResult<()> {
+        let before = std::mem::replace(&mut *live.named.lock().unwrap_or_else(|p| p.into_inner()), now.clone());
+        let Some(actor) = by else { return Ok(()) };
+        for id in now.difference(&before) {
+            let news = News { kind: NoticeKind::Mention, page_id: &live.page_id, comment: None, actor };
+            if self.store.tell(id, &news)? {
+                self.inbox_changed(id);
+            }
+        }
+        Ok(())
+    }
+
     // Runs with the document locked, so storage order matches merge order.
-    fn after_change(&self, live: &Live, doc: &PageDoc, update: Vec<u8>, origin: u64) -> AppResult<()> {
+    fn after_change(
+        &self,
+        live: &Live,
+        doc: &PageDoc,
+        update: Vec<u8>,
+        origin: u64,
+        tell_as: Option<&str>,
+    ) -> AppResult<()> {
         self.store.append_update(&live.page_id, &update)?;
         live.last_change.store(now_ms(), Ordering::Relaxed);
         let markdown = doc.text();
+        let board = doc.board();
         let relations_changed =
-            self.store.set_derived(&live.page_id, &markdown, &parse_links(&markdown), &doc.board())?;
+            self.store.set_derived(&live.page_id, &markdown, &parse_links(&markdown), &board)?;
         let _ = live.updates.send(DocUpdate { origin, data: Arc::new(update) });
+        self.tell_named(live, named_in(&markdown, &board), tell_as)?;
         if relations_changed {
             self.notify(&live.org_id, ServerMsg::RelationsChanged { page: live.page_id.clone() });
         }

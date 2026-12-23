@@ -7,7 +7,12 @@
 //! - `[shown text](page:ID)` — a plain markdown link to a page id, which
 //!   survives renames without rewriting.
 //!
+//! A third names a person: `[@Ann](user:ID)`, a mention. The name is the one
+//! they had when it was written; the id is what counts.
+//!
 //! Links inside fenced code blocks and inline code are ignored.
+
+use std::ops::Range;
 
 use crate::model::Id;
 
@@ -30,8 +35,41 @@ pub struct ParsedLink {
 /// The URL scheme of markdown links that point at a page id.
 pub const PAGE_SCHEME: &str = "page:";
 
+/// The URL scheme of mentions: links that point at a person's id.
+pub const USER_SCHEME: &str = "user:";
+
 /// Finds every page link in `markdown`, in source order.
 pub fn parse_links(markdown: &str) -> Vec<ParsedLink> {
+    scan(markdown, |start| {
+        let link = if markdown[start..].starts_with("[[") {
+            parse_wikilink(markdown, start)?
+        } else {
+            parse_page_link(markdown, start)?
+        };
+        Some((link.end, link))
+    })
+}
+
+/// The ids of the people named in `markdown` and where, in source order.
+pub fn mentions(markdown: &str) -> Vec<(Id, Range<usize>)> {
+    // Most notes name nobody, and this is asked after every edit.
+    if !markdown.contains("](user:") {
+        return Vec::new();
+    }
+    scan(markdown, |start| parse_mention(markdown, start).map(|(id, end)| (end, (id, start..end))))
+}
+
+/// The line of `markdown` that first names `user_id`.
+pub fn mention_line<'a>(markdown: &'a str, user_id: &str) -> Option<&'a str> {
+    let (_, range) = mentions(markdown).into_iter().find(|(id, _)| id == user_id)?;
+    let start = markdown[..range.start].rfind('\n').map_or(0, |at| at + 1);
+    let end = markdown[range.end..].find('\n').map_or(markdown.len(), |at| range.end + at);
+    Some(markdown[start..end].trim())
+}
+
+/// Goes through `markdown` outside code and asks `read` at every `[` what
+/// starts there: where it ends, and what it is.
+fn scan<T>(markdown: &str, read: impl Fn(usize) -> Option<(usize, T)>) -> Vec<T> {
     let bytes = markdown.as_bytes();
     let mut links = Vec::new();
     let mut i = 0;
@@ -95,20 +133,12 @@ pub fn parse_links(markdown: &str) -> Vec<ParsedLink> {
                 }
                 i = closed.unwrap_or(i + run);
             }
-            b'[' if bytes.get(i + 1) == Some(&b'[') => {
-                if let Some(link) = parse_wikilink(markdown, i) {
-                    i = link.end;
-                    links.push(link);
-                } else {
-                    i += 2;
-                }
-            }
             b'[' => {
-                if let Some(link) = parse_page_link(markdown, i) {
-                    i = link.end;
+                if let Some((end, link)) = read(i) {
+                    i = end;
                     links.push(link);
                 } else {
-                    i += 1;
+                    i += if bytes.get(i + 1) == Some(&b'[') { 2 } else { 1 };
                 }
             }
             _ => i += 1,
@@ -150,10 +180,20 @@ fn parse_wikilink(src: &str, start: usize) -> Option<ParsedLink> {
     })
 }
 
+/// The bracket that ends the text of a link starting at `start`; one in the
+/// text itself is written with a backslash.
+fn text_end(bytes: &[u8], start: usize, end_line: usize) -> Option<usize> {
+    let mut at = start + 1;
+    while at < end_line && bytes[at] != b']' {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at < end_line).then_some(at)
+}
+
 fn parse_page_link(src: &str, start: usize) -> Option<ParsedLink> {
     let bytes = src.as_bytes();
     let end_line = line_end(bytes, start);
-    let text_end = src[start + 1..end_line].find(']')? + start + 1;
+    let text_end = text_end(bytes, start, end_line)?;
     if bytes.get(text_end + 1) != Some(&b'(') {
         return None;
     }
@@ -170,6 +210,20 @@ fn parse_page_link(src: &str, start: usize) -> Option<ParsedLink> {
         start,
         end: url_end + 1,
     })
+}
+
+/// The person a mention starting at `start` names, and where it ends.
+fn parse_mention(src: &str, start: usize) -> Option<(Id, usize)> {
+    let bytes = src.as_bytes();
+    let end_line = line_end(bytes, start);
+    let at = text_end(bytes, start, end_line)?;
+    let id_start = at + 2 + USER_SCHEME.len();
+    if !src.get(at + 1..end_line)?.strip_prefix('(')?.starts_with(USER_SCHEME) {
+        return None;
+    }
+    let id_end = src[id_start..end_line].find(')')? + id_start;
+    let id = &src[id_start..id_end];
+    (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| (id.to_owned(), id_end + 1))
 }
 
 /// Titles are matched without regard to case or surrounding whitespace.
@@ -224,8 +278,8 @@ mod tests {
     #[test]
     fn finds_wikilinks_and_page_links() {
         let md = "See [[Roadmap]] and [[Design Doc|the design]] plus [[Спека#Раздел]].\n\
-                  Also [a page](page:abc123) but not [web](https://x.y).";
-        assert_eq!(titles(md), ["t:Roadmap", "t:Design Doc", "t:Спека", "id:abc123"]);
+                  Also [a page](page:abc123) but not [web](https://x.y). [Notes \\[old\\]](page:d4)";
+        assert_eq!(titles(md), ["t:Roadmap", "t:Design Doc", "t:Спека", "id:abc123", "id:d4"]);
         let links = parse_links(md);
         assert_eq!(links[1].alias.as_deref(), Some("the design"));
         assert_eq!(&md[links[0].start..links[0].end], "[[Roadmap]]");
@@ -237,6 +291,18 @@ mod tests {
         let md = "`[[inline]]` and ``a ` [[two]]`` then [[real]]\n\
                   ```rust\n[[fenced]]\n```\n  ~~~\n[[tilde]]\n  ~~~\n[[after]]";
         assert_eq!(titles(md), ["t:real", "t:after"]);
+    }
+
+    #[test]
+    fn finds_who_is_named() {
+        let md = "# Plan\n- ask [@Ann \\] Lee](user:a1) and [@Боб](user:b2) [x](page:p)\n`[@No](user:c3)`\n[@](user:) [a](user:b c)";
+        let found = mentions(md);
+        assert_eq!(found.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a1", "b2"]);
+        assert_eq!(&md[found[1].1.clone()], "[@Боб](user:b2)");
+        assert_eq!(mention_line(md, "b2"), Some("- ask [@Ann \\] Lee](user:a1) and [@Боб](user:b2) [x](page:p)"));
+        assert_eq!(mention_line(md, "c3"), None);
+        assert!(titles(md) == ["id:p"]);
+        assert!(mentions("[@Ann](user:a").is_empty() && mentions("[a\\").is_empty());
     }
 
     #[test]

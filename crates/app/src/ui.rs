@@ -93,6 +93,21 @@ impl Element for Scaled {
     }
 }
 
+/// A person's initials on their colour.
+pub fn avatar(person: &clown_core::Viewer, size: Pixels, cx: &App) -> Div {
+    div()
+        .size(size)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(crate::theme::person_back(crate::theme::person(&person.id, cx)))
+        .text_color(white())
+        .text_size(size * 0.45)
+        .child(initials(&person.name))
+}
+
 /// The letters shown for a person where there is no room for their name.
 pub fn initials(name: &str) -> String {
     let mut words = name.split_whitespace().filter_map(|word| word.chars().find(|c| c.is_alphanumeric()));

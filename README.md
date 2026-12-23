@@ -64,6 +64,12 @@ desktop and browser run the same code.
   You can change and delete your own comments; the organization's owners and
   administrators can delete anyone's. Readers of public links do not see
   comments, and notes kept without a server have none.
+- **Mentions and the inbox.** Type `@` in a note, on a whiteboard card or in
+  a comment to name someone who can open the page. The bell beside your
+  account counts what is new: where you were mentioned, answers in threads
+  you wrote in, and comments on pages you made; a click goes to the place. A
+  mention is stored as `[@Ann](user:ID)` and shows the name the person has
+  now. Text that is imported or rolled back to does not tell anyone.
 - **Live editing.** Notes and whiteboards are CRDT documents
   ([Loro](https://loro.dev)); edits from several people and agents merge
   without locking, and the page header shows who else has the page open.

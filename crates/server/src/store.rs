@@ -328,6 +328,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::comments::SCHEMA)?;
+        conn.execute_batch(crate::inbox::SCHEMA)?;
         // Columns added after the first release.
         let has_whiteboard: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('pages') WHERE name = 'whiteboard'")?

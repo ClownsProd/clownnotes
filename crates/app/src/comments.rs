@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use clown_core::comments::{Anchor, Comment, CommentBody, NewThread, PageThreads, Thread};
+use clown_core::links::mentions;
 use clown_core::{BoardNode, Id};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -34,6 +35,14 @@ pub enum CommentsEvent {
     OpenLink(String),
     Close,
     Failed(NetError),
+}
+
+/// A place on a page to go to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Spot {
+    Thread(Id),
+    /// Where the page first names this person.
+    Mention(Id),
 }
 
 /// Where on the page a thread belongs.
@@ -440,7 +449,6 @@ impl CommentsView {
         let muted = cx.theme().muted_foreground;
         let editing = matches!(&self.draft, Some(Draft::Edit { comment: id, .. }) if *id == comment.id);
         let mine = comment.author.id == self.me;
-        let color = theme::person(&comment.author.id, cx);
         let mut when = ui::format_moment(comment.created_at);
         if comment.edited_at.is_some() {
             when.push_str(" · edited");
@@ -478,19 +486,7 @@ impl CommentsView {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(theme::person_back(color))
-                            .text_color(gpui_kit::white())
-                            .text_size(px(10.))
-                            .child(ui::initials(&comment.author.name)),
-                    )
+                    .child(ui::avatar(&comment.author, px(22.), cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -656,7 +652,10 @@ impl PageView {
         let (api, page) = (self.api.clone(), self.page.id.clone());
         let view = cx.new(|cx| CommentsView::new(api, page, me, window, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event: &CommentsEvent, window, cx| match event {
-            CommentsEvent::Changed => this.show_threads(cx),
+            CommentsEvent::Changed => {
+                this.show_threads(cx);
+                this.find_awaited(window, cx);
+            }
             CommentsEvent::Show(id) => this.show_thread(id, window, cx),
             CommentsEvent::OpenLink(url) => this.open_link(url, cx),
             CommentsEvent::Close => this.close_comments(cx),
@@ -818,6 +817,58 @@ impl PageView {
         cx.notify();
     }
 
+    /// Goes to a place on the page, as soon as the page and its comments
+    /// are here.
+    pub fn go_to_spot(&mut self, spot: Spot, window: &mut Window, cx: &mut Context<Self>) {
+        self.awaited = Some(spot);
+        self.find_awaited(window, cx);
+    }
+
+    pub(crate) fn find_awaited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.loaded() {
+            return;
+        }
+        match self.awaited.clone() {
+            None => {}
+            Some(Spot::Thread(id)) => {
+                if self.comments().is_some_and(|view| view.read(cx).threads().iter().any(|thread| thread.id == id)) {
+                    self.awaited = None;
+                    self.open_thread(&id, cx);
+                    self.show_thread(&id, window, cx);
+                }
+            }
+            Some(Spot::Mention(user)) => {
+                self.awaited = None;
+                let names = |text: &str| mentions(text).into_iter().find(|(id, _)| *id == user).map(|(_, range)| range.start);
+                if let Some(at) = names(&self.doc.text()) {
+                    self.show_text(at, window, cx);
+                } else if let Some(card) = self.board_cards().1.iter().find(|card| names(&card.text).is_some()) {
+                    self.show_on_board(card.id.clone(), window, cx);
+                }
+            }
+        }
+    }
+
+    /// Brings a place in the note, given in its markdown, into view.
+    fn show_text(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(Mode::Page, window, cx);
+        // Once the note has been drawn, also if it was not shown before.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| {
+                let block = this.note.read(cx).block_at_source(at);
+                this.bring_into_view(block, cx);
+            });
+        });
+    }
+
+    fn show_on_board(&mut self, node: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(Mode::Board, window, cx);
+        // Once the board has been laid out, also if it was not shown before.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| this.show_card(&node, cx));
+        });
+    }
+
     /// Brings what a thread is about into view.
     fn show_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.comments() else { return };
@@ -826,19 +877,10 @@ impl PageView {
         match (&thread.anchor, view.place(thread).clone()) {
             (Anchor::Card { node }, Place::Card(..)) => {
                 let node = node.clone();
-                self.set_mode(Mode::Board, window, cx);
-                // Once the board has been laid out, also if it was not shown before.
-                cx.on_next_frame(window, move |_, window, cx| {
-                    cx.on_next_frame(window, move |this, _, cx| this.show_card(&node, cx));
-                });
+                self.show_on_board(node, window, cx);
             }
             (Anchor::Text { .. }, Place::Text(at)) if self.mode() != Mode::Board => {
-                self.set_mode(Mode::Page, window, cx);
-                let block = self.note.read(cx).block_at_source(at);
-                // Once the note has been drawn, also if it was not shown before.
-                cx.on_next_frame(window, move |_, window, cx| {
-                    cx.on_next_frame(window, move |this, _, cx| this.bring_into_view(block, cx));
-                });
+                self.show_text(at, window, cx);
             }
             (Anchor::Text { .. }, Place::Text(_)) => {
                 if let Some(body) = self.board_cards().1.first().map(|card| card.id.clone()) {

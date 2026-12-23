@@ -2709,8 +2709,8 @@ impl PageView {
             .children(nodes)
             .children(chips)
             .child(drawings)
-            .children(threads)
             .children(people)
+            .children(threads)
             .children(area)
             .when(!self.loaded, |this| {
                 this.child(

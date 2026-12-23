@@ -274,7 +274,7 @@ pub fn version(state: &AppState, user: &User, page_id: &str, version_id: &str) -
 pub fn restore_version(state: &AppState, user: &User, page_id: &str, version_id: &str) -> AppResult<PageMeta> {
     let page = require_page(state, user, page_id)?;
     let saved = state.store.version(page_id, version_id)?;
-    state.hub.edit_as(&page, &user.id, Some("restore"), |doc| {
+    state.hub.replace(&page, &user.id, "restore", |doc| {
         doc.set_text(&saved.markdown)?;
         doc.set_board(&saved.board)
     })?;

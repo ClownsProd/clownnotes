@@ -219,6 +219,26 @@ call("GET", f"/api/pages/{project['id']}/threads", token=stranger, expect=403)
 call("POST", f"/api/threads/{thread['id']}/comments", {"body": "Hi"}, stranger, expect=403)
 call("DELETE", f"/api/comments/{thread['comments'][0]['id']}", token=stranger, expect=403)
 
+# Mentions and the inbox: naming someone tells them, once, and only those who can open the page.
+bob_id = me["user"]["id"]
+call("POST", "/api/inbox/read", {"all": True}, user)
+people = call("GET", f"/api/orgs/{org['id']}/people", token=user)
+check("members and administrators can be named", bob_id in [p["id"] for p in people] and len(people) >= 2, str(people))
+call("GET", f"/api/orgs/{org['id']}/people", token=stranger, expect=403)
+stranger_id = call("GET", "/api/me", token=stranger)["user"]["id"]
+line = f"Ask [@Someone](user:{bob_id}) and [@Else](user:{stranger_id})"
+named = call("POST", f"/api/orgs/{org['id']}/pages", {"title": "Named", "markdown": line}, admin)
+inbox = call("GET", "/api/inbox", token=user)
+check("a mention in a note is in the inbox", inbox["unread"] == 1 and inbox["notices"][0]["text"] == line, str(inbox))
+check("nobody hears of a page they cannot open", call("GET", "/api/inbox", token=stranger)["notices"] == [])
+asked = call("POST", f"/api/pages/{named['id']}/threads", {"anchor": {"on": "page"}, "body": f"[@Someone](user:{bob_id})?"}, admin)
+call("POST", f"/api/threads/{asked['id']}/comments", {"body": "Yes."}, user)
+check("answering a comment marks it as read", call("GET", "/api/inbox", token=user)["unread"] == 1)
+top = call("GET", "/api/inbox", token=admin)["notices"][0]
+check("an answer is in the inbox", top["kind"] == "reply" and top["text"] == "Yes." and top["thread_id"] == asked["id"], str(top))
+call("DELETE", f"/api/pages/{named['id']}", token=admin)
+check("a deleted page leaves the inbox", call("GET", "/api/inbox", token=user)["unread"] == 0)
+
 # Export: a zip of markdown files, an exact copy and the files, for members.
 call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, stranger, expect=403)
 ticket = call("POST", f"/api/orgs/{org['id']}/export-ticket", {}, user)

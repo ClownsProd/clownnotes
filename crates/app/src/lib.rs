@@ -17,12 +17,14 @@ mod graph;
 mod history;
 mod ime;
 mod importer;
+mod inbox;
 #[cfg(not(target_family = "wasm"))]
 mod local;
 mod login;
 mod media;
 mod net;
 mod page;
+mod people;
 mod peers;
 #[cfg(target_os = "android")]
 mod phone;
