@@ -70,8 +70,8 @@ pub struct Hub {
     /// Per page, the connections that have it open and whose they are.
     viewers: Mutex<HashMap<Id, Vec<(u64, Viewer)>>>,
     pub presence: broadcast::Sender<PresenceEvent>,
-    /// Users whose accounts were deleted; their connections end.
-    pub deleted_users: broadcast::Sender<Id>,
+    /// Users whose accounts were deleted or disabled; their connections end.
+    pub shut_out: broadcast::Sender<Id>,
 }
 
 fn distinct(list: &[(u64, Viewer)]) -> Vec<Viewer> {
@@ -92,7 +92,7 @@ impl Hub {
             events: broadcast::channel(1024).0,
             viewers: Mutex::new(HashMap::new()),
             presence: broadcast::channel(256).0,
-            deleted_users: broadcast::channel(64).0,
+            shut_out: broadcast::channel(64).0,
         }
     }
 
@@ -134,10 +134,11 @@ impl Hub {
         let _ = self.events.send(OrgEvent { org_id: org_id.to_owned(), msg });
     }
 
-    /// Ends the live connections of a user whose account was deleted; they
-    /// were let in before that and would otherwise go on editing.
+    /// Ends the live connections of a user whose account was deleted or
+    /// disabled; they were let in before that and would otherwise go on
+    /// editing.
     pub fn disconnect(&self, user_id: &str) {
-        let _ = self.deleted_users.send(user_id.to_owned());
+        let _ = self.shut_out.send(user_id.to_owned());
     }
 
     /// The live document of a page, loaded from storage on first use.

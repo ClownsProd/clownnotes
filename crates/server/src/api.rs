@@ -216,6 +216,9 @@ async fn update_user(
     };
     let mut user =
         state.store.update_user(&id, req.display_name.as_deref(), hash.as_deref(), req.is_admin, req.disabled)?;
+    if user.disabled {
+        state.hub.disconnect(&id);
+    }
     if req.unlink_github == Some(true) {
         user = state.store.unlink_github(&id)?;
     }

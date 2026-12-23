@@ -32,16 +32,16 @@ pub async fn handler(
     Query(query): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> AppResult<Response> {
-    // Listening from before the check, so a deletion right after it is heard.
-    let deleted = state.hub.deleted_users.subscribe();
+    // Listening from before the check, so being shut out right after it is heard.
+    let shut_out = state.hub.shut_out.subscribe();
     let session = state.store.authenticate(&query.token)?;
-    Ok(upgrade.on_upgrade(move |socket| serve(socket, state, session.user, deleted)))
+    Ok(upgrade.on_upgrade(move |socket| serve(socket, state, session.user, shut_out)))
 }
 
 // Connection ids start at 1; 0 marks changes made by the server itself.
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
-async fn serve(socket: WebSocket, state: AppState, user: User, mut deleted: Receiver<Id>) {
+async fn serve(socket: WebSocket, state: AppState, user: User, mut shut_out: Receiver<Id>) {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = socket.split();
     let (out, mut outbox) = mpsc::unbounded_channel::<ServerMsg>();
@@ -52,10 +52,10 @@ async fn serve(socket: WebSocket, state: AppState, user: User, mut deleted: Rece
 
     loop {
         tokio::select! {
-            gone = deleted.recv() => match gone {
+            who = shut_out.recv() => match who {
                 Ok(id) if id != user.id => {}
-                // Missed notices: look whether the account is still there.
-                Err(RecvError::Lagged(_)) if state.store.user(&user.id).is_ok() => {}
+                // Missed notices: look whether the account may still sign in.
+                Err(RecvError::Lagged(_)) if state.store.user(&user.id).is_ok_and(|user| !user.disabled) => {}
                 _ => break,
             },
             incoming = stream.next() => {
