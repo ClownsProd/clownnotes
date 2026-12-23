@@ -2634,7 +2634,14 @@ impl Render for RichEditor {
                 .on_action(cx.listener(|this, _: &ToggleUnderline, _, cx| this.toggle_mark(UNDERLINE, cx)))
                 .on_action(cx.listener(|this, _: &ToggleStrike, _, cx| this.toggle_mark(STRIKE, cx)))
                 .on_action(cx.listener(|this, _: &ToggleCode, _, cx| this.toggle_mark(CODE, cx)))
-                .on_action(cx.listener(|this, _: &EditLink, window, cx| this.edit_link(window, cx)))
+                .on_action(cx.listener(|this, _: &EditLink, window, cx| {
+                    // Without something to link, the key is the workspace's.
+                    if this.has_selection() || this.blocks[this.head.block].text.link_at(this.head.offset).is_some() {
+                        this.edit_link(window, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                }))
                 .on_action(cx.listener(|_, _: &UndoEdit, _, cx| cx.emit(RichEvent::Undo)))
                 .on_action(cx.listener(|_, _: &RedoEdit, _, cx| cx.emit(RichEvent::Redo)))
             })

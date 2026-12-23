@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::doc::{Board, NodeKind};
 use crate::links::{LinkTarget, ParsedLink, normalize_title, parse_links};
 use crate::model::{GraphEdge, GraphPage, Id, LinkKind, OrgGraph, PageBrief, PageMeta, PageRelations, Relation, SearchHit};
+use crate::search::{Candidate, Query, Search};
 
 /// What relations and search read from one page's document.
 #[derive(Clone, Debug, Default)]
@@ -316,56 +317,24 @@ impl<'a> Corpus<'a> {
         graph
     }
 
-    /// Pages whose title or note contains `query`, ignoring case in any
-    /// script: title matches first, then the most recently changed.
+    /// Pages holding the words of `query` (see `search.rs`), best first.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Vec::new();
+        let Some(query) = Query::parse(query) else { return Vec::new() };
+        let mut search = Search::new(query, limit);
+        for page in self.pages {
+            let content = self.content(&page.id);
+            let cards: Vec<&str> =
+                content.board.nodes.iter().map(|node| node.text.as_str()).filter(|text| !text.is_empty()).collect();
+            search.offer(Candidate {
+                id: &page.id,
+                title: &page.title,
+                updated_at: page.updated_at,
+                text: &content.text,
+                cards: &cards.join("\n"),
+            });
         }
-        let mut hits: Vec<(bool, i64, &PageMeta)> = self
-            .pages
-            .iter()
-            .filter_map(|page| {
-                let in_title = normalize_title(&page.title).contains(&needle);
-                (in_title || self.content(&page.id).text.to_lowercase().contains(&needle))
-                    .then_some((in_title, page.updated_at, page))
-            })
-            .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        hits.into_iter()
-            .take(limit)
-            .map(|(_, _, page)| SearchHit {
-                snippet: snippet(&self.content(&page.id).text, &needle),
-                page: PageBrief { id: page.id.clone(), title: page.title.clone() },
-            })
-            .collect()
+        search.finish()
     }
-}
-
-/// A short excerpt of `text` around the first occurrence of `needle`
-/// (already lowercased), or the start of the text when only the title matched.
-pub fn snippet(text: &str, needle: &str) -> String {
-    const BEFORE: usize = 40;
-    const LENGTH: usize = 160;
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase().next()).collect();
-    let pattern: Vec<char> = needle.chars().collect();
-    let hit = if pattern.is_empty() || lower.len() < pattern.len() {
-        None
-    } else {
-        lower.windows(pattern.len()).position(|w| w == pattern.as_slice())
-    };
-    let start = hit.map_or(0, |at| at.saturating_sub(BEFORE));
-    let end = (start + LENGTH).min(chars.len());
-    let mut out: String = chars[start..end].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
-    if start > 0 {
-        out.insert(0, '…');
-    }
-    if end < chars.len() {
-        out.push('…');
-    }
-    out
 }
 
 #[cfg(test)]
@@ -487,6 +456,5 @@ mod tests {
         assert!(hits[0].snippet.contains("ДОСКУ"));
         assert_eq!(corpus.search("ЗАМЕТ", 10).len(), 1);
         assert!(corpus.search("  ", 10).is_empty());
-        assert_eq!(snippet(&"x".repeat(300), "zz").chars().count(), 161);
     }
 }

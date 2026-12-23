@@ -114,10 +114,12 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "search_pages",
-            "Find pages whose title or body contains the text (case-insensitive).",
+            "Find pages that hold all the given words, in any order, in their title, body or whiteboard \
+             cards (case-insensitive). Put a part in double quotes to match it exactly. Title matches \
+             come first, then the most recently changed.",
             json!({
                 "org_id": s("Organization id."),
-                "query": s("Text to look for."),
+                "query": s("Words to look for."),
                 "limit": { "type": "integer", "description": "Maximum results, default 20." },
             }),
             &["org_id", "query"],

@@ -11,10 +11,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clown_core::links::{LinkTarget, ParsedLink, normalize_title};
+use clown_core::search::{Candidate, Query, Search};
 use clown_core::tree::{MIN_GAP, POSITION_STEP, position_between};
-use clown_core::derive::snippet;
 use clown_core::*;
-use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
@@ -327,13 +326,6 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // SQLite's own lower() only folds ASCII; search must fold every script.
-        conn.create_scalar_function(
-            "ulower",
-            1,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
-        )?;
         conn.execute_batch(SCHEMA)?;
         // Columns added after the first release.
         let has_whiteboard: bool = conn
@@ -1900,28 +1892,29 @@ impl Store {
     // ---- Search ----
 
     pub fn search(&self, org_id: &str, query: &str, limit: usize) -> AppResult<Vec<SearchHit>> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Ok(Vec::new());
-        }
+        let Some(query) = Query::parse(query) else { return Ok(Vec::new()) };
+        let mut search = Search::new(query, limit);
         let db = self.db();
+        // Every page is read once and compared here: asking SQLite for each
+        // word would fold every note again for each of them.
         let mut stmt = db.prepare(
-            "SELECT id, title, markdown FROM pages
-             WHERE org_id = ?1 AND deleted_at IS NULL
-               AND (instr(title_key, ?2) > 0 OR instr(ulower(markdown), ?2) > 0)
-             ORDER BY (instr(title_key, ?2) > 0) DESC, updated_at DESC
-             LIMIT ?3",
+            "SELECT p.id, p.title, p.updated_at, p.markdown,
+                    coalesce((SELECT group_concat(n.text, char(10)) FROM board_nodes n
+                              WHERE n.board_id = p.id AND n.text != ''), '')
+             FROM pages p WHERE p.org_id = ?1 AND p.deleted_at IS NULL",
         )?;
-        let rows: Vec<(Id, String, String)> = stmt
-            .query_map(params![org_id, needle, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, title, markdown)| SearchHit {
-                snippet: snippet(&markdown, &needle),
-                page: PageBrief { id, title },
-            })
-            .collect())
+        let mut rows = stmt.query([org_id])?;
+        while let Some(row) = rows.next()? {
+            let text = |ix| row.get_ref(ix).and_then(|value| Ok(value.as_str()?));
+            search.offer(Candidate {
+                id: text(0)?,
+                title: text(1)?,
+                updated_at: row.get(2)?,
+                text: text(3)?,
+                cards: text(4)?,
+            });
+        }
+        Ok(search.finish())
     }
 }
 
@@ -2287,6 +2280,39 @@ mod tests {
         assert!(hits[0].snippet.contains("ДОСКУ"));
         assert_eq!(store.search(&org.id, "ЗАМЕТ", 10).unwrap().len(), 1);
         assert!(store.search(&org.id, "  ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_finds_words_in_any_order_and_on_cards() {
+        let (store, user, org) = setup();
+        let page = |title: &str| store.create_page(&org.id, None, title, &user.id).unwrap();
+        let (a, b, c) = (page("Plan for the release"), page("Other"), page("Third"));
+        let card = |id: &str, text: &str| BoardNode {
+            id: id.into(),
+            kind: NodeKind::Text,
+            page_id: None,
+            text: text.into(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            color: None,
+            scale: 1.0,
+        };
+        let board = Board { nodes: vec![card("n1", "RELEASE in May"), card("n2", "a plan")], ..Default::default() };
+        store.set_derived(&b.id, "Nothing here", &[], &board).unwrap();
+        store.set_derived(&c.id, "A plan. A release.", &[], &Board::default()).unwrap();
+        let ids = |query: &str| -> Vec<Id> {
+            store.search(&org.id, query, 10).unwrap().into_iter().map(|hit| hit.page.id).collect()
+        };
+        assert_eq!(ids("release plan").len(), 3);
+        assert_eq!(ids("release plan")[0], a.id, "words in the title come first");
+        assert_eq!(ids("may"), [b.id.clone()]);
+        assert_eq!(store.search(&org.id, "may", 10).unwrap()[0].snippet, "RELEASE in May a plan");
+        assert_eq!(ids("\"a plan. a\""), [c.id.clone()]);
+        // Pages in the trash are left out.
+        store.trash_page(&b.id).unwrap();
+        assert!(ids("may").is_empty());
     }
 
     #[test]

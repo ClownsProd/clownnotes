@@ -48,7 +48,13 @@ pub struct Account {
     /// The page (or screen) open when it was left, as a route fragment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    /// The pages opened last, in any of its organizations, the latest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<String>,
 }
+
+/// How many of the pages opened last are remembered.
+const RECENT: usize = 30;
 
 impl Account {
     pub fn server(server: &str, user: &str, name: &str, token: Option<String>) -> Self {
@@ -60,6 +66,7 @@ impl Account {
             token,
             org: None,
             route: None,
+            recent: Vec::new(),
         }
     }
 
@@ -72,7 +79,16 @@ impl Account {
     }
 
     fn other(kind: Kind, name: &str) -> Self {
-        Self { kind, server: String::new(), user: String::new(), name: name.to_owned(), token: None, org: None, route: None }
+        Self {
+            kind,
+            server: String::new(),
+            user: String::new(),
+            name: name.to_owned(),
+            token: None,
+            org: None,
+            route: None,
+            recent: Vec::new(),
+        }
     }
 
     /// Whether both are the same account, whatever each has open.
@@ -133,12 +149,19 @@ pub fn offered_here() -> Vec<Account> {
 }
 
 /// Adds `account` or updates its entry: its name and session are the new
-/// ones; what it had open is kept unless `account` tells.
+/// ones; what it had open is kept unless `account` tells, and the pages
+/// opened last are always the entry's own.
 fn upsert(accounts: &mut Vec<Account>, account: &Account) {
     match accounts.iter_mut().find(|a| a.same(account)) {
         Some(entry) => {
             let (org, route) = (entry.org.take(), entry.route.take());
-            *entry = Account { org: account.org.clone().or(org), route: account.route.clone().or(route), ..account.clone() };
+            let recent = std::mem::take(&mut entry.recent);
+            *entry = Account {
+                org: account.org.clone().or(org),
+                route: account.route.clone().or(route),
+                recent,
+                ..account.clone()
+            };
         }
         None => accounts.push(account.clone()),
     }
@@ -158,6 +181,26 @@ pub fn remember(account: &Account) {
 /// Remembers what `account` had open when it was left.
 pub fn remember_open(account: &Account, org: Option<String>, route: Option<String>) {
     change(|accounts| upsert(accounts, &Account { org, route, ..account.clone() }));
+}
+
+/// Remembers that `page` was opened in `account`.
+pub fn opened(account: &Account, page: &str) {
+    change(|accounts| {
+        if let Some(entry) = accounts.iter_mut().find(|a| a.same(account)) {
+            put_first(&mut entry.recent, page);
+        }
+    });
+}
+
+fn put_first(recent: &mut Vec<String>, page: &str) {
+    recent.retain(|id| id != page);
+    recent.insert(0, page.to_owned());
+    recent.truncate(RECENT);
+}
+
+/// The pages opened last in `account`, the latest first.
+pub fn recent(account: &Account) -> Vec<String> {
+    load().into_iter().find(|a| a.same(account)).map(|a| a.recent).unwrap_or_default()
 }
 
 /// The entry of the account with this server and user, if any.
@@ -204,6 +247,21 @@ mod tests {
         // Another user on the same server is another account.
         upsert(&mut accounts, &server("https://a.example", "u2", "t3"));
         assert_eq!(accounts.len(), 2);
+    }
+
+    #[test]
+    fn the_pages_opened_last_are_kept_latest_first() {
+        let mut recent = Vec::new();
+        for page in ["a", "b", "a", "c"] {
+            put_first(&mut recent, page);
+        }
+        assert_eq!(recent, ["c", "a", "b"]);
+        (0..100).for_each(|n| put_first(&mut recent, &n.to_string()));
+        assert_eq!((recent.len(), recent[0].as_str()), (RECENT, "99"));
+        // Opening the account again, or leaving it, does not lose them.
+        let mut accounts = vec![Account { recent, ..server("https://a.example", "u1", "t1") }];
+        upsert(&mut accounts, &server("https://a.example", "u1", "t2"));
+        assert_eq!(accounts[0].recent.len(), RECENT);
     }
 
     #[test]

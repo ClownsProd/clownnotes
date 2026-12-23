@@ -104,6 +104,13 @@ pub fn initials(name: &str) -> String {
     out.to_uppercase()
 }
 
+/// `text` with the words of `query` found in it in bold.
+pub fn marked(text: &str, query: Option<&clown_core::search::Query>) -> StyledText {
+    let bold = HighlightStyle { font_weight: Some(FontWeight::BOLD), ..HighlightStyle::default() };
+    let marks = query.map(|query| query.marks(text)).unwrap_or_default();
+    StyledText::new(text.to_owned()).with_highlights(marks.into_iter().map(|range| (range, bold)))
+}
+
 /// Asks for one line of text in a dialog and passes it to `on_submit`.
 pub fn prompt_text(
     title: impl Into<SharedString>,

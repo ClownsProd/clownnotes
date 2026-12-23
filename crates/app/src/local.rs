@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(detail.relations.outgoing[0].page.as_ref().unwrap().id, a.id);
         let relations: PageRelations = call(&backend, "GET", &format!("/api/pages/{}/relations", a.id), ());
         assert_eq!((relations.children.len(), relations.incoming.len()), (1, 1));
-        let hits: Vec<SearchHit> = call(&backend, "GET", &format!("/api/orgs/{org}/search?q=ROAD%20map"), ());
+        let hits: Vec<SearchHit> = call(&backend, "GET", &format!("/api/orgs/{org}/search?q=%22ROAD%20map%22"), ());
         assert!(hits.is_empty());
         let hits: Vec<SearchHit> = call(&backend, "GET", &format!("/api/orgs/{org}/search?q=roadmap"), ());
         assert_eq!(hits[0].page.id, b.id);

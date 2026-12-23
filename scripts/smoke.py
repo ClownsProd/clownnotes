@@ -112,6 +112,10 @@ detail = call("GET", f"/api/pages/{spec['id']}", token=user)
 check("renaming a page rewrites links to it", "[[Roadmap 2027]]" in detail["markdown"], detail["markdown"])
 hits = call("GET", f"/api/orgs/{org['id']}/search?q=roadmap", token=user)
 check("search finds title and body matches", {h["page"]["title"] for h in hits} == {"Roadmap 2027", "Spec"})
+hits = call("GET", f"/api/orgs/{org['id']}/search?q=2027%20roadmap", token=user)
+check("search finds words in any order", hits and hits[0]["page"]["title"] == "Roadmap 2027", hits)
+hits = call("GET", f"/api/orgs/{org['id']}/search?q=%222027%20roadmap%22", token=user)
+check("quoted words match only as written", hits == [], hits)
 
 # Trash and restore.
 call("DELETE", f"/api/pages/{spec['id']}", token=user)

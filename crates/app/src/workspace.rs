@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use clown_core::proto::{ClientMsg, ServerMsg, b64_decode, b64_encode};
+use clown_core::search::Query;
 use clown_core::tree::{self, TreeRow};
 use clown_core::*;
 use futures::StreamExt as _;
@@ -23,6 +24,7 @@ use crate::admin::AdminView;
 use crate::graph::{GraphEvent, GraphView};
 use crate::net::{self, Api, NetError, Route, Socket, SocketEvent, SyncState, SyncStatus};
 use crate::page::{Mode, PageEvent, PageView};
+use crate::switcher::{Act, Chosen, Entry, Switcher};
 use crate::theme;
 use crate::ui::{self, PagePicker, Picked};
 
@@ -35,11 +37,23 @@ const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CONTEXT: &str = "Workspace";
 
-actions!(workspace, [GoBack]);
+actions!(workspace, [GoBack, OpenSwitcher]);
 
-/// Android's Back button reaches GPUI as Escape.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", GoBack, Some(CONTEXT))]);
+    cx.bind_keys([
+        // Android's Back button reaches GPUI as Escape.
+        KeyBinding::new("escape", GoBack, Some(CONTEXT)),
+        // Ctrl on Linux and Windows, Cmd on a Mac; a browser may be on either.
+        KeyBinding::new("ctrl-k", OpenSwitcher, Some(CONTEXT)),
+        KeyBinding::new("cmd-k", OpenSwitcher, Some(CONTEXT)),
+    ]);
+    // A browser prints with this one.
+    if !cfg!(target_family = "wasm") {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-p", OpenSwitcher, Some(CONTEXT)),
+            KeyBinding::new("cmd-p", OpenSwitcher, Some(CONTEXT)),
+        ]);
+    }
 }
 
 /// Emitted when the session ends, by choice or because the server rejected it.
@@ -103,6 +117,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The dialog for choosing a page's new parent, while it is open.
     picker: Option<(Entity<PagePicker>, Subscription)>,
+    /// The quick switcher, while it is open.
+    switcher: Option<(Entity<Switcher>, Subscription)>,
     socket: Option<Socket>,
     connected: bool,
     /// Counts what the connection has brought, so that a ping can tell
@@ -174,11 +190,16 @@ impl Workspace {
                 });
             }
         });
-        let _subscriptions = vec![cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.run_search(window, cx);
-            }
-        })];
+        let _subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.run_search(window, cx);
+                }
+            }),
+            // What had the focus is gone (the sign-in form, a page that
+            // closed): the workspace's own keys must go on working.
+            cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx)),
+        ];
         let mut this = Self {
             api,
             me: me.user,
@@ -194,6 +215,7 @@ impl Workspace {
             navigation_open: false,
             focus: cx.focus_handle(),
             picker: None,
+            switcher: None,
             socket: None,
             connected: false,
             heard: 0,
@@ -635,6 +657,7 @@ impl Workspace {
         self._page_events = Some(cx.subscribe_in(&view, window, Self::on_page_event));
         self.send(ClientMsg::Subscribe { page: id.to_owned() });
         self.main = Main::Page(view);
+        accounts::opened(&self.account, id);
         self.hits = None;
         cx.notify();
         true
@@ -805,6 +828,106 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    // ---- Quick switcher ----
+
+    fn open_switcher(&mut self, _: &OpenSwitcher, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        // The page that is open is not one to go to.
+        let open = match &self.main {
+            Main::Page(view) => Some(view.read(cx).page.id.clone()),
+            _ => None,
+        };
+        let recent = accounts::recent(&self.account).into_iter().filter(|id| open.as_ref() != Some(id)).collect();
+        let (api, pages, entries) = (self.api.clone(), self.pages.clone(), self.switcher_entries(cx));
+        let switcher = cx.new(|cx| Switcher::new(api, org.id, pages, recent, entries, window, cx));
+        let subscription = cx.subscribe_in(&switcher, window, |this, _, chosen: &Chosen, window, cx| {
+            this.switcher = None;
+            window.close_dialog(cx);
+            this.follow_choice(chosen.clone(), window, cx);
+        });
+        self.switcher = Some((switcher.clone(), subscription));
+        // The builder can run again while the dialog is open; only the first
+        // run may move focus.
+        let focus_once = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_once.replace(false) {
+                switcher.read(cx).palette().clone().update(cx, |palette, cx| palette.focus(window, cx));
+            }
+            dialog.close_button(false).width(ui::dialog_width(600., window)).child(switcher.clone())
+        });
+    }
+
+    /// The commands the switcher offers here.
+    fn switcher_entries(&self, cx: &App) -> Vec<Entry> {
+        use gpui_kit::assets::IconName as Lucide;
+        let mut entries = Vec::new();
+        let mut add = |act, label: SharedString, icon: Icon| entries.push(Entry { act, label, icon });
+        add(Act::NewPage, "New page".into(), Icon::new(IconName::Plus));
+        if let Main::Page(view) = &self.main {
+            add(Act::NewSubPage, "New sub-page".into(), Icon::new(IconName::Plus));
+            if view.read(cx).is_board() {
+                add(Act::ShowNote, "Open the page's note".into(), Icon::new(IconName::FileText));
+            } else {
+                add(Act::ShowBoard, "Open the page's whiteboard".into(), Icon::new(Lucide::Workflow));
+            }
+        }
+        add(Act::Graph, "Graph of pages".into(), Icon::new(Lucide::Waypoints));
+        add(Act::Trash, "Trash".into(), Icon::new(Lucide::Trash));
+        // Local notes have no administration, but their files.
+        if self.api.is_local() {
+            add(Act::Admin, "Files".into(), Icon::new(Lucide::HardDrive));
+        } else if self.me.is_admin {
+            add(Act::Admin, "Administration".into(), Icon::new(IconName::Settings));
+        }
+        for org in self.orgs.iter().filter(|org| self.org.as_ref().map(|open| &open.id) != Some(&org.id)) {
+            add(Act::Org(org.clone()), format!("Organization: {}", org.name).into(), Icon::new(IconName::ChevronsUpDown));
+        }
+        if self.can_switch {
+            for account in accounts::offered_here().into_iter().filter(|account| !account.same(&self.account)) {
+                let label = format!("Account: {}", account.label()).into();
+                add(Act::Account(account), label, Icon::new(IconName::CircleUser));
+            }
+        }
+        for choice in theme::Choice::ALL.into_iter().filter(|choice| *choice != theme::choice()) {
+            add(Act::Theme(choice), choice.label().into(), Icon::new(choice.icon()));
+        }
+        entries
+    }
+
+    fn follow_choice(&mut self, chosen: Chosen, window: &mut Window, cx: &mut Context<Self>) {
+        let open = match &self.main {
+            Main::Page(view) => Some(view.clone()),
+            _ => None,
+        };
+        match chosen {
+            Chosen::Open(id) => self.open_page(&id, window, cx),
+            Chosen::Create(title) => self.create_page(None, Some(title), window, cx),
+            Chosen::Run(act) => match act {
+                Act::NewPage => self.create_page(None, None, window, cx),
+                Act::NewSubPage => {
+                    let parent = open.map(|view| view.read(cx).page.id.clone());
+                    self.create_page(parent, None, window, cx);
+                }
+                Act::ShowBoard | Act::ShowNote => {
+                    let mode = if matches!(act, Act::ShowBoard) { Mode::Board } else { Mode::Page };
+                    if let Some(view) = open {
+                        view.update(cx, |view, cx| view.set_mode(mode, window, cx));
+                    }
+                }
+                Act::Graph => self.open_graph(None, window, cx),
+                Act::Trash => {
+                    if let Some(org) = self.org.clone() {
+                        crate::trash::open_trash_dialog(self.api.clone(), org, window, cx);
+                    }
+                }
+                Act::Admin => self.open_admin(window, cx),
+                Act::Org(org) => self.select_org(org, window, cx),
+                Act::Account(account) => cx.emit(SwitchAccount { to: Some(account) }),
+                Act::Theme(choice) => theme::choose(choice, window, cx),
+            },
+        }
     }
 
     // ---- Search ----
@@ -1350,6 +1473,7 @@ impl Workspace {
     }
 
     fn render_hits(&self, hits: &[SearchHit], cx: &mut Context<Self>) -> impl IntoElement {
+        let query = Query::parse(&self.search.read(cx).value());
         let mut list = v_flex().id("search-hits").flex_1().min_h_0().px_2().gap_1().overflow_y_scrollbar();
         if hits.is_empty() {
             list = list.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No pages match."));
@@ -1363,10 +1487,14 @@ impl Workspace {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|style| style.bg(cx.theme().sidebar_accent))
-                    .child(div().text_sm().font_medium().child(hit.page.title.clone()))
+                    .child(div().text_sm().font_medium().child(ui::marked(&hit.page.title, query.as_ref())))
                     .when(!hit.snippet.is_empty(), |this| {
                         this.child(
-                            div().text_xs().text_color(cx.theme().muted_foreground).line_clamp(2).child(hit.snippet.clone()),
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .line_clamp(2)
+                                .child(ui::marked(&hit.snippet, query.as_ref())),
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.open_page(&id, window, cx))),
@@ -1567,6 +1695,7 @@ impl Render for Workspace {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::open_switcher))
             .child(content)
     }
 }

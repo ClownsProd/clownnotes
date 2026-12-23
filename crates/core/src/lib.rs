@@ -10,6 +10,7 @@ pub mod export;
 pub mod links;
 pub mod model;
 pub mod proto;
+pub mod search;
 pub mod tree;
 pub mod workspace_doc;
 

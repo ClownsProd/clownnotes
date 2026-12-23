@@ -37,6 +37,18 @@ desktop and browser run the same code.
   `[text](page:ID)` link pages. Renaming a page updates the links to it. The
   panel beside a page lists its headings (**On this page**: click one to go
   to it), its sub-pages, the pages it links to and the pages linking to it.
+- **Quick switcher.** Ctrl+K (Cmd+K on a Mac; in the desktop app also
+  Ctrl+P) opens a box for going anywhere without the mouse. Empty, it lists
+  the pages opened last on this device; typing finds pages by title and
+  text; Ctrl+Enter makes a page with the typed title. It also runs commands
+  (new page, graph, trash, switching organization, account or theme): type
+  `>` to see only those. While text is selected in a note, or the caret is
+  in a link, Ctrl+K edits the link instead.
+- **Search.** The switcher and the box above the page list find the pages
+  that hold every word typed, in any order, in the title, the note or on
+  the whiteboard's cards. Put words in "double quotes" to find them exactly
+  as written. Matches in titles come first, then pages with the words next
+  to each other, then the last changed.
 - **Whiteboard.** The page's own note lies on its whiteboard as the first
   card; editing it there edits the page. Around it go further notes (markdown
   too), cards for other pages, labelled connectors, and freehand drawing with
@@ -144,7 +156,7 @@ last. Locally: `scripts/build-android.sh` (needs the Android SDK, NDK r27
 and `cargo-ndk`).
 
 Not built yet: an iOS app (not planned for now), editing that hides the markdown markers while you type inside a block,
-moving or resizing drawings (they can be erased).
+resizing drawings (they can be moved and erased).
 Public links show the page as it was when opened; they do not follow live
 edits until reloaded.
 
@@ -346,7 +358,7 @@ GitHub), even an administrator's. Over the API: `POST /api/tokens` with
 | `list_orgs` | Organizations the token reaches. |
 | `get_page_tree` | All pages of an organization with their parents. |
 | `get_page` | A page's body and relations. |
-| `search_pages` | Search titles and bodies. |
+| `search_pages` | Find pages holding all the given words in their title, body or whiteboard cards; a part in double quotes matches exactly. |
 | `get_page_relations` | Ancestors, sub-pages, outgoing and incoming links of a page. |
 | `get_whiteboard` | A page's whiteboard: cards, connectors, and the relations they express, such as `Spec -[implements]-> Roadmap`. |
 | `get_org_graph` | Every page and every relation (parent, link, whiteboard) of an organization. |
