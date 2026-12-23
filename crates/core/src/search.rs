@@ -93,12 +93,8 @@ impl Query {
         marks
     }
 
-    /// A short excerpt of `text` where most of the words are, and how many of
-    /// them it shows. Without any, the start of the text.
-    fn excerpt(&self, text: &str) -> (usize, String) {
-        const BEFORE: usize = 40;
-        const LENGTH: usize = 160;
-        let folded = Folded::new(text);
+    /// Where in `text` most of the words are, and how many of them are there.
+    fn best(&self, folded: &Folded) -> Best {
         // Where each word begins; the whole phrase counts as one more.
         let places: Vec<(usize, Vec<usize>)> = self
             .terms
@@ -109,22 +105,40 @@ impl Query {
                 (term.len(), folded.find_all(&term))
             })
             .collect();
-        let mut starts: Vec<usize> = places.iter().flat_map(|(_, at)| at).map(|at| at.saturating_sub(BEFORE)).collect();
+        let mut starts: Vec<usize> =
+            places.iter().flat_map(|(_, at)| at).map(|at| at.saturating_sub(EXCERPT_BEFORE)).collect();
         starts.sort_unstable();
         starts.dedup();
         let shown = |start: usize| {
             places
                 .iter()
                 .filter(|(len, at)| {
-                    at.get(at.partition_point(|at| *at < start)).is_some_and(|at| at + len <= start + LENGTH)
+                    at.get(at.partition_point(|at| *at < start)).is_some_and(|at| at + len <= start + EXCERPT_LENGTH)
                 })
                 .count()
         };
         // The earliest of the best.
         let (count, start) =
             starts.into_iter().map(|start| (shown(start), start)).max_by_key(|(n, start)| (*n, Reverse(*start))).unwrap_or((0, 0));
+        let first = places.iter().filter_map(|(_, at)| at.get(at.partition_point(|at| *at < start))).min().copied();
+        Best { count, start, first }
+    }
+
+    /// The place to show of a page found by what it says: the byte where the
+    /// words of its excerpt begin, and how many of them are there.
+    pub fn place(&self, text: &str) -> Option<(usize, usize)> {
+        let folded = Folded::new(text);
+        let best = self.best(&folded);
+        best.first.map(|at| (best.count, folded.offsets[at]))
+    }
+
+    /// A short excerpt of `text` where most of the words are, and how many of
+    /// them it shows. Without any, the start of the text.
+    fn excerpt(&self, text: &str) -> (usize, String) {
+        let folded = Folded::new(text);
+        let Best { count, start, .. } = self.best(&folded);
         let len = folded.chars.len();
-        let end = (start + LENGTH).min(len);
+        let end = (start + EXCERPT_LENGTH).min(len);
         let mut out = text[folded.bytes(start..end)].split_whitespace().collect::<Vec<_>>().join(" ");
         if start > 0 {
             out.insert(0, '…');
@@ -145,6 +159,19 @@ impl Query {
         let (in_cards, cards) = self.excerpt(cards);
         if in_cards > in_text { cards } else { text }
     }
+}
+
+/// How much an excerpt shows before the words, in characters.
+const EXCERPT_BEFORE: usize = 40;
+const EXCERPT_LENGTH: usize = 160;
+
+/// The part of a text to show, in characters.
+struct Best {
+    /// How many of the words are in it.
+    count: usize,
+    start: usize,
+    /// The first of the words in it.
+    first: Option<usize>,
 }
 
 /// How well a page matches, best first.
@@ -338,6 +365,9 @@ mod tests {
         let (shown, excerpt) = query.excerpt(&long);
         assert_eq!(shown, 2);
         assert!(excerpt.contains("доска, план") && excerpt.starts_with('…') && excerpt.ends_with('…'), "{excerpt}");
+        let (count, at) = query.place(&long).unwrap();
+        assert!(count == 2 && long[at..].starts_with("доска, план"));
+        assert_eq!(query.place("nothing"), None);
         // Nothing found: the start of the text.
         assert_eq!(query.excerpt(&"x".repeat(300)).1.chars().count(), 161);
         assert_eq!(query.excerpt("").1, "");

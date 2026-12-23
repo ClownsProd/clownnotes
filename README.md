@@ -48,7 +48,8 @@ desktop and browser run the same code.
   that hold every word typed, in any order, in the title, the note or on
   the whiteboard's cards. Put words in "double quotes" to find them exactly
   as written. Matches in titles come first, then pages with the words next
-  to each other, then the last changed.
+  to each other, then the last changed. A page found by what it says opens at that place, with the
+  words marked until you click or write in the note.
 - **Whiteboard.** The page's own note lies on its whiteboard as the first
   card; editing it there edits the page. Around it go further notes (markdown
   too), cards for other pages, labelled connectors, and freehand drawing with

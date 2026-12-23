@@ -1149,13 +1149,18 @@ impl PageView {
         });
     }
 
-    /// Scrolls to block `ix` unless it can be seen.
-    pub(crate) fn bring_into_view(&mut self, ix: usize, cx: &mut Context<Self>) {
+    /// Scrolls to a place in the note's markdown unless it can be seen.
+    pub(crate) fn bring_text_into_view(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some((point, line)) = self.note.read(cx).point_at_source(at) else { return };
         let view = self.note_scroll.bounds();
-        let seen = |bounds: Bounds<Pixels>| bounds.top() >= view.top() && bounds.top() < view.bottom() - px(40.);
-        if !self.note.read(cx).block_bounds(ix).is_some_and(seen) {
-            self.reveal_block(ix, cx);
+        if point.y >= view.top() && point.y + line <= view.bottom() {
+            return;
         }
+        // With some of what is written before it.
+        let mut offset = self.note_scroll.offset();
+        offset.y = (offset.y - (point.y - view.top() - view.size.height * 0.3)).min(px(0.));
+        self.note_scroll.set_offset(offset);
+        cx.notify();
     }
 
     fn reveal_block(&mut self, ix: usize, cx: &mut Context<Self>) {

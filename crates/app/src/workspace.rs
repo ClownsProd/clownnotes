@@ -1029,7 +1029,7 @@ impl Workspace {
             _ => None,
         };
         match chosen {
-            Chosen::Open(id) => self.open_page(&id, window, cx),
+            Chosen::Open(id, query) => self.open_found(&id, query, window, cx),
             Chosen::Create(title) => self.create_page(None, Some(title), window, cx),
             Chosen::Run(act) => match act {
                 Act::NewPage => self.create_page(None, None, window, cx),
@@ -1058,6 +1058,16 @@ impl Workspace {
     }
 
     // ---- Search ----
+
+    /// Opens a page from a search: where it says what was searched for,
+    /// unless its title already does.
+    fn open_found(&mut self, id: &str, query: Option<Query>, window: &mut Window, cx: &mut Context<Self>) {
+        let by_title = |query: &Query| self.pages.iter().any(|page| page.id == id && query.matches(&page.title));
+        if let Some(query) = query.filter(|query| !by_title(query)) {
+            self.spot = Some((id.to_owned(), Spot::Words(query)));
+        }
+        self.open_page(id, window, cx);
+    }
 
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_owned();
@@ -1660,7 +1670,10 @@ impl Workspace {
                                 .child(ui::marked(&hit.snippet, query.as_ref())),
                         )
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_page(&id, window, cx))),
+                    .on_click(cx.listener({
+                        let query = query.clone();
+                        move |this, _, window, cx| this.open_found(&id, query.clone(), window, cx)
+                    })),
             );
         }
         list

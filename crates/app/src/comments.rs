@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use clown_core::comments::{Anchor, Comment, CommentBody, NewThread, PageThreads, Thread};
 use clown_core::links::mentions;
+use clown_core::search::Query;
 use clown_core::{BoardNode, Id};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -43,6 +44,8 @@ pub enum Spot {
     Thread(Id),
     /// Where the page first names this person.
     Mention(Id),
+    /// Where the page says what was searched for.
+    Words(Query),
 }
 
 /// Where on the page a thread belongs.
@@ -846,6 +849,22 @@ impl PageView {
                     self.show_on_board(card.id.clone(), window, cx);
                 }
             }
+            Some(Spot::Words(query)) => {
+                self.awaited = None;
+                let in_note = query.place(&self.doc.text());
+                let cards = self.board_cards().1;
+                let on_cards = cards.iter().filter_map(|card| Some((query.place(&card.text)?.0, &card.id)));
+                // The first of the best, the note before the cards.
+                let card = on_cards.rev().max_by_key(|(count, _)| *count);
+                match (in_note, card) {
+                    (Some((count, at)), card) if card.is_none_or(|(on_card, _)| on_card <= count) => {
+                        self.note.update(cx, |note, cx| note.set_found(Some(query), cx));
+                        self.show_text(at, window, cx);
+                    }
+                    (_, Some((_, card))) => self.show_on_board(card.clone(), window, cx),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -855,8 +874,7 @@ impl PageView {
         // Once the note has been drawn, also if it was not shown before.
         cx.on_next_frame(window, move |_, window, cx| {
             cx.on_next_frame(window, move |this, _, cx| {
-                let block = this.note.read(cx).block_at_source(at);
-                this.bring_into_view(block, cx);
+                this.bring_text_into_view(at, cx);
             });
         });
     }

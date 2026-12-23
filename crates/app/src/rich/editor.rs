@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use clown_core::Viewer;
 use clown_core::links::USER_SCHEME;
+use clown_core::search::Query;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -321,6 +322,9 @@ pub struct RichEditor {
     starts: Vec<usize>,
     peers: Vec<Peer>,
     marks: Vec<Mark>,
+    /// The words searched for, shown marked until the note is clicked or
+    /// written in.
+    found: Option<Query>,
     /// Whether text can be commented on.
     can_comment: bool,
     /// Whether this is for writing something short that is then sent, such
@@ -867,6 +871,7 @@ impl RichEditor {
             starts: Vec::new(),
             peers: Vec::new(),
             marks: Vec::new(),
+            found: None,
             can_comment: false,
             composes: false,
             empty_text: "Type '/' for commands".into(),
@@ -1033,6 +1038,24 @@ impl RichEditor {
         }
     }
 
+    /// Marks the words of a search.
+    pub fn set_found(&mut self, found: Option<Query>, cx: &mut Context<Self>) {
+        self.found = found;
+        cx.notify();
+    }
+
+    /// Where a place in the markdown was drawn last, in window coordinates,
+    /// and how high its line is.
+    pub fn point_at_source(&self, at: usize) -> Option<(Point<Pixels>, Pixels)> {
+        let pos = self.pos_at_source(at);
+        // A table or a formula has no text of its own: it is below the text
+        // before it.
+        self.caret_point(pos).or_else(|| {
+            let bounds = (0..pos.block).rev().find_map(|ix| self.block_bounds(ix))?;
+            Some((bounds.bottom_left(), px(24.)))
+        })
+    }
+
     pub fn set_can_comment(&mut self, can: bool, cx: &mut Context<Self>) {
         self.can_comment = can;
         cx.notify();
@@ -1109,6 +1132,7 @@ impl RichEditor {
         self.starts = starts;
         if markdown != self.markdown {
             self.markdown = markdown;
+            self.found = None;
             cx.emit(RichEvent::Changed);
         }
         self.update_menu();
@@ -2612,11 +2636,15 @@ impl Render for RichEditor {
                 .filter(|peer| peer.caret.is_some() || peer.selection.is_some())
                 .collect();
             let peer_color = peers.first().map(|peer| peer.color);
-            let marks: Vec<(Range<usize>, Hsla)> = self
+            let mut marks: Vec<(Range<usize>, Hsla)> = self
                 .marks
                 .iter()
                 .filter_map(|mark| Some((self.part_between(mark.start, mark.end, ix)?, crate::theme::commented(mark.strong))))
                 .collect();
+            if let Some(found) = &self.found {
+                let color = crate::theme::commented(true);
+                marks.extend(found.marks(&block.text.text).into_iter().map(|range| (range, color)));
+            }
             let commented = marks.first().map(|(_, color)| *color);
             let text = if !block.kind.has_text() || (shown_whole(&block.kind) && !raw_editing) {
                 None
@@ -2898,6 +2926,7 @@ impl Render for RichEditor {
                     if !this.read_only {
                         window.request_virtual_keyboard();
                     }
+                    this.found = None;
                     let Some(pos) = this.hit(event.position) else { return };
                     this.kinds_open = false;
                     this.tints_open = false;

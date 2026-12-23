@@ -58,7 +58,8 @@ pub struct Entry {
 /// What was chosen. The workspace closes the switcher and does it.
 #[derive(Clone)]
 pub enum Chosen {
-    Open(Id),
+    /// Opens a page, with what was searched for when that found it.
+    Open(Id, Option<Query>),
     Create(String),
     Run(Act),
 }
@@ -229,7 +230,7 @@ impl Switcher {
 
     fn confirm(&mut self, at: IndexPath, cx: &mut Context<Self>) {
         let chosen = match at.section {
-            0 => self.rows.get(at.row).map(|row| Chosen::Open(row.id.clone())),
+            0 => self.rows.get(at.row).map(|row| Chosen::Open(row.id.clone(), Query::parse(&self.typed))),
             _ => self.commands().into_iter().nth(at.row).map(|(chosen, ..)| chosen),
         };
         if let Some(chosen) = chosen {
