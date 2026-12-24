@@ -82,6 +82,12 @@ const SIDE_REACH: f32 = 22.;
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 /// The widest a connector's label gets before its words wrap, in board units.
 const LABEL_MAX_W: f32 = 280.;
+/// How close, in screen pixels, something being moved has to come to lining
+/// up with another card to snap to it, and how far it has to be moved first,
+/// so that a click with an unsteady hand does not move it.
+const SNAP_REACH: f32 = 6.;
+const SNAP_AFTER: f32 = 4.;
+
 /// How close, in screen pixels, a press has to be to the end of the selected
 /// connector to take hold of that end.
 const END_REACH_MOUSE: f32 = 9.;
@@ -108,6 +114,69 @@ thread_local! {
     static COPIED: RefCell<Option<Copied>> = const { RefCell::new(None) };
 }
 
+/// The rectangle around a drawing, as thick as its line.
+fn stroke_rect(stroke: &Stroke) -> Option<Rect> {
+    let first = *stroke.points.first()?;
+    let (low, high) = stroke.points.iter().fold((first, first), |(low, high), point| {
+        ((low.0.min(point.0), low.1.min(point.1)), (high.0.max(point.0), high.1.max(point.1)))
+    });
+    let corners = Rect::spanning((low.0 as f32, low.1 as f32), (high.0 as f32, high.1 as f32));
+    Some(corners.grown(stroke.width as f32 / 2.))
+}
+
+/// A line, in board coordinates, along which something being moved lines up
+/// with other cards. It reaches over all of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Guide {
+    upright: bool,
+    /// Its x when upright, or else its y.
+    at: f32,
+    from: f32,
+    to: f32,
+}
+
+/// How far `moving` has to go to line up with the nearest of `others` within
+/// `reach`, across and down each on its own, and the lines it is then on.
+/// Edges line up with edges, and middles with middles.
+fn snapped(moving: Rect, others: &[Rect], reach: f32) -> ((f32, f32), Vec<Guide>) {
+    // Where a card starts and ends, across or down.
+    let span = |r: Rect, across: bool| if across { (r.x, r.x + r.w) } else { (r.y, r.y + r.h) };
+    let pairs = |(a, b): (f32, f32), (c, d): (f32, f32)| [(a, c), (a, d), (b, c), (b, d), ((a + b) / 2., (c + d) / 2.)];
+    let nearest = |across: bool| {
+        others
+            .iter()
+            .flat_map(|other| pairs(span(moving, across), span(*other, across)))
+            .map(|(own, line)| line - own)
+            .filter(|by| by.abs() <= reach)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.)
+    };
+    let (dx, dy) = (nearest(true), nearest(false));
+    let placed = Rect { x: moving.x + dx, y: moving.y + dy, ..moving };
+    let mut guides: Vec<Guide> = Vec::new();
+    for upright in [true, false] {
+        for other in others {
+            let (own_from, own_to) = span(placed, !upright);
+            let (from, to) = span(*other, !upright);
+            let (from, to) = (from.min(own_from), to.max(own_to));
+            let lined_up: Vec<f32> = pairs(span(placed, upright), span(*other, upright))
+                .into_iter()
+                .filter(|(own, line)| (own - line).abs() <= 0.1)
+                .map(|(own, _)| own)
+                .collect();
+            // With both edges in line the middles are too: a line through
+            // the text of both cards would say nothing more.
+            for own in lined_up.into_iter().take(2) {
+                match guides.iter_mut().find(|g| g.upright == upright && (g.at - own).abs() < 0.1) {
+                    Some(guide) => (guide.from, guide.to) = (guide.from.min(from), guide.to.max(to)),
+                    None => guides.push(Guide { upright, at: own, from, to }),
+                }
+            }
+        }
+    }
+    ((dx, dy), guides)
+}
+
 /// Where pasted things go.
 #[derive(Clone, Copy)]
 enum Placement {
@@ -120,6 +189,9 @@ enum Placement {
 /// Pen colours. The first, empty, is the reader's text colour, which stays
 /// visible in light and dark themes alike.
 const PEN_COLORS: [&str; 7] = ["", "#e5484d", "#f76b15", "#ffc53d", "#30a46c", "#0090ff", "#8e4ec6"];
+
+/// Unlike the selection's colour, so the lines stand out from selected cards.
+const GUIDE_COLOR: &str = "#e5484d";
 
 #[derive(Clone, PartialEq)]
 enum Selected {
@@ -144,8 +216,9 @@ enum Drag {
     /// the middle button over anything.
     Pan { start: Point<Pixels>, pan: (f32, f32), middle: bool },
     /// Moving the selected cards and drawings together; the document is
-    /// updated when the button is released.
-    Move { start: Point<Pixels>, dx: f32, dy: f32 },
+    /// updated when the button is released. `guides` show what it has
+    /// snapped to on the way.
+    Move { start: Point<Pixels>, dx: f32, dy: f32, guides: Vec<Guide> },
     /// Drawing a rectangle on the surface to select what it touches.
     /// `kept` was selected before and stays selected (with Shift).
     Area { start: Point<Pixels>, at: Point<Pixels>, kept: Vec<Selected> },
@@ -278,6 +351,13 @@ impl Rect {
 
     fn grown(self, by: f32) -> Rect {
         Rect { x: self.x - by, y: self.y - by, w: self.w + 2. * by, h: self.h + 2. * by }
+    }
+
+    /// The rectangle around both.
+    fn with(self, other: Rect) -> Rect {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let (right, bottom) = ((self.x + self.w).max(other.x + other.w), (self.y + self.h).max(other.y + other.h));
+        Rect { x, y, w: right - x, h: bottom - y }
     }
 
     /// The rectangle with corners `a` and `b`.
@@ -571,12 +651,21 @@ impl PageView {
             }
             _ => {}
         }
-        let h = if self.grows(node) {
+        Rect { x, y, w: w * zoom, h: self.node_height(node) * zoom }
+    }
+
+    /// Where a card lies in board coordinates, whatever is being dragged.
+    fn card_rect(&self, node: &BoardNode) -> Rect {
+        Rect { x: node.x as f32, y: node.y as f32, w: node.w.max(min_w(node)) as f32, h: self.node_height(node) }
+    }
+
+    /// How tall a card is, in board units.
+    fn node_height(&self, node: &BoardNode) -> f32 {
+        if self.grows(node) {
             self.board.heights.borrow().get(&node.id).copied().unwrap_or(UNMEASURED_H)
         } else {
             fixed_h(node) as f32
-        };
-        Rect { x, y, w: w * zoom, h: h * zoom }
+        }
     }
 
     /// The connector at a point on screen, the topmost when several are.
@@ -888,6 +977,30 @@ impl PageView {
         });
     }
 
+    /// Where the selection goes when it is dragged by `(dx, dy)` on screen:
+    /// a little further if that lines it up with a card in view.
+    fn snap_move(&self, (dx, dy): (f32, f32)) -> ((f32, f32), Vec<Guide>) {
+        let zoom = self.board.zoom;
+        let (board, cards) = self.board_cards();
+        let size = self.board.bounds.get().size;
+        let view = Rect { x: 0., y: 0., w: f(size.width), h: f(size.height) };
+        let (moved, others): (Vec<&BoardNode>, Vec<&BoardNode>) =
+            cards.iter().partition(|node| self.board.node_selected(&node.id));
+        let others: Vec<Rect> = others
+            .into_iter()
+            .filter(|node| self.node_rect(node).intersects(view))
+            .map(|node| self.card_rect(node))
+            .collect();
+        // The selection moves as one, so it is what surrounds it that snaps.
+        let strokes = board.strokes.iter().filter(|stroke| self.board.stroke_selected(&stroke.id)).filter_map(stroke_rect);
+        let Some(around) = moved.into_iter().map(|node| self.card_rect(node)).chain(strokes).reduce(Rect::with) else {
+            return ((dx, dy), Vec::new());
+        };
+        let moving = Rect { x: around.x + dx / zoom, y: around.y + dy / zoom, ..around };
+        let ((by_x, by_y), guides) = snapped(moving, &others, SNAP_REACH / zoom);
+        ((dx + by_x * zoom, dy + by_y * zoom), guides)
+    }
+
     /// A press on something that can be selected. With Shift it is added
     /// to the selection, or taken out of it; otherwise it becomes the
     /// selection unless it is already part of it. Then dragging moves the
@@ -904,7 +1017,7 @@ impl PageView {
             self.board.select(Some(item));
         }
         if !self.read_only() {
-            self.board.drag = Some(Drag::Move { start: position, dx: 0., dy: 0. });
+            self.board.drag = Some(Drag::Move { start: position, dx: 0., dy: 0., guides: Vec::new() });
         }
         cx.notify();
     }
@@ -1058,16 +1171,22 @@ impl PageView {
         cx.notify();
     }
 
-    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Follows the pointer with whatever is being dragged. Cards and
+    /// drawings snap into line with other cards if `snap` is set.
+    fn drag_to(&mut self, position: Point<Pixels>, snap: bool, cx: &mut Context<Self>) {
+        if let Some(Drag::Move { start, .. }) = self.board.drag {
+            let by = (f(position.x - start.x), f(position.y - start.y));
+            let far_enough = by.0.abs().max(by.1.abs()) >= SNAP_AFTER;
+            let ((dx, dy), guides) = if snap && far_enough { self.snap_move(by) } else { (by, Vec::new()) };
+            self.board.drag = Some(Drag::Move { start, dx, dy, guides });
+            cx.notify();
+            return;
+        }
         let at = self.board_point(position);
         let zoom = self.board.zoom as f64;
         match self.board.drag.as_mut() {
             Some(Drag::Pan { start, pan, .. }) => {
                 self.board.pan = (pan.0 + f(position.x - start.x), pan.1 + f(position.y - start.y));
-            }
-            Some(Drag::Move { start, dx, dy }) => {
-                *dx = f(position.x - start.x);
-                *dy = f(position.y - start.y);
             }
             Some(Drag::Area { start, at, kept }) => {
                 *at = position;
@@ -1093,7 +1212,7 @@ impl PageView {
                 }
             }
             Some(Drag::Erase) => self.erase_at(position, cx),
-            None => return,
+            Some(Drag::Move { .. }) | None => return,
         }
         cx.notify();
     }
@@ -1258,7 +1377,9 @@ impl PageView {
             self.board_pointer_released(event.position, cx);
             return;
         }
-        self.drag_to(event.position, cx);
+        // Held down, Ctrl lets things be put anywhere.
+        let snap = !(event.modifiers.control || event.modifiers.platform);
+        self.drag_to(event.position, snap, cx);
     }
 
     /// The card a connector being pulled out of `from` would join if let go
@@ -1653,7 +1774,7 @@ impl PageView {
                 if self.board.drag.is_none() {
                     return false;
                 }
-                self.drag_to(event.position, cx);
+                self.drag_to(event.position, true, cx);
             }
             TouchPhase::Ended => {
                 let Some(drag) = &self.board.drag else { return false };
@@ -2618,6 +2739,24 @@ impl PageView {
             _ => None,
         };
 
+        // The lines that what is being moved has snapped to.
+        let guides: Vec<Div> = match &self.board.drag {
+            Some(Drag::Move { guides, .. }) => guides
+                .iter()
+                .map(|guide| {
+                    let on_screen = |at: f32, pan: f32| px(at * zoom + pan);
+                    let length = px((guide.to - guide.from) * zoom);
+                    let line = div().absolute().bg(ink(GUIDE_COLOR, cx));
+                    if guide.upright {
+                        line.left(on_screen(guide.at, pan.0) - px(0.5)).top(on_screen(guide.from, pan.1)).w(px(1.)).h(length)
+                    } else {
+                        line.left(on_screen(guide.from, pan.0)).top(on_screen(guide.at, pan.1) - px(0.5)).w(length).h(px(1.))
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
         let nodes: Vec<AnyElement> = cards.iter().map(|n| self.render_node(n, cx).into_any_element()).collect();
         // Not inside the cards, whose borders are drawn over what is in them.
         let threads: Vec<AnyElement> = rects
@@ -2714,6 +2853,7 @@ impl PageView {
             .children(people)
             .children(threads)
             .children(area)
+            .children(guides)
             .when(!self.loaded, |this| {
                 this.child(
                     div()
@@ -2744,7 +2884,10 @@ pub(crate) fn touch_reaches(hitbox: &Hitbox, at: Point<Pixels>, window: &mut Win
 
 #[cfg(test)]
 mod tests {
-    use super::{BoardNode, Curve, LABEL_MAX_W, NodeKind, Rect, label_half_size, near_line, resized};
+    use super::{
+        BoardNode, Curve, Guide, LABEL_MAX_W, NodeKind, Rect, Stroke, label_half_size, near_line,
+        resized, snapped, stroke_rect,
+    };
 
     fn close(a: (f32, f32), b: (f32, f32)) -> bool {
         (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
@@ -2819,6 +2962,51 @@ mod tests {
         // At its narrowest, the edge that is not dragged is still in place.
         assert_eq!(resized(&node, true, 500.), (220., 180.));
         assert_eq!(resized(&node, false, -500.), (100., 180.));
+    }
+
+    #[test]
+    fn a_moved_card_snaps_to_the_nearest_line() {
+        let others = [Rect { x: 100., y: 0., w: 200., h: 50. }, Rect { x: 104., y: 300., w: 100., h: 50. }];
+        // Its left edge is 1 from the first card's and 3 from the second's.
+        let (by, guides) = snapped(Rect { x: 101., y: 120., w: 80., h: 40. }, &others, 6.);
+        assert_eq!(by, (-1., 0.));
+        assert_eq!(guides, [Guide { upright: true, at: 100., from: 0., to: 160. }]);
+        // Middles line up too, and each direction snaps on its own.
+        let (by, guides) = snapped(Rect { x: 162., y: 54., w: 80., h: 40. }, &others, 6.);
+        assert_eq!(by, (-2., -4.));
+        assert_eq!(
+            guides,
+            [
+                Guide { upright: true, at: 200., from: 0., to: 90. },
+                Guide { upright: false, at: 50., from: 100., to: 300. },
+            ]
+        );
+        // The same size and in line: by its edges, without the middle.
+        let (_, guides) = snapped(Rect { x: 102., y: 120., w: 200., h: 40. }, &others[..1], 6.);
+        assert_eq!(guides.iter().map(|g| g.at).collect::<Vec<_>>(), [100., 300.]);
+        // Out of reach of everything: it stays where it was put.
+        assert_eq!(snapped(Rect { x: 500., y: 120., w: 80., h: 40. }, &others, 6.), ((0., 0.), Vec::new()));
+    }
+
+    #[test]
+    fn a_guide_reaches_over_every_card_on_its_line() {
+        let others = [Rect { x: 0., y: 0., w: 50., h: 50. }, Rect { x: 0., y: 400., w: 70., h: 50. }];
+        let (by, guides) = snapped(Rect { x: 3., y: 200., w: 300., h: 60. }, &others, 6.);
+        assert_eq!(by, (-3., 0.));
+        assert_eq!(guides, [Guide { upright: true, at: 0., from: 0., to: 450. }]);
+    }
+
+    #[test]
+    fn a_drawing_is_lined_up_by_its_outer_edge() {
+        let mut stroke = Stroke {
+            id: "s".to_owned(),
+            points: vec![(10., 50.), (30., 20.), (50., 40.)],
+            color: String::new(),
+            width: 4.,
+        };
+        assert_eq!(stroke_rect(&stroke), Some(Rect { x: 8., y: 18., w: 44., h: 34. }));
+        stroke.points.clear();
+        assert_eq!(stroke_rect(&stroke), None);
     }
 
     #[test]

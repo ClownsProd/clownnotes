@@ -59,8 +59,11 @@ desktop and browser run the same code.
   card; editing it there edits the page. Around it go further notes (markdown
   too), cards for other pages, labelled connectors, and freehand drawing with
   a pen and an eraser. A selected card can be drawn larger or smaller
-  (**Scale**, 50% to 300%), text and all. A connector between two pages is a relation between
-  those pages, shown in both pages' relation lists and returned to agents.
+  (**Scale**, 50% to 300%), text and all. What you drag snaps into line with
+  the edges and middles of the cards around it, and guide lines show what it
+  lines up with; hold Ctrl to place it freely. A connector between two pages
+  is a relation between those pages, shown in both pages' relation lists and
+  returned to agents.
 - **Comments.** Select text in a note and press the speech bubble in the
   toolbar (or Ctrl+Alt+M), or select a card on the whiteboard, to comment on
   it; the comments panel, opened from the page's header, also takes comments
